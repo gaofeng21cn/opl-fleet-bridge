@@ -287,3 +287,72 @@ test("Relay lifecycle publishes and withdraws the Host over the live control con
   assert.deepEqual(internet.status(), { status: "account_required", reasonCode: "link_account_required", enabled: true });
 });
 
+test("verifyAccountGrant awaits in-flight account host publication before checking peer grant", { timeout: 12_000 }, async t => {
+  const directory = await temporary(t);
+  const key = join(directory, "relay.key");
+  const certificate = join(directory, "relay.pem");
+  execFileSync("openssl", ["req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1",
+    "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", certificate], { stdio: "ignore" });
+  const cert = await readFile(certificate, "utf8");
+  const trusted = getCACertificates("default");
+  setDefaultCACertificates([...trusted, cert]);
+  const server = https({ key: await readFile(key), cert });
+  const relay = new WebSocketServer({ server });
+  t.after(() => {
+    setDefaultCACertificates(trusted);
+    for (const client of relay.clients) client.terminate();
+    relay.close();
+    server.close();
+  });
+  let acked!: () => void;
+  const hostOnline = new Promise<void>(resolve => { acked = resolve; });
+  relay.on("connection", socket => {
+    socket.once("message", () => {
+      socket.send(JSON.stringify({ v: 1, id: "ack", timestamp: Date.now(), type: "hello.ack", payload: { protocol: 1, serverVersion: "fixture",
+        connectionSessionId: "session", heartbeatIntervalMs: 3_000, maxControlFrameBytes: 65_536,
+        maxRelayFrameBytes: 65_536, capabilities: ["transport.relay"] } }));
+      setImmediate(acked);
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const origin = "https://127.0.0.1:" + (server.address() as { port: number }).port;
+  const seenCalls: string[] = [];
+  let releasePublish!: () => void;
+  const publishPending = new Promise<void>(resolve => { releasePublish = resolve; });
+  let publishStarted!: () => void;
+  const waitForPublishStart = new Promise<void>(resolve => { publishStarted = resolve; });
+  const peerKey = randomBytes(32).toString("base64url");
+  const internet = await createLinkInternet({ dataDir: directory, origin, enabled: false, handle: async () => {},
+    rtcFactoryProvider: async () => undefined, fetchImplementation: async (input, init) => {
+      const url = new URL(String(input));
+      seenCalls.push(`${init?.method ?? "GET"} ${url.pathname}`);
+      if (url.pathname === "/api/v1/link/account/host" && init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        if (body.enabled === true) {
+          publishStarted();
+          await publishPending;
+        }
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname === "/api/v1/link/account/grants/browser-peer-1") {
+        return Response.json({ authorized: true, identityKey: peerKey });
+      }
+      return new Response(null, { status: 404 });
+    } });
+  t.after(() => internet.close());
+  const descriptor = internet.identityDescriptor();
+  await internet.installEnrollment({ schema: "opl_link_remote_credentials.v1", role: "host", serverUrl: origin, accountScope,
+    deviceId: descriptor.deviceId, identityKey: descriptor.identityKey, ...tokens() });
+  const enabling = internet.enable();
+  await hostOnline;
+  await waitForPublishStart;
+  const verifyPromise = internet.verifyAccountGrant({ peerDeviceId: "browser-peer-1", peerIdentityKey: peerKey });
+  releasePublish();
+  await Promise.all([enabling, verifyPromise]);
+  assert.deepEqual(seenCalls, [
+    "PUT /api/v1/link/account/host",
+    "GET /api/v1/link/account/grants/browser-peer-1"
+  ]);
+});
+

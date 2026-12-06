@@ -298,7 +298,7 @@ export async function createLinkInternet({ dataDir, handle, origin = LINK_SERVIC
   function publish() {
     if (!available() || published || publication) return publication;
     const current = connection;
-    const attempt = request("/api/v1/link/account/host", "PUT", { enabled: true }, 1_500)
+    const attempt = request("/api/v1/link/account/host", "PUT", { enabled: true }, 8_000)
       .then(() => { if (connection === current && available()) { published = true; reasonCode = undefined; } })
       .catch(() => {})
       .finally(() => { if (publication === attempt) publication = undefined; });
@@ -338,6 +338,7 @@ export async function createLinkInternet({ dataDir, handle, origin = LINK_SERVIC
       connection = new classes.HostServerConnection(config, identity, identities, api, controller, logger, socket, rtc, () => []);
       reasonCode = undefined;
       connection.start();
+      void publish();
       timer = setInterval(publish, 1000);
       timer.unref();
     } catch (error) {
@@ -353,6 +354,8 @@ export async function createLinkInternet({ dataDir, handle, origin = LINK_SERVIC
   function start() { return transition(begin); }
 
   async function verifyAccountGrant(peer: PeerContext) {
+    if (!available()) throw new LinkError("link_device_unauthorized", "Account discovery is unavailable", 403);
+    if (!published) await publish();
     if (!available() || !published) throw new LinkError("link_device_unauthorized", "Account discovery is unavailable", 403);
     const result = await request("/api/v1/link/account/grants/" + encodeURIComponent(peer.peerDeviceId));
     if (!available() || result.authorized !== true || result.identityKey !== peer.peerIdentityKey) {
