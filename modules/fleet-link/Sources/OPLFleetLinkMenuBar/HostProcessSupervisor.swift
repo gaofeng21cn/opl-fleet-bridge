@@ -121,22 +121,11 @@ public enum HostProcessSupervisor {
     }
 
     private static func isNode24OrNewer(_ path: String) -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = ["-p", "Number(process.versions.node.split('.')[0]) >= 24"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return false }
-            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            return output == "true"
-        } catch {
-            return false
-        }
+        guard let result = EmbeddedLifecycle.captureProcessOutput(
+            URL(fileURLWithPath: path),
+            arguments: ["-p", "Number(process.versions.node.split('.')[0]) >= 24"]
+        ), result.terminationStatus == 0 else { return false }
+        return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
     }
 
     enum UpdateRestart: Equatable {
