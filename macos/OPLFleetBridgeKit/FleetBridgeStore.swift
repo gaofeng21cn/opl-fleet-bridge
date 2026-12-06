@@ -161,7 +161,13 @@ public struct FleetBridgeBus: Sendable {
             }
             let age = now.timeIntervalSince(env.updatedAt)
             if age <= activeSlotTTLSeconds && pidChecker(env.pid) {
-                result[slotId] = env
+                var resolved = env
+                if slotId == .host,
+                   baseDirectoryURL.standardizedFileURL.path == Self.defaultBaseDirectoryURL().standardizedFileURL.path,
+                   let host = resolved.host {
+                    resolved.host = Self.enrichHostPayloadFromLocalCache(host)
+                }
+                result[slotId] = resolved
             }
         }
 
@@ -179,6 +185,58 @@ public struct FleetBridgeBus: Sendable {
         }
 
         return result
+    }
+
+    private struct LocalCachedHardwareBrief: Decodable {
+        let cpu_cores: Int?
+        let memory_gb: Int?
+        let gpu_summary: String?
+        let cpu_model: String?
+    }
+
+    private struct LocalCachedHardwareFile: Decodable {
+        let nodes: [String: LocalCachedHardwareBrief]?
+    }
+
+    private struct LocalFleetNodeRegistryEntry: Decodable {
+        let labels: [String]?
+    }
+
+    private struct LocalFleetNodesRegistryFile: Decodable {
+        let nodes: [String: LocalFleetNodeRegistryEntry]?
+    }
+
+    private static func enrichHostPayloadFromLocalCache(_ host: FleetHostSlotPayload) -> FleetHostSlotPayload {
+        guard host.nodes.contains(where: { $0.cpuCores == nil || $0.memoryGb == nil || $0.labels.isEmpty }) else {
+            return host
+        }
+        let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+        let hwURL = URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent(".local/state/opl-flow/fleet/assets_hardware_cache.json")
+        let regURL = URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent("workspace/opl-instance-gaofeng/fleet/nodes.json")
+
+        let hwMap: [String: LocalCachedHardwareBrief] = (try? Data(contentsOf: hwURL))
+            .flatMap { try? JSONDecoder().decode(LocalCachedHardwareFile.self, from: $0).nodes } ?? [:]
+        let regMap: [String: LocalFleetNodeRegistryEntry] = (try? Data(contentsOf: regURL))
+            .flatMap { try? JSONDecoder().decode(LocalFleetNodesRegistryFile.self, from: $0).nodes } ?? [:]
+
+        guard !hwMap.isEmpty || !regMap.isEmpty else { return host }
+        var copy = host
+        copy.nodes = host.nodes.map { node in
+            var item = node
+            if let hw = hwMap[node.nodeId] {
+                if item.cpuCores == nil { item.cpuCores = hw.cpu_cores }
+                if item.memoryGb == nil { item.memoryGb = hw.memory_gb }
+                if item.gpuSummary == nil { item.gpuSummary = hw.gpu_summary }
+                if item.cpuModel == nil { item.cpuModel = hw.cpu_model }
+            }
+            if item.labels.isEmpty, let labels = regMap[node.nodeId]?.labels, !labels.isEmpty {
+                item.labels = labels
+            }
+            return item
+        }
+        return copy
     }
 
     /// Reads sanitized `gateway-state.json` directly from disk when `OPL Gateway Companion` is not running,

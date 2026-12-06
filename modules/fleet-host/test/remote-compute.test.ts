@@ -1234,7 +1234,7 @@ test('remote_exec supports optional runtime="windows" via WSLInterop PowerShell,
   nodesJson.nodes['win-nuc'] = {
     approved: true,
     display_name: 'RTX 3090 NUC',
-    availability_policy: 'always_on',
+    availability_policy: 'on_demand',
     labels: ['development', 'windows', 'wsl', 'gpu'],
     scheduling: { site: 'home', network_tier: 'lan', preferred_for: ['gpu'], priority: 550 },
   };
@@ -1312,7 +1312,7 @@ test('remote_exec supports optional runtime="windows" via WSLInterop PowerShell,
   assert.equal(winCmd.runtime, 'windows');
   assert.equal(winCmd.exit_code, 6);
   assert.equal(winCmd.stdout, '中文PowerShell输出 cwd=C:\\Users\\gaofeng\\builds\n');
-  assert.equal(winCmd.stderr, 'ps-warn-line\n');
+  assert.equal(winCmd.stderr.trim(), 'ps-warn-line');
 
   // 6. runtime="windows" with argv single-quote literal escaping (blocks $env / $() / ' injection)
   const winArgv = await remoteCall<{

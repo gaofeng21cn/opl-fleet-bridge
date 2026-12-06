@@ -327,6 +327,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             let wake = command.action == "wake_node"
             let args = ["power", wake ? "wake" : "sleep", nodeID] + (wake ? ["--wait", "0"] : []) + ["--json"]
             runHostCommand(cli, args)
+            scheduleImmediateBridgeProbe(delays: wake ? [3.0, 8.0, 16.0] : [2.5, 6.5])
         case "update_node_identity":
             guard identityWrite?.isRunning != true else {
                 actionError = "正在保存另一项节点修改"
@@ -365,6 +366,30 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         } catch {
             actionError = error.localizedDescription
             return nil
+        }
+    }
+
+    private func scheduleImmediateBridgeProbe(delays: [Double]) {
+        let nodeExe = bundledNode
+        let companionDir = companion
+        let bridgeStateDir = stateDir
+        Task { @MainActor [weak self] in
+            var prev = 0.0
+            for target in delays {
+                let delta = max(0.1, target - prev)
+                prev = target
+                try? await Task.sleep(nanoseconds: UInt64(delta * 1_000_000_000))
+                guard let self, FileManager.default.isExecutableFile(atPath: nodeExe.path) else { continue }
+                let script = "import { probeFleetNodesForBridge } from './src/remote-compute.ts'; await probeFleetNodesForBridge(process.env.OPL_BRIDGE_STATE_DIR);"
+                let proc = self.makeProcess(nodeExe, ["--input-type=module", "-e", script])
+                proc.currentDirectoryURL = companionDir
+                var env = proc.environment ?? [:]
+                env["OPL_BRIDGE_STATE_DIR"] = bridgeStateDir
+                proc.environment = env
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                try? proc.run()
+            }
         }
     }
 

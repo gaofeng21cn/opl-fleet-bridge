@@ -2759,6 +2759,7 @@ public struct FleetDispatchTabView: View {
         @Published var editingNodeID: String?
         @Published var displayName = ""
         @Published var nodeID = ""
+        @Published var pendingPowerTransition: [String: String] = [:]
     }
 
     public let host: FleetHostSlotPayload?
@@ -3021,9 +3022,29 @@ public struct FleetDispatchTabView: View {
         .opacity(isPureOffline ? 0.58 : 1.0)
     }
 
+    private func triggerNodePowerTransition(_ nodeId: String, state: String, action: String) {
+        ui.pendingPowerTransition[nodeId] = state
+        onSendAction(
+            FleetBridgeActionCommand(
+                targetSlot: .host,
+                action: action,
+                arguments: ["node_id": nodeId]
+            )
+        )
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(12))
+            if ui.pendingPowerTransition[nodeId] == state {
+                ui.pendingPowerTransition.removeValue(forKey: nodeId)
+            }
+        }
+    }
+
     private func nodeRowContent(_ node: FleetBridgeNodeItem, tint: Color, isPureOffline: Bool) -> some View {
         let isDark = colorScheme == .dark
-        return HStack(spacing: 9) {
+        let pendingPower = ui.pendingPowerTransition[node.nodeId]
+        let extraCaps = node.capabilityBadges.filter { $0 != .gpu || node.compactGpuBadgeText == nil }
+
+        return HStack(spacing: 8.5) {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(tint.opacity(node.isLocal ? (isDark ? 0.24 : 0.14) : (isDark ? 0.16 : 0.11)))
                 .frame(width: 30, height: 30)
@@ -3040,6 +3061,8 @@ public struct FleetDispatchTabView: View {
                         .font(.caption.weight(node.isLocal ? .bold : .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.92)
+                        .layoutPriority(1)
 
                     if node.isLocal {
                         Text("本机")
@@ -3048,6 +3071,7 @@ public struct FleetDispatchTabView: View {
                             .padding(.horizontal, 4.5)
                             .padding(.vertical, 1)
                             .background(tint.opacity(isDark ? 0.20 : 0.12), in: Capsule())
+                            .fixedSize()
                     }
 
                     if node.isController {
@@ -3069,7 +3093,7 @@ public struct FleetDispatchTabView: View {
                     }
                 }
 
-                HStack(spacing: 4.5) {
+                HStack(spacing: 4) {
                     nodeLiveStateBadge(node, tint: tint, isPureOffline: isPureOffline, isDark: isDark)
 
                     if let os = node.osFamily {
@@ -3080,49 +3104,87 @@ public struct FleetDispatchTabView: View {
                         nodeArchDieBadge(arch, isDark: isDark)
                     }
 
-                    ForEach(node.capabilityBadges) { cap in
+                    if let specText = node.compactComputeSpecText {
+                        nodeComputeSpecPill(specText, tooltip: node.computeSpecTooltip, isDark: isDark)
+                    }
+
+                    if let gpuText = node.compactGpuBadgeText {
+                        nodeGpuSpecPill(gpuText, tooltip: node.gpuBadgeTooltip ?? "独立 GPU", isDark: isDark)
+                    }
+
+                    ForEach(extraCaps) { cap in
                         nodeCapabilityBadge(cap, isDark: isDark)
                     }
                 }
                 .lineLimit(1)
             }
-
-            Spacer(minLength: 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             if !node.isLocal {
                 if node.liveState == .sleepingWakeable || (!node.liveState.isOnline && node.wakeCapable) {
+                    let isWaking = pendingPower == "waking"
                     Button {
-                        onSendAction(
-                            FleetBridgeActionCommand(
-                                targetSlot: .host,
-                                action: "wake_node",
-                                arguments: ["node_id": node.nodeId]
-                            )
-                        )
+                        triggerNodePowerTransition(node.nodeId, state: "waking", action: "wake_node")
                     } label: {
-                        Text("唤醒")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3.5)
-                            .background(Color.orange, in: Capsule())
+                        HStack(spacing: 3) {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text(isWaking ? "唤醒中" : "唤醒")
+                                .font(.system(size: 10.5, weight: .bold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8.5)
+                        .padding(.vertical, 3.5)
+                        .background(Color.orange.opacity(isWaking ? 0.72 : 1.0), in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .disabled(isWaking)
+                    .fixedSize()
+                    .help("发送局域网 WoL 魔术包远程唤醒此主机")
                 } else if node.liveState.isOnline && node.liveState != .leased && node.sleepCapable {
-                    Button("休眠") {
-                        onSendAction(
-                            FleetBridgeActionCommand(
-                                targetSlot: .host,
-                                action: "sleep_node",
-                                arguments: ["node_id": node.nodeId]
-                            )
-                        )
+                    if pendingPower == "sleeping" {
+                        Text("休眠中…")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(Color.orange.opacity(isDark ? 0.16 : 0.10), in: Capsule())
+                            .fixedSize()
+                    } else {
+                        Button {
+                            triggerNodePowerTransition(node.nodeId, state: "sleeping", action: "sleep_node")
+                        } label: {
+                            Image(systemName: "moon.zzz")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 22)
+                                .background(
+                                    isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.045),
+                                    in: Circle()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help("远程休眠：让该主机进入低功耗待命（需要时可随时唤醒）")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
                 }
             }
             Menu {
+                if !node.isLocal && node.liveState.isOnline && node.liveState != .leased && node.sleepCapable {
+                    Button {
+                        triggerNodePowerTransition(node.nodeId, state: "sleeping", action: "sleep_node")
+                    } label: {
+                        Label("令该主机进入休眠待命", systemImage: "moon.zzz")
+                    }
+                    Divider()
+                } else if !node.isLocal && (node.liveState == .sleepingWakeable || (!node.liveState.isOnline && node.wakeCapable)) {
+                    Button {
+                        triggerNodePowerTransition(node.nodeId, state: "waking", action: "wake_node")
+                    } label: {
+                        Label("远程唤醒该主机", systemImage: "bolt.fill")
+                    }
+                    Divider()
+                }
                 Button("编辑名称与节点 ID…") {
                     ui.displayName = node.displayName
                     ui.nodeID = node.nodeId
@@ -3279,6 +3341,38 @@ public struct FleetDispatchTabView: View {
         }
     }
 
+    private func nodeComputeSpecPill(_ text: String, tooltip: String, isDark: Bool) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .semibold, design: .rounded).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5.5)
+            .frame(height: 17)
+            .background(
+                isDark ? Color.white.opacity(0.075) : Color.black.opacity(0.045),
+                in: Capsule()
+            )
+            .fixedSize()
+            .help(tooltip)
+            .accessibilityLabel(tooltip)
+    }
+
+    private func nodeGpuSpecPill(_ text: String, tooltip: String, isDark: Bool) -> some View {
+        let gpuColor: Color = isDark ? .green : Color(red: 0.09, green: 0.56, blue: 0.29)
+        return HStack(spacing: 2.5) {
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 8, weight: .bold))
+            Text(text)
+                .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
+        }
+        .foregroundStyle(gpuColor)
+        .padding(.horizontal, 5.5)
+        .frame(height: 17)
+        .background(gpuColor.opacity(isDark ? 0.16 : 0.095), in: Capsule())
+        .fixedSize()
+        .help(tooltip)
+        .accessibilityLabel(tooltip)
+    }
+
     private func nodeArchDieBadge(_ arch: FleetNodeArchFamily, isDark: Bool) -> some View {
         let accent: Color = {
             switch arch {
@@ -3286,6 +3380,8 @@ public struct FleetDispatchTabView: View {
                 return isDark ? Color(red: 0.72, green: 0.60, blue: 1.0) : Color.indigo
             case .intelX86:
                 return isDark ? Color.cyan : Color(red: 0.04, green: 0.44, blue: 0.82)
+            case .amdX86:
+                return isDark ? .orange : Color(red: 0.82, green: 0.34, blue: 0.08)
             case .x86_64:
                 return .secondary
             }

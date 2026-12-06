@@ -89,6 +89,10 @@ struct DaemonBridgeNodeDTO: Decodable, Sendable {
     let live_state: String
     let hardware_summary: String?
     let labels: [String]?
+    let cpu_cores: Int?
+    let memory_gb: Int?
+    let gpu_summary: String?
+    let cpu_model: String?
     let active_lease_owner: String?
     let wake_capable: Bool
     let sleep_capable: Bool
@@ -600,11 +604,13 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             if let nodeId = command.arguments["node_id"], !nodeId.isEmpty {
                 let safe = nodeId.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "", options: .regularExpression)
                 runShell("\"\(NSHomeDirectory())/.local/bin/opl-fleet\" power wake \"\(safe)\" --wait 0 --json >/dev/null 2>&1 &")
+                scheduleImmediateBridgeProbe(delays: [3.0, 8.0, 16.0])
             }
         case "sleep_node":
             if let nodeId = command.arguments["node_id"], !nodeId.isEmpty {
                 let safe = nodeId.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "", options: .regularExpression)
                 runShell("\"\(NSHomeDirectory())/.local/bin/opl-fleet\" power sleep \"\(safe)\" --json >/dev/null 2>&1 &")
+                scheduleImmediateBridgeProbe(delays: [2.5, 6.5])
             }
         case "update_node_identity":
             updateNodeIdentityAsync(arguments: command.arguments)
@@ -1236,6 +1242,10 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                 liveState: FleetNodeLiveState(rawValue: item.live_state) ?? .offline,
                 hardwareSummary: item.hardware_summary,
                 labels: item.labels ?? [],
+                cpuCores: item.cpu_cores,
+                memoryGb: item.memory_gb,
+                gpuSummary: item.gpu_summary,
+                cpuModel: item.cpu_model,
                 activeLeaseOwner: item.active_lease_owner,
                 wakeCapable: item.wake_capable,
                 sleepCapable: item.sleep_capable,
@@ -1582,6 +1592,42 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             self?.refreshStatusAsync(checkFdaPrompt: false)
+        }
+    }
+
+    private func scheduleImmediateBridgeProbe(delays: [Double]) {
+        let runtimeDir = self.runtimeLocation.path
+        let stateDir = self.stateDir
+        let home = NSHomeDirectory()
+        Task { @MainActor [weak self] in
+            var prev = 0.0
+            for target in delays {
+                let delta = max(0.1, target - prev)
+                prev = target
+                try? await Task.sleep(nanoseconds: UInt64(delta * 1_000_000_000))
+                await Task.detached(priority: .utility) {
+                    guard let nodeResolved = Self.resolveNodeBinary() else { return }
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: nodeResolved.path)
+                    proc.arguments = nodeResolved.tsFlags + [
+                        "--input-type=module",
+                        "-e",
+                        "import { probeFleetNodesForBridge } from './src/remote-compute.ts'; await probeFleetNodesForBridge(process.env.OPL_BRIDGE_STATE_DIR);",
+                    ]
+                    proc.currentDirectoryURL = URL(fileURLWithPath: runtimeDir)
+                    var env = ProcessInfo.processInfo.environment
+                    env["HOME"] = home
+                    env["OPL_USER_HOME"] = home
+                    env["OPL_BRIDGE_STATE_DIR"] = stateDir
+                    env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
+                    proc.environment = env
+                    proc.standardOutput = FileHandle.nullDevice
+                    proc.standardError = FileHandle.nullDevice
+                    try? proc.run()
+                    proc.waitUntilExit()
+                }.value
+                self?.refreshStatusAsync(checkFdaPrompt: false)
+            }
         }
     }
 

@@ -357,11 +357,28 @@ async function readTailscale() {
   return Object.keys(payload).length ? [payload.Self, ...Object.values(object(payload.Peer))].map(object) : null;
 }
 
-function tailscaleOnline(host: Host, peers: Fields[] | null): boolean | null {
+function tailscalePeerInfo(host: Host, peers: Fields[] | null): { online: boolean | null; ip: string | null } {
   const name = string(host.route.tailscale_host)?.toLowerCase().replace(/\.$/, '');
-  if (!name || !peers) return null;
-  return peers.some((peer) => peer.Online === true && [peer.HostName, peer.DNSName]
-    .some((value) => string(value)?.toLowerCase().replace(/\.$/, '') === name));
+  if (!name || !peers) return { online: null, ip: null };
+  const shortTarget = name.split('.')[0];
+  const matched = peers.find((peer) => {
+    const candidates = [
+      string(peer.HostName),
+      string(peer.DNSName),
+      string(peer.DNSName)?.split('.')[0],
+    ]
+      .filter((v): v is string => Boolean(v))
+      .map((v) => v.toLowerCase().replace(/\.$/, ''));
+    return candidates.includes(name) || (Boolean(shortTarget) && candidates.includes(shortTarget));
+  });
+  if (!matched) return { online: false, ip: null };
+  const rawIps = strings(matched.TailscaleIPs) ?? [];
+  const ip = rawIps.find((addr) => isIP(addr) === 4) ?? rawIps.find((addr) => isIP(addr) !== 0) ?? null;
+  return { online: matched.Online === true, ip };
+}
+
+function tailscaleOnline(host: Host, peers: Fields[] | null): boolean | null {
+  return tailscalePeerInfo(host, peers).online;
 }
 
 export function remoteHostCounts() {
@@ -2479,6 +2496,123 @@ export function remoteTools(
  * Zero-SSH-storm live node probe (merges single `tailscale status --json` + millisecond LAN TCP connect)
  * and publishes both `~/.local/state/opl-flow/fleet/live_probes.json` and `${stateRoot}/fleet-bridge-host.json`.
  */
+interface NodeHardwareBrief {
+  cpu_cores: number | null;
+  memory_gb: number | null;
+  gpu_summary: string | null;
+  cpu_model: string | null;
+}
+
+function compactDiscreteGpuSummary(rawGpus: unknown[]): string | null {
+  for (const item of rawGpus) {
+    const gpu = object(item);
+    const rawName = string(gpu.name)?.trim();
+    if (!rawName) continue;
+    // Skip integrated SoC / motherboard display adapters so only discrete/dedicated GPUs get a GPU badge
+    if (/^apple\s+m\d/i.test(rawName)) continue;
+    if (/\bintel\b.*\b(?:uhd|hd\s+graphics|iris)\b/i.test(rawName)) continue;
+    if (/microsoft\s+basic\s+render|virtual\s+display|parsec|idd/i.test(rawName)) continue;
+
+    let vramGb: number | null = null;
+    if (typeof gpu.memory_bytes === 'number' && Number.isFinite(gpu.memory_bytes) && gpu.memory_bytes > 0) {
+      vramGb = Math.max(1, Math.round(gpu.memory_bytes / (1024 ** 3)));
+    } else if (typeof gpu.memory === 'string') {
+      const m = gpu.memory.match(/(\d+(?:\.\d+)?)\s*g(?:i?b)?/i);
+      if (m) vramGb = Math.max(1, Math.round(Number.parseFloat(m[1])));
+    }
+    const cleaned = rawName
+      .replace(/^(?:NVIDIA\s+GeForce\s+|NVIDIA\s+|AMD\s+)/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return vramGb ? `${cleaned} ${vramGb}G` : cleaned;
+  }
+  return null;
+}
+
+function parseInventoryHardwareBrief(invRaw: unknown): NodeHardwareBrief | null {
+  const inv = object(invRaw);
+  const hw = object(inv.hardware);
+  if (!Object.keys(hw).length) return null;
+  const cpuModel = string(hw.cpu_model)?.trim() || null;
+  const cpuCores = typeof hw.logical_cores === 'number' && Number.isFinite(hw.logical_cores) && hw.logical_cores > 0
+    ? Math.round(hw.logical_cores)
+    : null;
+  const memoryGb = typeof hw.memory_bytes === 'number' && Number.isFinite(hw.memory_bytes) && hw.memory_bytes > 0
+    ? Math.max(1, Math.round(hw.memory_bytes / (1024 ** 3)))
+    : null;
+  const gpuSummary = Array.isArray(hw.gpus) ? compactDiscreteGpuSummary(hw.gpus) : null;
+  if (cpuCores === null && memoryGb === null && !gpuSummary && !cpuModel) return null;
+  return { cpu_cores: cpuCores, memory_gb: memoryGb, gpu_summary: gpuSummary, cpu_model: cpuModel };
+}
+
+async function loadFleetHardwareBriefs(resolvedFleetState: string): Promise<Map<string, NodeHardwareBrief>> {
+  const briefs = new Map<string, NodeHardwareBrief>();
+  const cachePath = path.join(resolvedFleetState, 'assets_hardware_cache.json');
+  let cacheFresh = false;
+  try {
+    const st = fs.statSync(cachePath);
+    cacheFresh = Date.now() - st.mtimeMs < 30 * 60 * 1000;
+    const cached = readObject(cachePath);
+    for (const [nid, val] of Object.entries(object(cached.nodes))) {
+      const entry = object(val);
+      briefs.set(nid, {
+        cpu_cores: typeof entry.cpu_cores === 'number' ? entry.cpu_cores : null,
+        memory_gb: typeof entry.memory_gb === 'number' ? entry.memory_gb : null,
+        gpu_summary: string(entry.gpu_summary) ?? null,
+        cpu_model: string(entry.cpu_model) ?? null,
+      });
+    }
+  } catch {
+    // cache absent or unreadable
+  }
+
+  if (!cacheFresh) {
+    const { pointer } = fleetPaths();
+    const instanceRaw = string(readObject(pointer).path);
+    const instanceDir = instanceRaw ? expandHome(instanceRaw) : undefined;
+    if (instanceDir && fs.existsSync(path.join(instanceDir, '.git'))) {
+      for (const gitRef of ['origin/state:ASSETS.json', 'state:ASSETS.json']) {
+        const gitRes = await run('git', ['-C', instanceDir, 'show', gitRef], 2500, 4 * 1024 * 1024).catch(() => null);
+        if (gitRes && gitRes.code === 0 && !gitRes.stdoutTruncated) {
+          const catalog = parseObject(gitRes.stdout.toString('utf8'));
+          if (Array.isArray(catalog.nodes)) {
+            const serialized: Record<string, NodeHardwareBrief> = {};
+            for (const rawNode of catalog.nodes) {
+              const n = object(rawNode);
+              const nid = string(n.node_id);
+              const parsed = nid ? parseInventoryHardwareBrief(n.inventory) : null;
+              if (nid && parsed) {
+                briefs.set(nid, parsed);
+                serialized[nid] = parsed;
+              }
+            }
+            if (Object.keys(serialized).length > 0) {
+              try {
+                atomicWriteJsonFormatted(cachePath, { updated_at: new Date().toISOString(), nodes: serialized }, 0o600);
+              } catch {
+                // ignore cache write failure
+              }
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Always overlay real-time local inventory.json when available
+  const localInvPath = path.join(resolvedFleetState, 'inventory.json');
+  if (fs.existsSync(localInvPath)) {
+    const localInv = readObject(localInvPath);
+    const localId = string(localInv.node_id);
+    const parsedLocal = parseInventoryHardwareBrief(localInv);
+    if (localId && parsedLocal) {
+      briefs.set(localId, parsedLocal);
+    }
+  }
+  return briefs;
+}
+
 export async function probeFleetNodesForBridge(stateRoot?: string): Promise<BridgeNodeSnapshot[]> {
   const { hosts } = loadRegistry();
   const entries = [...hosts.values()].sort((a, b) => {
@@ -2488,7 +2622,12 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
       ? Number(b.metadata.priority ?? object(b.metadata.scheduling).priority) : 500;
     return (pb - pa) || a.id.localeCompare(b.id);
   });
-  const peers = entries.length ? await readTailscale() : null;
+  const { stateRoot: explicitFleetState } = fleetPaths();
+  const resolvedFleetState = explicitFleetState || path.join(home(), '.local/state/opl-flow/fleet');
+  const [peers, hardwareBriefs] = await Promise.all([
+    entries.length ? readTailscale() : Promise.resolve(null),
+    entries.length ? loadFleetHardwareBriefs(resolvedFleetState) : Promise.resolve(new Map<string, NodeHardwareBrief>()),
+  ]);
   const nowIso = new Date().toISOString();
   const liveProbesMap: Record<string, { online: boolean; channel: string | null; tailscale_online: boolean | null; probed_at: string }> = {};
 
@@ -2514,7 +2653,8 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
 
   const snapshots: BridgeNodeSnapshot[] = await Promise.all(entries.map(async (host) => {
     const summary = hostSummary(host);
-    const tsOnline = tailscaleOnline(host, peers);
+    const tsPeer = tailscalePeerInfo(host, peers);
+    const tsControlOnline = tsPeer.online;
     let lanOnline = false;
     const lanAddr = string(host.route.lan_host);
     const rawPort = host.route.lan_probe_port ?? object(host.route.power_control).lan_probe_port;
@@ -2522,12 +2662,18 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
     if (!host.isLocal && lanAddr) {
       lanOnline = await tcpProbe(lanAddr, probePort, 750);
     }
-    const online = host.isLocal || lanOnline || tsOnline === true;
-    const channel = host.isLocal ? 'local' : lanOnline ? 'lan' : tsOnline === true ? 'tailscale_or_ssh' : null;
+    // Guard against stale Tailscale Online=true when a machine just suspended (S3 / Modern Standby):
+    // if Tailscale reports Online and provides a Tailscale IP, verify its SSH TCP port actually responds.
+    let tsVerifiedOnline = tsControlOnline === true;
+    if (!host.isLocal && !lanOnline && tsVerifiedOnline && tsPeer.ip) {
+      tsVerifiedOnline = await tcpProbe(tsPeer.ip, probePort, 900);
+    }
+    const online = host.isLocal || lanOnline || tsVerifiedOnline;
+    const channel = host.isLocal ? 'local' : lanOnline ? 'lan' : tsVerifiedOnline ? 'tailscale_or_ssh' : null;
     liveProbesMap[host.id] = {
       online,
       channel,
-      tailscale_online: tsOnline,
+      tailscale_online: tsVerifiedOnline ? true : (tsControlOnline === null ? null : false),
       probed_at: nowIso,
     };
     const leaseOwner = leaseOwners.get(host.id) ?? null;
@@ -2536,11 +2682,12 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
       ? 'leased'
       : host.isLocal || lanOnline
         ? 'ready_lan'
-        : tsOnline === true
+        : tsVerifiedOnline
           ? 'ready_tailscale'
           : wakeCapable
             ? 'sleeping_wakeable'
             : 'offline';
+    const hwBrief = hardwareBriefs.get(host.id) ?? parseInventoryHardwareBrief({ hardware: host.metadata.hardware });
     return {
       node_id: host.id,
       display_name: summary.display_name,
@@ -2549,6 +2696,10 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
       live_state: liveState,
       hardware_summary: summary.labels.join(' · ') || null,
       labels: summary.labels,
+      cpu_cores: hwBrief?.cpu_cores ?? null,
+      memory_gb: hwBrief?.memory_gb ?? null,
+      gpu_summary: hwBrief?.gpu_summary ?? null,
+      cpu_model: hwBrief?.cpu_model ?? null,
       active_lease_owner: leaseOwner,
       wake_capable: wakeCapable,
       sleep_capable: summary.sleep_configured,
@@ -2557,8 +2708,6 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
     };
   }));
 
-  const { stateRoot: explicitFleetState } = fleetPaths();
-  const resolvedFleetState = explicitFleetState || path.join(home(), '.local/state/opl-flow/fleet');
   const liveProbesFile = entries.some((h) => h.source !== 'companion_config')
     ? path.join(resolvedFleetState, 'live_probes.json')
     : undefined;

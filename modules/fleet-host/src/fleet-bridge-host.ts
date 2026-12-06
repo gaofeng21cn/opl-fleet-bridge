@@ -52,6 +52,10 @@ export interface BridgeNodeSnapshot {
   live_state: 'ready_lan' | 'ready_tailscale' | 'leased' | 'sleeping_wakeable' | 'drift' | 'offline';
   hardware_summary: string | null;
   labels?: string[];
+  cpu_cores?: number | null;
+  memory_gb?: number | null;
+  gpu_summary?: string | null;
+  cpu_model?: string | null;
   active_lease_owner: StringOrNull;
   wake_capable: boolean;
   sleep_capable: boolean;
