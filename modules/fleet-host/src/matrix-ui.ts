@@ -51,6 +51,166 @@ export function computeBspRects(paneIds: string[], viewportAspect = 16 / 9): Bsp
   return out;
 }
 
+export function renderMatrixAuthHtml(opts: { version?: string } = {}): string {
+  const version = String(opts.version || '0.3.7').replace(/[<>"'&]/g, '');
+  return `<!DOCTYPE html>
+<html lang="zh-CN" data-theme="phosphor">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OPL Fleet Matrix · Access Gate</title>
+<style>
+  :root {
+    --bg: #040806;
+    --panel: rgba(8, 15, 12, 0.92);
+    --border: rgba(0, 255, 156, 0.32);
+    --accent: #00ff9c;
+    --accent-dim: rgba(0, 255, 156, 0.12);
+    --text: #dafae8;
+    --muted: #6ea48b;
+    --err: #ff4769;
+    --font-mono: "JetBrains Mono", "SF Mono", "Menlo", "Monaco", monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%;
+    background:
+      radial-gradient(circle at 50% 35%, rgba(0, 255, 156, 0.08), transparent 55%),
+      linear-gradient(rgba(0, 255, 156, 0.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(0, 255, 156, 0.03) 1px, transparent 1px),
+      var(--bg);
+    background-size: 100% 100%, 28px 28px, 28px 28px, 100% 100%;
+    color: var(--text);
+    font-family: var(--font-mono);
+    display: grid;
+    place-items: center;
+    padding: 20px;
+  }
+  .gate-card {
+    width: min(100%, 500px);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7), 0 0 32px rgba(0, 255, 156, 0.08);
+    padding: 26px 28px;
+    position: relative;
+  }
+  .gate-card::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border: 1px solid transparent;
+    background: linear-gradient(135deg, rgba(0, 255, 156, 0.4), transparent 22%, transparent 78%, rgba(0, 255, 156, 0.4)) border-box;
+    -webkit-mask: linear-gradient(#fff 0 0) padding-box, linear-gradient(#fff 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+  }
+  .gate-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--err);
+    letter-spacing: 0.14em;
+    margin-bottom: 14px;
+  }
+  h1 {
+    font-size: 18px;
+    letter-spacing: 0.08em;
+    color: var(--accent);
+    margin-bottom: 8px;
+  }
+  p {
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--muted);
+    margin-bottom: 18px;
+  }
+  form { display: flex; gap: 8px; margin-bottom: 16px; }
+  input {
+    flex: 1;
+    background: rgba(0, 0, 0, 0.45);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 9px 11px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    outline: none;
+  }
+  input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-dim); }
+  button {
+    background: var(--accent-dim);
+    border: 1px solid var(--accent);
+    color: var(--accent);
+    padding: 9px 14px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  button:hover { background: var(--accent); color: #02120a; }
+  .hint-box {
+    border-top: 1px solid rgba(0, 255, 156, 0.16);
+    padding-top: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .cmd-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: rgba(0, 0, 0, 0.4);
+    border: 1px solid rgba(0, 255, 156, 0.18);
+    padding: 6px 10px;
+    color: var(--text);
+  }
+  .cmd-row button {
+    padding: 3px 8px;
+    font-size: 10px;
+  }
+</style>
+</head>
+<body>
+  <section class="gate-card" aria-label="Matrix Access Gate">
+    <div class="gate-head">
+      <span>HTTP 401 // TOKEN REQUIRED</span>
+      <span>MATRIX v${version}</span>
+    </div>
+    <h1>OPL FLEET MATRIX // GATE LOCKED</h1>
+    <p>本视窗由独立只读令牌保护，防止局域网越权探测。请粘贴本机 <code style="color:var(--text)">matrix-view.token</code> 解锁（一次鉴权后将写入 HttpOnly 会话 Cookie 支持刷新），或使用下方快捷入口打开。</p>
+    <form method="GET" action="/matrix">
+      <input type="password" name="token" placeholder="粘贴 matrix-view.token…" autocomplete="off" required />
+      <button type="submit">UNLOCK ↵</button>
+    </form>
+    <div class="hint-box">
+      <div>快捷方式：右键右上角菜单栏 <b style="color:var(--text)">OPL Fleet Bridge</b> 图标 → 打开算力矩阵视窗（<b style="color:var(--text)">⌘M</b>）</div>
+      <div class="cmd-row">
+        <code>opl-fleet matrix</code>
+        <button type="button" id="copy-cli">COPY CMD</button>
+      </div>
+    </div>
+  </section>
+  <script>
+    const copyBtn = document.getElementById('copy-cli');
+    if (copyBtn) {
+      copyBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText('opl-fleet matrix');
+          copyBtn.textContent = 'COPIED ✓';
+          setTimeout(() => { copyBtn.textContent = 'COPY CMD'; }, 1400);
+        } catch {}
+      };
+    }
+  </script>
+</body>
+</html>`;
+}
+
 export function renderMatrixHtml(opts: { version?: string } = {}): string {
   const version = String(opts.version || '0.3.7').replace(/[<>"'&]/g, '');
   return `<!DOCTYPE html>
@@ -61,42 +221,48 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
 <title>OPL Fleet Matrix · Live Dispatch Wall</title>
 <style>
   :root {
-    --bg: #050807;
-    --bg-elev: rgba(10, 18, 15, 0.88);
-    --pane-bg: rgba(6, 12, 10, 0.94);
+    --bg: #040807;
+    --bg-elev: rgba(8, 15, 13, 0.90);
+    --pane-bg: rgba(5, 11, 9, 0.94);
+    --hud-bg: rgba(6, 13, 10, 0.78);
     --border: rgba(0, 255, 156, 0.24);
-    --border-active: rgba(0, 255, 156, 0.72);
+    --border-active: rgba(0, 255, 156, 0.74);
     --accent: #00ff9c;
-    --accent-dim: rgba(0, 255, 156, 0.14);
-    --text: #d8f8e8;
-    --muted: #6fa38b;
+    --accent-2: #38e8ff;
+    --accent-dim: rgba(0, 255, 156, 0.13);
+    --text: #dafae8;
+    --muted: #6ba189;
     --ok: #00ff9c;
     --err: #ff3b5c;
     --warn: #ffb000;
     --font-mono: "JetBrains Mono", "SF Mono", "Menlo", "Monaco", "Consolas", monospace;
   }
   html[data-theme="amber"] {
-    --bg: #090603;
-    --bg-elev: rgba(20, 14, 6, 0.90);
-    --pane-bg: rgba(13, 9, 4, 0.95);
-    --border: rgba(255, 176, 0, 0.26);
-    --border-active: rgba(255, 176, 0, 0.78);
+    --bg: #080502;
+    --bg-elev: rgba(18, 12, 5, 0.91);
+    --pane-bg: rgba(12, 8, 3, 0.95);
+    --hud-bg: rgba(16, 10, 4, 0.78);
+    --border: rgba(255, 176, 0, 0.28);
+    --border-active: rgba(255, 176, 0, 0.80);
     --accent: #ffb000;
+    --accent-2: #ffe082;
     --accent-dim: rgba(255, 176, 0, 0.14);
     --text: #ffe9b8;
-    --muted: #b0893e;
+    --muted: #ad843a;
     --ok: #ffd166;
   }
   html[data-theme="obsidian"] {
-    --bg: #06090f;
-    --bg-elev: rgba(13, 18, 28, 0.90);
-    --pane-bg: rgba(9, 13, 22, 0.95);
-    --border: rgba(88, 166, 255, 0.24);
-    --border-active: rgba(88, 166, 255, 0.75);
+    --bg: #05080f;
+    --bg-elev: rgba(10, 16, 28, 0.91);
+    --pane-bg: rgba(7, 11, 20, 0.95);
+    --hud-bg: rgba(8, 14, 24, 0.78);
+    --border: rgba(88, 166, 255, 0.26);
+    --border-active: rgba(88, 166, 255, 0.78);
     --accent: #58a6ff;
+    --accent-2: #38d891;
     --accent-dim: rgba(88, 166, 255, 0.14);
     --text: #e6edf3;
-    --muted: #7d8590;
+    --muted: #7c8b9e;
     --ok: #3fb950;
   }
 
@@ -109,16 +275,15 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     -webkit-font-smoothing: antialiased;
   }
 
-  /* Optional subtle CRT scanline overlay */
   html[data-crt="on"] body::after {
     content: "";
     position: fixed; inset: 0;
     pointer-events: none; z-index: 900;
     background:
       linear-gradient(rgba(18, 16, 16, 0) 50%, rgba(0, 0, 0, 0.22) 50%),
-      radial-gradient(circle at center, transparent 62%, rgba(0, 0, 0, 0.42) 100%);
+      radial-gradient(circle at center, transparent 60%, rgba(0, 0, 0, 0.44) 100%);
     background-size: 100% 3px, 100% 100%;
-    opacity: 0.55;
+    opacity: 0.52;
   }
 
   #app {
@@ -145,7 +310,9 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     width: 8px; height: 8px; border-radius: 50%;
     background: var(--accent);
     box-shadow: 0 0 10px var(--accent);
-    animation: pulse 2s infinite ease-in-out;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .pulse-dot { animation: pulse 2.2s infinite ease-in-out; }
   }
   .pulse-dot.disconnected {
     background: var(--err);
@@ -159,6 +326,7 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
   .hud-stats {
     display: flex; align-items: center; gap: 14px;
     color: var(--muted); font-size: 11px;
+    font-variant-numeric: tabular-nums;
   }
   .hud-stats b { color: var(--text); font-weight: 600; }
 
@@ -169,12 +337,12 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     background: rgba(255, 255, 255, 0.03);
     color: var(--text);
     border: 1px solid var(--border);
-    border-radius: 4px;
+    border-radius: 3px;
     padding: 4px 9px;
     font-family: var(--font-mono);
     font-size: 11px;
     cursor: pointer;
-    transition: all 140ms ease;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
     white-space: nowrap;
   }
   .btn:hover {
@@ -199,72 +367,301 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
   #bsp-stage {
     position: relative;
     width: 100%; height: 100%;
+    z-index: 4;
+    pointer-events: none;
   }
 
-  /* Ambient Standby Radar when 0 panes are active */
+  /* Cyberdeck Tactical Radar Standby (0 active panes) */
   #standby {
     position: absolute; inset: 0;
-    display: flex; flex-direction: column;
-    align-items: center; justify-content: center;
-    gap: 22px;
-    transition: opacity 280ms ease;
+    overflow: hidden;
+    transition: opacity 240ms ease;
     z-index: 2;
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 640px;
   }
   #standby.hidden {
-    opacity: 0; pointer-events: none;
+    opacity: 0;
+    pointer-events: none;
   }
-  .radar-ring {
+  #standby-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  .hud-overlay {
     position: relative;
-    width: 168px; height: 168px;
-    border-radius: 50%;
+    z-index: 3;
+    width: 100%;
+    height: 100%;
+    display: grid;
+    grid-template-columns: 274px minmax(0, 1fr) 288px;
+    gap: 12px;
+    padding: 12px;
+    pointer-events: none;
+  }
+  .hud-col {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: var(--hud-bg);
     border: 1px solid var(--border);
-    display: flex; align-items: center; justify-content: center;
-    background: radial-gradient(circle, var(--accent-dim) 0%, transparent 70%);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    pointer-events: auto;
+    position: relative;
+    clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
   }
-  .radar-ring::before {
-    content: "";
-    position: absolute; inset: 28px;
-    border-radius: 50%;
-    border: 1px dashed var(--border);
+  .hud-col-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 11px;
+    border-bottom: 1px solid var(--border);
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: var(--accent);
+    background: rgba(255, 255, 255, 0.02);
+    flex-shrink: 0;
   }
-  .radar-sweep {
-    position: absolute; inset: 0;
-    border-radius: 50%;
-    background: conic-gradient(from 0deg, transparent 0deg, transparent 290deg, var(--accent-dim) 345deg, var(--accent) 360deg);
-    mask-image: radial-gradient(circle, transparent 14%, black 16%);
-    -webkit-mask-image: radial-gradient(circle, transparent 14%, black 16%);
-    opacity: 0.45;
-    animation: spin 4.8s linear infinite;
+  .hud-col-head span.sub {
+    color: var(--muted);
+    font-weight: 500;
+    letter-spacing: 0.06em;
   }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  .radar-core {
-    font-size: 11px; letter-spacing: 0.14em; color: var(--accent);
-    text-align: center; z-index: 2;
+
+  /* Left: Tactical Node Topology Matrix */
+  #node-roster {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
   }
-  .standby-sub {
-    color: var(--muted); font-size: 12px; text-align: center; max-width: 560px; line-height: 1.6;
+  .node-row {
+    width: 100%;
+    text-align: left;
+    background: rgba(255, 255, 255, 0.02);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    padding: 7px 9px;
+    color: var(--text);
+    font-family: var(--font-mono);
+    cursor: pointer;
+    transition: border-color 140ms ease, background-color 140ms ease, transform 140ms ease;
+    clip-path: polygon(0 0, calc(100% - 7px) 0, 100% 7px, 100% 100%, 0 100%);
   }
-  #bridge-grid {
-    display: flex; flex-wrap: wrap; justify-content: center; gap: 8px;
-    max-width: 880px; padding: 0 16px;
+  .node-row:hover,
+  .node-row.locked {
+    border-color: var(--border-active);
+    background: var(--accent-dim);
   }
-  .node-pill {
-    display: flex; align-items: center; gap: 7px;
+  .node-row-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 4px;
+  }
+  .node-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .node-title span.label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .node-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+    background: var(--muted);
+  }
+  .node-dot.ready_lan { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .node-dot.ready_tailscale { background: var(--accent-2); box-shadow: 0 0 8px var(--accent-2); }
+  .node-dot.leased { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+  .node-dot.sleeping_wakeable { background: #6aa9ff; box-shadow: 0 0 6px rgba(106, 169, 255, 0.6); }
+
+  .sig-bars {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 11px;
+    flex-shrink: 0;
+  }
+  .sig-bars i {
+    display: block;
+    width: 3px;
+    background: rgba(255, 255, 255, 0.14);
+  }
+  .sig-bars i:nth-child(1) { height: 3px; }
+  .sig-bars i:nth-child(2) { height: 6px; }
+  .sig-bars i:nth-child(3) { height: 8px; }
+  .sig-bars i:nth-child(4) { height: 11px; }
+  .sig-bars.s4 i { background: var(--ok); }
+  .sig-bars.s3 i:nth-child(-n+3) { background: var(--accent-2); }
+  .sig-bars.s2 i:nth-child(-n+2) { background: var(--warn); }
+  .sig-bars.s1 i:nth-child(1) { background: #6aa9ff; }
+
+  .node-row-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 10px;
+    color: var(--muted);
+    letter-spacing: 0.03em;
+  }
+  .node-row-meta .id-code {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .node-tag {
+    color: var(--accent);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .node-tag.leased { color: var(--warn); }
+
+  /* Center: Open Radar HUD Corners & Bottom Deck */
+  .hud-center {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-width: 0;
+    pointer-events: none;
+  }
+  .center-reticle-bar {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    padding: 4px 6px;
+    font-size: 10px;
+    letter-spacing: 0.12em;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .corner-box {
+    background: var(--hud-bg);
+    border: 1px solid var(--border);
     padding: 5px 10px;
-    border: 1px solid var(--border);
-    border-radius: 5px;
-    background: var(--pane-bg);
-    font-size: 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
-  .node-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
-  .node-dot.ready_lan, .node-dot.ready_tailscale { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
-  .node-dot.leased { background: var(--warn); box-shadow: 0 0 6px var(--warn); }
-  .node-dot.sleeping_wakeable { background: #58a6ff; }
+  .corner-box b { color: var(--accent); font-weight: 700; }
+  .center-deck {
+    pointer-events: auto;
+    align-self: center;
+    background: var(--hud-bg);
+    border: 1px solid var(--border-active);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    padding: 9px 14px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 22px var(--accent-dim);
+    clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);
+    margin-bottom: 4px;
+  }
+  .deck-clock {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--accent);
+    letter-spacing: 0.08em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .deck-counts {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 10.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .deck-counts b { color: var(--text); }
+  .deck-keys {
+    font-size: 10px;
+    color: var(--muted);
+    letter-spacing: 0.06em;
+    white-space: nowrap;
+  }
+
+  /* Right: Kernel Bus Live Stream */
+  .spark-wrap {
+    height: 44px;
+    border-bottom: 1px solid var(--border);
+    padding: 6px 10px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    flex-shrink: 0;
+    background: rgba(0, 0, 0, 0.25);
+  }
+  .spark-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 9.5px;
+    color: var(--muted);
+    letter-spacing: 0.09em;
+  }
+  #kernel-spark {
+    width: 100%;
+    height: 20px;
+    display: block;
+  }
+  #kernel-log {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px 10px;
+    font-size: 10.5px;
+    line-height: 1.5;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+  .klog-row {
+    display: flex;
+    gap: 6px;
+    align-items: baseline;
+    word-break: break-all;
+  }
+  .klog-ts { color: var(--muted); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .klog-tag { color: var(--accent); font-weight: 700; flex-shrink: 0; }
+  .klog-tag.warn { color: var(--warn); }
+  .klog-tag.err { color: var(--err); }
+  .klog-msg { color: var(--text); opacity: 0.88; }
+
+  @media (max-width: 1020px) {
+    .hud-overlay {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: 1fr auto;
+    }
+    .hud-col { display: none; }
+    .center-deck { flex-wrap: wrap; justify-content: center; gap: 8px; }
+    .deck-keys { display: none; }
+  }
 
   /* Flat Keyed BSP Terminal Pane */
   .pane {
     position: absolute;
     padding: 3px;
+    pointer-events: auto;
     transition:
       left 340ms cubic-bezier(0.22, 1, 0.36, 1),
       top 340ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -273,6 +670,11 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
       opacity 260ms ease,
       transform 260ms ease;
     z-index: 5;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .pane {
+      transition: opacity 150ms ease;
+    }
   }
   .pane.spawning {
     animation: paneSpawn 240ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -310,7 +712,6 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     box-shadow: 0 0 18px rgba(255, 59, 92, 0.22);
   }
 
-  /* 2px Linger / Activity Bar */
   .linger-track {
     height: 2px; width: 100%;
     background: rgba(255, 255, 255, 0.05);
@@ -326,7 +727,6 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
   .pane[data-status="failed"] .linger-fill,
   .pane[data-status="timed_out"] .linger-fill { background: var(--err); }
 
-  /* Pane Header HUD */
   .pane-head {
     display: flex; align-items: center; justify-content: space-between;
     padding: 5px 8px;
@@ -361,6 +761,7 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
   }
   .pane-timer {
     font-size: 10.5px; color: var(--muted); white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
   .icon-btn {
     background: transparent; border: 1px solid transparent;
@@ -372,7 +773,6 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     color: var(--accent); border-color: var(--border); background: var(--accent-dim);
   }
 
-  /* Terminal Output Stream */
   .pane-body {
     flex: 1;
     overflow-y: auto; overflow-x: hidden;
@@ -392,7 +792,6 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
   }
   .jump-live.visible { display: block; }
 
-  /* Bottom Dock for minimized long-running daemons */
   #dock {
     display: none; align-items: center; gap: 6px;
     padding: 4px 10px;
@@ -418,7 +817,7 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     <div class="brand">
       <span id="conn-dot" class="pulse-dot"></span>
       <span>OPL FLEET MATRIX</span>
-      <span style="color:var(--muted);font-weight:400;font-size:10px;">v${version} · BSP LIVE WALL</span>
+      <span style="color:var(--muted);font-weight:400;font-size:10px;">v${version} · CYBERDECK</span>
     </div>
     <div class="hud-stats">
       <span>PANES <b id="stat-panes">0</b></span>
@@ -427,9 +826,11 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
       <span id="stat-conn">CONNECTING…</span>
     </div>
     <div class="toolbar">
-      <button class="btn primary" id="btn-demo" title="演示 5 节点并发动态分屏与回收">▶ SIMULATE SWARM</button>
-      <button class="btn" id="btn-theme" title="切换视觉配色 (Phosphor / Amber / Obsidian)">THEME: PHOSPHOR</button>
-      <button class="btn" id="btn-crt" title="开关微扫描线质感">CRT: ON</button>
+      <button class="btn primary" id="btn-demo" title="演示 5 节点并发动态分屏与回收 (S)">▶ SIMULATE SWARM</button>
+      <button class="btn" id="btn-radar" title="暂停或恢复战术雷达动效 (P)">⏸ RADAR</button>
+      <button class="btn" id="btn-link" title="复制可直接在任意浏览器打开的 Matrix 链接">🔗 LINK</button>
+      <button class="btn" id="btn-theme" title="切换视觉配色 (T)">THEME: PHOSPHOR</button>
+      <button class="btn" id="btn-crt" title="开关微扫描线质感 (C)">CRT: ON</button>
       <button class="btn" id="btn-clear" title="立即回收所有已结束窗格">CLEAR DONE</button>
       <button class="btn" id="btn-fs" title="全屏模式 (F)">⛶ FULL</button>
     </div>
@@ -437,15 +838,54 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
 
   <main id="stage-wrap">
     <div id="standby">
-      <div class="radar-ring">
-        <div class="radar-sweep"></div>
-        <div class="radar-core">FLEET<br/>STANDBY</div>
+      <canvas id="standby-canvas" aria-hidden="true"></canvas>
+      <div class="hud-overlay">
+        <aside class="hud-col" aria-label="Node Topology">
+          <div class="hud-col-head">
+            <span>NODE TOPOLOGY</span>
+            <span class="sub" id="hud-node-count">0/0 READY</span>
+          </div>
+          <div id="node-roster"></div>
+        </aside>
+
+        <section class="hud-center" aria-label="Tactical Radar Deck">
+          <div class="center-reticle-bar">
+            <div class="corner-box">
+              <span>SECTOR // <b>OPL-FLEET-CORE</b></span>
+              <span id="hud-target">TARGET // AUTO-ROUTING</span>
+            </div>
+            <div class="corner-box" style="text-align:right">
+              <span>PORT // <b>LOOPBACK:${'38475'}</b></span>
+              <span id="hud-mesh-tier">MESH // 3-RING ORBITAL</span>
+            </div>
+          </div>
+          <div class="center-deck">
+            <span class="deck-clock" id="deck-clock">00:00:00.000</span>
+            <div class="deck-counts" id="deck-counts">
+              <span>NODES <b>0</b></span>
+              <span>ONLINE <b>0</b></span>
+              <span>WOL <b>0</b></span>
+            </div>
+            <button class="btn primary" id="btn-deck-demo" type="button">▶ SIMULATE SWARM</button>
+            <span class="deck-keys">[S] SWARM · [T] THEME · [C] CRT · [P] RADAR · [F] FULL</span>
+          </div>
+        </section>
+
+        <aside class="hud-col" aria-label="Dispatch Kernel Bus">
+          <div class="hud-col-head">
+            <span>DISPATCH KERNEL</span>
+            <span class="sub">LIVE BUS</span>
+          </div>
+          <div class="spark-wrap">
+            <div class="spark-head">
+              <span>HEARTBEAT PULSE</span>
+              <span id="spark-status">IDLE // LISTENING</span>
+            </div>
+            <canvas id="kernel-spark"></canvas>
+          </div>
+          <div id="kernel-log"></div>
+        </aside>
       </div>
-      <div class="standby-sub">
-        实时监听 <b>opl-remote-compute</b> · <b>opl-agent-runner</b> · <b>opl-fleet run</b> 命令流。<br/>
-        任务投递瞬间自动按长宽比递归二分切屏，滚动 ANSI 输出，完成后倒计时平滑回收。
-      </div>
-      <div id="bridge-grid"></div>
     </div>
     <div id="bsp-stage"></div>
   </main>
@@ -465,7 +905,15 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
 
   const stageEl = document.getElementById('bsp-stage');
   const standbyEl = document.getElementById('standby');
-  const bridgeGridEl = document.getElementById('bridge-grid');
+  const standbyCanvas = document.getElementById('standby-canvas');
+  const sparkCanvas = document.getElementById('kernel-spark');
+  const rosterEl = document.getElementById('node-roster');
+  const kernelLogEl = document.getElementById('kernel-log');
+  const hudNodeCountEl = document.getElementById('hud-node-count');
+  const hudTargetEl = document.getElementById('hud-target');
+  const deckClockEl = document.getElementById('deck-clock');
+  const deckCountsEl = document.getElementById('deck-counts');
+  const sparkStatusEl = document.getElementById('spark-status');
   const dockEl = document.getElementById('dock');
   const connDot = document.getElementById('conn-dot');
   const statPanes = document.getElementById('stat-panes');
@@ -474,10 +922,381 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
   const statConn = document.getElementById('stat-conn');
 
   const MAX_DOM_LINES = 500;
-  const panes = new Map(); // paneId -> { data, el, bodyEl, headMetaEl, timerEl, lingerEl, pinBtn, jumpBtn, stickBottom, partial }
+  const MAX_KERNEL_LOGS = 42;
+  const panes = new Map();
   let bridgeNodes = [];
+  let prevNodeStates = new Map();
+  let lockedNodeId = null;
+  let hoveredNodeId = null;
   let linesThisSec = 0;
   let displayRate = 0;
+  let radarPaused = false;
+  let standbySkipped = false;
+  let pageHidden = document.hidden;
+  let reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let radarRaf = 0;
+  let radarStartMs = performance.now();
+  const sparkSamples = new Array(36).fill(0.12);
+  let lastRenderedStandby = false;
+
+  // Rain columns for faint edge-only matrix depth
+  const EDGE_CHARS = '0123456789ABCDEF#/+:';
+  const rainCols = Array.from({ length: 18 }, (_, idx) => ({
+    side: idx < 9 ? 'left' : 'right',
+    slot: idx % 9,
+    y: Math.random() * 600,
+    speed: 18 + Math.random() * 24,
+    seed: Math.floor(Math.random() * 999),
+  }));
+
+  function pushKernelLog(tag, message, tone = '') {
+    const row = document.createElement('div');
+    row.className = 'klog-row';
+    const d = new Date();
+    const ts = [d.getHours(), d.getMinutes(), d.getSeconds()]
+      .map((v) => String(v).padStart(2, '0')).join(':');
+    const tsEl = document.createElement('span');
+    tsEl.className = 'klog-ts';
+    tsEl.textContent = ts;
+    const tagEl = document.createElement('span');
+    tagEl.className = 'klog-tag' + (tone ? ' ' + tone : '');
+    tagEl.textContent = '[' + tag + ']';
+    const msgEl = document.createElement('span');
+    msgEl.className = 'klog-msg';
+    msgEl.textContent = message;
+    row.append(tsEl, tagEl, msgEl);
+    kernelLogEl.appendChild(row);
+    while (kernelLogEl.childElementCount > MAX_KERNEL_LOGS) {
+      kernelLogEl.removeChild(kernelLogEl.firstElementChild);
+    }
+    kernelLogEl.scrollTop = kernelLogEl.scrollHeight;
+  }
+
+  pushKernelLog('BOOT', 'CYBERDECK MATRIX BUS INITIALIZED');
+
+  function readThemeColors() {
+    const cs = getComputedStyle(document.documentElement);
+    return {
+      accent: cs.getPropertyValue('--accent').trim() || '#00ff9c',
+      accent2: cs.getPropertyValue('--accent-2').trim() || '#38e8ff',
+      text: cs.getPropertyValue('--text').trim() || '#dafae8',
+      muted: cs.getPropertyValue('--muted').trim() || '#6ba189',
+      warn: cs.getPropertyValue('--warn').trim() || '#ffb000',
+      err: cs.getPropertyValue('--err').trim() || '#ff3b5c',
+    };
+  }
+
+  function resizeCanvasHiDpi(canvas) {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.floor(rect.width * dpr));
+    const h = Math.max(1, Math.floor(rect.height * dpr));
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    return { width: rect.width, height: rect.height, dpr };
+  }
+
+  function tierForNode(n) {
+    if (n.is_local || n.live_state === 'ready_lan' || n.live_state === 'leased') return 1;
+    if (n.live_state === 'ready_tailscale' || n.network_tier === 'wan') return 2;
+    return 3;
+  }
+
+  function signalRank(n) {
+    if (n.is_local || n.live_state === 'ready_lan' || n.live_state === 'leased') return 4;
+    if (n.live_state === 'ready_tailscale') return 3;
+    if (n.live_state === 'sleeping_wakeable') return 1;
+    return 0;
+  }
+
+  function drawRadarFrame(nowMs) {
+    if (!standbyCanvas) return;
+    const { width: w, height: h, dpr } = resizeCanvasHiDpi(standbyCanvas);
+    const ctx = standbyCanvas.getContext('2d');
+    if (!ctx || w < 10 || h < 10) return;
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const colors = readThemeColors();
+    const elapsed = (nowMs - radarStartMs) / 1000;
+    const cx = w * 0.5;
+    const cy = h * 0.48;
+    const baseR = Math.max(90, Math.min(w * 0.28, h * 0.36));
+
+    // 1. Subtle tactical perspective grid
+    ctx.save();
+    ctx.strokeStyle = colors.accent;
+    ctx.globalAlpha = 0.055;
+    ctx.lineWidth = 1;
+    const step = 44;
+    for (let gx = cx % step; gx < w; gx += step) {
+      ctx.beginPath();
+      ctx.moveTo(gx, 0);
+      ctx.lineTo(gx, h);
+      ctx.stroke();
+    }
+    for (let gy = cy % step; gy < h; gy += step) {
+      ctx.beginPath();
+      ctx.moveTo(0, gy);
+      ctx.lineTo(w, gy);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 2. Faint edge-only hex waterfall
+    if (!reduceMotion && !radarPaused) {
+      ctx.save();
+      ctx.font = '10px "JetBrains Mono", monospace';
+      ctx.fillStyle = colors.accent;
+      for (const col of rainCols) {
+        col.y = (col.y + col.speed * 0.016) % (h + 120);
+        const x = col.side === 'left' ? 10 + col.slot * 11 : w - 18 - col.slot * 11;
+        for (let k = 0; k < 7; k++) {
+          const yy = (col.y - k * 14 + h + 120) % (h + 120) - 40;
+          if (yy < 0 || yy > h) continue;
+          ctx.globalAlpha = k === 0 ? 0.14 : Math.max(0.02, 0.09 - k * 0.012);
+          const ch = EDGE_CHARS[(col.seed + k + Math.floor(elapsed * 2)) % EDGE_CHARS.length];
+          ctx.fillText(ch, x, yy);
+        }
+      }
+      ctx.restore();
+    }
+
+    // 3. Concentric orbital rings & degree ticks
+    const ringRatios = [0.28, 0.54, 0.80, 1.04];
+    ctx.save();
+    ctx.strokeStyle = colors.accent;
+    for (let i = 0; i < ringRatios.length; i++) {
+      const r = baseR * ringRatios[i];
+      ctx.globalAlpha = i === 0 ? 0.42 : 0.17;
+      ctx.setLineDash(i === 2 ? [5, 6] : i === 3 ? [2, 8] : []);
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // Degree markers
+    ctx.globalAlpha = 0.25;
+    ctx.fillStyle = colors.muted;
+    ctx.font = '9.5px "JetBrains Mono", monospace';
+    const outerR = baseR * 1.04;
+    for (let deg = 0; deg < 360; deg += 30) {
+      const rad = (deg * Math.PI) / 180;
+      const x1 = cx + Math.cos(rad) * (outerR - 5);
+      const y1 = cy + Math.sin(rad) * (outerR - 5);
+      const x2 = cx + Math.cos(rad) * (outerR + 4);
+      const y2 = cy + Math.sin(rad) * (outerR + 4);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      if (deg % 90 === 0) {
+        const tx = cx + Math.cos(rad) * (outerR + 14) - 10;
+        const ty = cy + Math.sin(rad) * (outerR + 14) + 3;
+        ctx.fillText(String(deg).padStart(3, '0'), tx, ty);
+      }
+    }
+
+    // 4. Radar sweep beam
+    if (!reduceMotion) {
+      const sweepAngle = radarPaused ? -Math.PI / 4 : (elapsed * 0.85) % (Math.PI * 2);
+      const sweepGrad = ctx.createConicGradient(sweepAngle - 0.55, cx, cy);
+      sweepGrad.addColorStop(0, 'transparent');
+      sweepGrad.addColorStop(0.14, colors.accent + '22');
+      sweepGrad.addColorStop(0.16, colors.accent + '77');
+      sweepGrad.addColorStop(0.17, 'transparent');
+      ctx.globalAlpha = 0.72;
+      ctx.fillStyle = sweepGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 5. Rotating segmented core reticle
+    const coreAngle = reduceMotion || radarPaused ? 0 : elapsed * 0.45;
+    ctx.globalAlpha = 0.75;
+    ctx.strokeStyle = colors.accent;
+    ctx.lineWidth = 1.6;
+    for (let s = 0; s < 3; s++) {
+      const a0 = coreAngle + (s * Math.PI * 2) / 3;
+      ctx.beginPath();
+      ctx.arc(cx, cy, baseR * 0.21, a0, a0 + 1.1);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = colors.accent;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = '700 10px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('OPL CORE', cx, cy + 19);
+    ctx.restore();
+
+    // 6. Plot orbital Fleet nodes + Bezier links + telemetry pulses
+    const focusId = hoveredNodeId || lockedNodeId;
+    const total = Math.max(1, bridgeNodes.length);
+    const tierBuckets = { 1: [], 2: [], 3: [] };
+    for (const node of bridgeNodes) {
+      tierBuckets[tierForNode(node)].push(node);
+    }
+
+    const positioned = [];
+    for (const tier of [1, 2, 3]) {
+      const list = tierBuckets[tier];
+      const radius = baseR * (tier === 1 ? 0.54 : tier === 2 ? 0.80 : 1.04);
+      const offset = tier === 1 ? -0.45 : tier === 2 ? 0.35 : -0.9;
+      list.forEach((node, idx) => {
+        const angle = offset + (idx / Math.max(1, list.length)) * Math.PI * 2;
+        positioned.push({
+          node,
+          tier,
+          nx: cx + Math.cos(angle) * radius,
+          ny: cy + Math.sin(angle) * radius,
+          angle,
+        });
+      });
+    }
+
+    for (const item of positioned) {
+      const { node, nx, ny } = item;
+      const isFocused = focusId === node.node_id;
+      const dimmed = focusId && !isFocused;
+      const online = node.live_state === 'ready_lan' || node.live_state === 'ready_tailscale' || node.live_state === 'leased' || node.is_local;
+      const lineColor = node.live_state === 'leased'
+        ? colors.warn
+        : node.live_state === 'ready_tailscale'
+          ? colors.accent2
+          : node.live_state === 'sleeping_wakeable'
+            ? '#6aa9ff'
+            : online
+              ? colors.accent
+              : colors.muted;
+
+      ctx.save();
+      ctx.strokeStyle = lineColor;
+      ctx.lineWidth = isFocused ? 1.8 : 1;
+      ctx.globalAlpha = dimmed ? 0.14 : isFocused ? 0.92 : online ? 0.42 : 0.2;
+      if (!online) ctx.setLineDash([4, 5]);
+      const ctrlX = (cx + nx) * 0.5 + (ny - cy) * 0.12;
+      const ctrlY = (cy + ny) * 0.5 - (nx - cx) * 0.12;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.quadraticCurveTo(ctrlX, ctrlY, nx, ny);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Moving telemetry packet along active arc
+      if (online && !reduceMotion && !radarPaused) {
+        const t = (elapsed * (node.live_state === 'ready_lan' ? 0.65 : 0.38) + item.angle) % 1;
+        const px = (1 - t) * (1 - t) * cx + 2 * (1 - t) * t * ctrlX + t * t * nx;
+        const py = (1 - t) * (1 - t) * cy + 2 * (1 - t) * t * ctrlY + t * t * ny;
+        ctx.globalAlpha = dimmed ? 0.2 : 0.95;
+        ctx.fillStyle = lineColor;
+        ctx.beginPath();
+        ctx.arc(px, py, isFocused ? 2.8 : 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Node dot + target lock reticle
+      ctx.globalAlpha = dimmed ? 0.3 : 1;
+      ctx.fillStyle = lineColor;
+      ctx.beginPath();
+      ctx.arc(nx, ny, isFocused ? 5.5 : 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (isFocused) {
+        ctx.strokeStyle = lineColor;
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.arc(nx, ny, 11, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(nx - 16, ny);
+        ctx.lineTo(nx - 8, ny);
+        ctx.moveTo(nx + 8, ny);
+        ctx.lineTo(nx + 16, ny);
+        ctx.moveTo(nx, ny - 16);
+        ctx.lineTo(nx, ny - 8);
+        ctx.moveTo(nx, ny + 8);
+        ctx.lineTo(nx, ny + 16);
+        ctx.stroke();
+      }
+
+      ctx.font = (isFocused ? '700 ' : '600 ') + '10.5px "JetBrains Mono", monospace';
+      ctx.textAlign = nx >= cx ? 'left' : 'right';
+      const labelX = nx >= cx ? nx + 11 : nx - 11;
+      ctx.fillStyle = colors.text;
+      ctx.fillText(node.node_id, labelX, ny - 2);
+      ctx.font = '9.5px "JetBrains Mono", monospace';
+      ctx.fillStyle = lineColor;
+      ctx.fillText(String(node.live_state || 'offline').toUpperCase(), labelX, ny + 10);
+      ctx.restore();
+    }
+
+    if (total === 0) {
+      ctx.save();
+      ctx.fillStyle = colors.muted;
+      ctx.font = '11px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('AWAITING FLEET PROBE SNAPSHOT…', cx, cy + baseR * 0.42);
+      ctx.restore();
+    }
+  }
+
+  function drawSparkline() {
+    if (!sparkCanvas) return;
+    const { width: w, height: h, dpr } = resizeCanvasHiDpi(sparkCanvas);
+    const ctx = sparkCanvas.getContext('2d');
+    if (!ctx || w < 10) return;
+    const colors = readThemeColors();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = colors.accent;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    sparkSamples.forEach((v, i) => {
+      const x = (i / (sparkSamples.length - 1)) * w;
+      const y = h - 2 - Math.min(1, Math.max(0.05, v)) * (h - 4);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
+  function shouldAnimateRadar() {
+    const hasVisiblePanes = Array.from(panes.values()).some((p) => !p.data.docked);
+    return !hasVisiblePanes && !radarPaused && !standbySkipped && !pageHidden && !reduceMotion;
+  }
+
+  function syncRadarLoop() {
+    if (shouldAnimateRadar()) {
+      if (!radarRaf) {
+        const tick = (now) => {
+          if (!shouldAnimateRadar()) {
+            radarRaf = 0;
+            return;
+          }
+          drawRadarFrame(now);
+          radarRaf = requestAnimationFrame(tick);
+        };
+        radarRaf = requestAnimationFrame(tick);
+      }
+    } else {
+      if (radarRaf) {
+        cancelAnimationFrame(radarRaf);
+        radarRaf = 0;
+      }
+      const hasVisiblePanes = Array.from(panes.values()).some((p) => !p.data.docked);
+      if (!hasVisiblePanes && !standbySkipped && !pageHidden) {
+        drawRadarFrame(performance.now());
+      }
+    }
+  }
 
   // --- Pure Aspect-Aware BSP Layout ---
   function computeBspRects(ids, aspect) {
@@ -585,21 +1404,92 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     } catch {}
   }
 
-  function renderBridgeStandby() {
-    bridgeGridEl.innerHTML = '';
+  function renderBridgeStandby(emitDiffLog = false) {
+    rosterEl.innerHTML = '';
+    let onlineCount = 0;
+    let lanCount = 0;
+    let wolCount = 0;
+
     for (const n of bridgeNodes) {
-      const pill = document.createElement('div');
-      pill.className = 'node-pill';
+      const st = n.live_state || 'offline';
+      const prevSt = prevNodeStates.get(n.node_id);
+      if (emitDiffLog && prevSt && prevSt !== st) {
+        pushKernelLog('NODE', n.node_id + ' ' + prevSt.toUpperCase() + ' -> ' + st.toUpperCase(), st === 'offline' ? 'warn' : '');
+      }
+      prevNodeStates.set(n.node_id, st);
+
+      if (st === 'ready_lan' || st === 'ready_tailscale' || st === 'leased' || n.is_local) onlineCount++;
+      if (st === 'ready_lan' || n.is_local) lanCount++;
+      if (st === 'sleeping_wakeable') wolCount++;
+
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'node-row' + (lockedNodeId === n.node_id ? ' locked' : '');
+      row.onmouseenter = () => {
+        hoveredNodeId = n.node_id;
+        hudTargetEl.textContent = 'LOCK // ' + n.node_id.toUpperCase();
+        if (radarPaused || reduceMotion) drawRadarFrame(performance.now());
+      };
+      row.onmouseleave = () => {
+        hoveredNodeId = null;
+        hudTargetEl.textContent = lockedNodeId ? ('LOCK // ' + lockedNodeId.toUpperCase()) : 'TARGET // AUTO-ROUTING';
+        if (radarPaused || reduceMotion) drawRadarFrame(performance.now());
+      };
+      row.onclick = () => {
+        lockedNodeId = lockedNodeId === n.node_id ? null : n.node_id;
+        hudTargetEl.textContent = lockedNodeId ? ('LOCK // ' + lockedNodeId.toUpperCase()) : 'TARGET // AUTO-ROUTING';
+        renderBridgeStandby(false);
+        drawRadarFrame(performance.now());
+      };
+
+      const top = document.createElement('div');
+      top.className = 'node-row-top';
+      const title = document.createElement('div');
+      title.className = 'node-title';
       const dot = document.createElement('span');
-      dot.className = 'node-dot ' + (n.live_state || 'offline');
-      const name = document.createElement('strong');
-      name.textContent = n.display_name || n.node_id;
-      const sub = document.createElement('span');
-      sub.style.color = 'var(--muted)';
-      sub.textContent = n.active_lease_owner ? ('leased:' + n.active_lease_owner) : (n.live_state || 'offline');
-      pill.append(dot, name, sub);
-      bridgeGridEl.appendChild(pill);
+      dot.className = 'node-dot ' + st;
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'label';
+      nameSpan.textContent = n.display_name || n.node_id;
+      title.append(dot, nameSpan);
+
+      const rank = signalRank(n);
+      const bars = document.createElement('span');
+      bars.className = 'sig-bars s' + rank;
+      bars.setAttribute('aria-hidden', 'true');
+      bars.innerHTML = '<i></i><i></i><i></i><i></i>';
+      top.append(title, bars);
+
+      const meta = document.createElement('div');
+      meta.className = 'node-row-meta';
+      const idSpan = document.createElement('span');
+      idSpan.className = 'id-code';
+      const siteStr = n.site ? String(n.site).toUpperCase() : 'POOL';
+      idSpan.textContent = n.node_id + ' · ' + siteStr;
+      const tagSpan = document.createElement('span');
+      tagSpan.className = 'node-tag' + (n.active_lease_owner ? ' leased' : '');
+      tagSpan.textContent = n.active_lease_owner
+        ? 'LEASED'
+        : st === 'ready_lan'
+          ? 'LAN'
+          : st === 'ready_tailscale'
+            ? 'TAILNET'
+            : st === 'sleeping_wakeable'
+              ? 'WOL'
+              : 'OFF';
+      meta.append(idSpan, tagSpan);
+
+      row.append(top, meta);
+      rosterEl.appendChild(row);
     }
+
+    hudNodeCountEl.textContent = onlineCount + '/' + bridgeNodes.length + ' READY';
+    deckCountsEl.innerHTML =
+      '<span>NODES <b>' + bridgeNodes.length + '</b></span>' +
+      '<span>LAN <b>' + lanCount + '</b></span>' +
+      '<span>ONLINE <b>' + onlineCount + '</b></span>' +
+      '<span>WOL <b>' + wolCount + '</b></span>';
+    if (!radarRaf) drawRadarFrame(performance.now());
   }
 
   function createPaneDom(paneData) {
@@ -798,7 +1688,14 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
       }
     }
 
-    standbyEl.classList.toggle('hidden', visibleIds.length > 0);
+    const nowStandby = visibleIds.length === 0;
+    standbyEl.classList.toggle('hidden', !nowStandby);
+    if (nowStandby !== lastRenderedStandby) {
+      lastRenderedStandby = nowStandby;
+      if (nowStandby) pushKernelLog('STAGE', 'ALL PANES RECLAIMED -> STANDBY RADAR');
+    }
+    syncRadarLoop();
+
     statPanes.textContent = String(visibleIds.length);
     statDocked.textContent = String(dockedItems.length);
 
@@ -834,6 +1731,7 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
       entry = createPaneDom(paneData);
       panes.set(paneData.paneId, entry);
       replaceLines = true;
+      pushKernelLog('SPAWN', paneData.executedOn + ' :: ' + paneData.commandSummary.slice(0, 42));
     }
     entry.data = paneData;
     if (replaceLines && Array.isArray(paneData.lines)) {
@@ -849,7 +1747,6 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     }
   }
 
-  // --- 60fps RAF Flush + Timers ---
   let rafScheduled = false;
   function scheduleFlush() {
     if (rafScheduled) return;
@@ -868,50 +1765,123 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     linesThisSec = 0;
     statRate.textContent = String(displayRate);
 
+    const d = new Date(now);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    const ms = String(d.getMilliseconds()).padStart(3, '0');
+    deckClockEl.textContent = hh + ':' + mm + ':' + ss + '.' + ms;
+
+    const level = Math.min(1, 0.1 + displayRate / 40 + panes.size * 0.12);
+    sparkSamples.push(level);
+    sparkSamples.shift();
+    if (!standbySkipped && !pageHidden && panes.size === 0) {
+      drawSparkline();
+      sparkStatusEl.textContent = radarPaused ? 'RADAR PAUSED' : 'ONLINE // WATCHING BUS';
+    }
+
     for (const entry of panes.values()) {
-      const d = entry.data;
-      if (d.lifecycle === 'running' || d.lifecycle === 'spawning') {
-        const sec = Math.max(0, (now - Date.parse(d.startedAt)) / 1000);
+      const pd = entry.data;
+      if (pd.lifecycle === 'running' || pd.lifecycle === 'spawning') {
+        const sec = Math.max(0, (now - Date.parse(pd.startedAt)) / 1000);
         entry.timerEl.textContent = sec.toFixed(1) + 's';
         entry.lingerEl.style.transform = 'scaleX(1)';
-      } else if (d.lifecycle === 'lingering') {
-        const durSec = ((d.durationMs || 0) / 1000).toFixed(1) + 's';
-        const rssTxt = d.peakRssMb ? (' · ' + Math.round(d.peakRssMb) + 'MB') : '';
+      } else if (pd.lifecycle === 'lingering') {
+        const durSec = ((pd.durationMs || 0) / 1000).toFixed(1) + 's';
+        const rssTxt = pd.peakRssMb ? (' · ' + Math.round(pd.peakRssMb) + 'MB') : '';
         entry.timerEl.textContent = durSec + rssTxt;
-        if (d.pinned) {
+        if (pd.pinned) {
           entry.lingerEl.style.transform = 'scaleX(1)';
-        } else if (!d.lingerFrozen && d.lingerTotalMs > 0) {
-          d.lingerRemainingMs = Math.max(0, d.lingerRemainingMs - 250);
-          entry.lingerEl.style.transform = 'scaleX(' + (d.lingerRemainingMs / d.lingerTotalMs).toFixed(3) + ')';
+        } else if (!pd.lingerFrozen && pd.lingerTotalMs > 0) {
+          pd.lingerRemainingMs = Math.max(0, pd.lingerRemainingMs - 250);
+          entry.lingerEl.style.transform = 'scaleX(' + (pd.lingerRemainingMs / pd.lingerTotalMs).toFixed(3) + ')';
         }
       }
     }
   }, 250);
 
-  window.addEventListener('resize', () => relayout());
+  // Content visibility + page visibility conservation
+  standbyEl.addEventListener('contentvisibilityautostatechange', (event) => {
+    standbySkipped = Boolean(event.skipped);
+    syncRadarLoop();
+  });
+  document.addEventListener('visibilitychange', () => {
+    pageHidden = document.hidden;
+    syncRadarLoop();
+  });
+  window.addEventListener('resize', () => {
+    relayout();
+    if (lastRenderedStandby) {
+      drawRadarFrame(performance.now());
+      drawSparkline();
+    }
+  });
 
   // --- Toolbar Controls ---
-  document.getElementById('btn-demo').onclick = () => postAction('demo_swarm');
+  const triggerDemo = () => {
+    pushKernelLog('SWARM', 'TRIGGERED 5-NODE DEMO CHOREOGRAPHY');
+    postAction('demo_swarm');
+  };
+  document.getElementById('btn-demo').onclick = triggerDemo;
+  document.getElementById('btn-deck-demo').onclick = triggerDemo;
   document.getElementById('btn-clear').onclick = () => postAction('clear_finished');
+
+  const radarBtn = document.getElementById('btn-radar');
+  function toggleRadarPause() {
+    radarPaused = !radarPaused;
+    radarBtn.textContent = radarPaused ? '▶ RADAR' : '⏸ RADAR';
+    pushKernelLog('RADAR', radarPaused ? 'SWEEP PAUSED BY OPERATOR' : 'SWEEP RESUMED');
+    syncRadarLoop();
+  }
+  radarBtn.onclick = toggleRadarPause;
+
+  const linkBtn = document.getElementById('btn-link');
+  linkBtn.onclick = async () => {
+    const targetUrl = authToken
+      ? (location.origin + location.pathname + '?token=' + encodeURIComponent(authToken))
+      : (location.origin + location.pathname);
+    try {
+      await navigator.clipboard.writeText(targetUrl);
+      linkBtn.textContent = 'COPIED ✓';
+      pushKernelLog('AUTH', authToken ? 'COPIED TOKENIZED URL TO CLIPBOARD' : 'COPIED COOKIE-AUTH URL');
+      setTimeout(() => { linkBtn.textContent = '🔗 LINK'; }, 1500);
+    } catch {}
+  };
+
   const themes = ['phosphor', 'amber', 'obsidian'];
-  document.getElementById('btn-theme').onclick = (e) => {
+  const themeBtn = document.getElementById('btn-theme');
+  function cycleTheme() {
     const cur = document.documentElement.dataset.theme || 'phosphor';
     const next = themes[(themes.indexOf(cur) + 1) % themes.length];
     document.documentElement.dataset.theme = next;
-    e.currentTarget.textContent = 'THEME: ' + next.toUpperCase();
-  };
-  document.getElementById('btn-crt').onclick = (e) => {
+    themeBtn.textContent = 'THEME: ' + next.toUpperCase();
+    drawRadarFrame(performance.now());
+    drawSparkline();
+  }
+  themeBtn.onclick = cycleTheme;
+
+  const crtBtn = document.getElementById('btn-crt');
+  function toggleCrt() {
     const next = document.documentElement.dataset.crt === 'on' ? 'off' : 'on';
     document.documentElement.dataset.crt = next;
-    e.currentTarget.textContent = 'CRT: ' + next.toUpperCase();
-  };
+    crtBtn.textContent = 'CRT: ' + next.toUpperCase();
+  }
+  crtBtn.onclick = toggleCrt;
+
   function toggleFs() {
     if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
     else document.exitFullscreen?.();
   }
   document.getElementById('btn-fs').onclick = toggleFs;
+
   window.addEventListener('keydown', (e) => {
-    if (e.key === 'f' || e.key === 'F') toggleFs();
+    if (e.target && e.target.closest && e.target.closest('input, textarea, select')) return;
+    const k = e.key.toLowerCase();
+    if (k === 'f') toggleFs();
+    else if (k === 's') triggerDemo();
+    else if (k === 't') cycleTheme();
+    else if (k === 'c') toggleCrt();
+    else if (k === 'p') toggleRadarPause();
   });
 
   // --- SSE Live Stream Connection ---
@@ -921,10 +1891,12 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     es.onopen = () => {
       connDot.classList.remove('disconnected');
       statConn.textContent = 'LIVE SSE';
+      pushKernelLog('SSE', 'EVENT STREAM LOCKED :: READY');
     };
     es.onerror = () => {
       connDot.classList.add('disconnected');
       statConn.textContent = 'RECONNECTING…';
+      pushKernelLog('SSE', 'LINK INTERRUPTED -> RETRYING', 'warn');
     };
     es.onmessage = (ev) => {
       try {
@@ -939,7 +1911,8 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
           }
           for (const p of msg.panes || []) upsertPane(p, true);
           bridgeNodes = msg.bridgeNodes || [];
-          renderBridgeStandby();
+          renderBridgeStandby(false);
+          pushKernelLog('MESH', 'SYNCED ' + bridgeNodes.length + ' FLEET NODES');
           relayout();
         } else if (msg.type === 'pane_upsert') {
           upsertPane(msg.pane, false);
@@ -956,18 +1929,21 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
         } else if (msg.type === 'pane_remove') {
           const entry = panes.get(msg.paneId);
           if (entry) {
+            pushKernelLog('RECLAIM', entry.data.executedOn + ' (' + entry.data.status.toUpperCase() + ')');
             entry.el.remove();
             panes.delete(msg.paneId);
             relayout();
           }
         } else if (msg.type === 'bridge_nodes') {
           bridgeNodes = msg.bridgeNodes || [];
-          renderBridgeStandby();
+          renderBridgeStandby(true);
         }
       } catch {}
     };
   }
 
+  drawSparkline();
+  syncRadarLoop();
   connectSse();
 })();
 </script>

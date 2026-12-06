@@ -27,6 +27,8 @@ public final class MenuBarStore: ObservableObject {
     @Published public private(set) var bridgeState: FleetBridgeState
     @Published public var bridgeSelectedTab: FleetBridgeTab = .link
     @Published public var fleetNotificationsEnabled: Bool
+    @Published public private(set) var optimisticRemoteEnabled: Bool?
+    @Published public private(set) var optimisticEnabledHarnesses: [String]?
 
     private static let hiddenKey = "oplLinkMenuBarIconHidden"
     private let client: ControlSocketClient
@@ -60,7 +62,7 @@ public final class MenuBarStore: ObservableObject {
         guard pollTask == nil else { return }
         isOplAppInstalled = HostProcessSupervisor.findInstalledOplApp() != nil
         if autoStart {
-            syncFleetBridgeSlotAndElection()
+            if status != nil { syncFleetBridgeSlotAndElection() }
             bridgeWatcher = FleetBridgeDirectoryWatcher(bus: fleetBridgeBus) { [weak self] in
                 guard let self else { return }
                 if self.drainFleetBridgeActions() {
@@ -154,15 +156,22 @@ public final class MenuBarStore: ObservableObject {
                 let cooperation = status?.config.singleIconCooperation ?? true
                 try? await client.sendMenuBarHeartbeat(singleIconCooperation: cooperation, hidden: isIconHidden)
             }
-            let snapshot = try await client.status(timeout: 2.5)
+            let snapshot = try await client.status(timeout: 6.0)
+            consecutiveRefreshFailures = 0
             status = snapshot
+            optimisticRemoteEnabled = nil
+            optimisticEnabledHarnesses = nil
             errorMessage = nil
             runningCount = snapshot.oplApp?.connected == true ? snapshot.oplApp?.runningCount ?? 0 : 0
             if !snapshot.remoteEnabled {
                 clearPairing()
             }
         } catch {
-            if !isStartingHost {
+            consecutiveRefreshFailures += 1
+            if Self.shouldClearStatusAfterRefreshFailure(
+                consecutiveFailures: consecutiveRefreshFailures,
+                isStartingHost: isStartingHost
+            ) {
                 status = nil
                 runningCount = 0
             }
@@ -171,6 +180,12 @@ public final class MenuBarStore: ObservableObject {
         if autoStart {
             syncFleetBridgeSlotAndElection()
         }
+    }
+
+    private var consecutiveRefreshFailures = 0
+
+    static func shouldClearStatusAfterRefreshFailure(consecutiveFailures: Int, isStartingHost: Bool) -> Bool {
+        !isStartingHost && consecutiveFailures >= 4
     }
 
     @discardableResult
@@ -250,6 +265,7 @@ public final class MenuBarStore: ObservableObject {
     }
 
     private func syncFleetBridgeSlotAndElection() {
+        guard status != nil || consecutiveRefreshFailures >= 4 else { return }
         let rawDevices = status?.devices ?? []
         let connectedCount = rawDevices.filter(\.isConnected).count
         let rows = MenuBarStatusLogic.displayHarnesses(from: status?.harnesses ?? [])
@@ -265,8 +281,9 @@ public final class MenuBarStore: ObservableObject {
         }
 
         let sortedDevices = rawDevices.sorted { a, b in
-            if a.isConnected != b.isConnected { return a.isConnected && !b.isConnected }
-            return a.lastSeenAt > b.lastSeenAt
+            let comparison = a.name.localizedStandardCompare(b.name)
+            if comparison != .orderedSame { return comparison == .orderedAscending }
+            return a.id < b.id
         }
         let mappedDevices: [LinkPairedDeviceItem] = sortedDevices.map { dev in
             LinkPairedDeviceItem(
@@ -278,13 +295,17 @@ public final class MenuBarStore: ObservableObject {
             )
         }
 
+        let optimisticEnabledSet = optimisticEnabledHarnesses.map(Set.init)
         let mappedHarnesses: [LinkHarnessItem] = rows.map { row in
-            LinkHarnessItem(
+            let isEnabled = optimisticEnabledSet.map { enabled in
+                row.harnessIDs.allSatisfy(enabled.contains)
+            } ?? row.isEnabled
+            return LinkHarnessItem(
                 id: row.id,
                 harnessIds: row.harnessIDs,
                 name: row.name,
                 online: row.online,
-                isEnabled: row.isEnabled,
+                isEnabled: isEnabled,
                 isReadOnly: row.isReadOnly,
                 statusLabel: row.statusLabel
             )
@@ -299,7 +320,7 @@ public final class MenuBarStore: ObservableObject {
         }
 
         let linkPayload = FleetLinkSlotPayload(
-            remoteEnabled: status?.remoteEnabled ?? false,
+            remoteEnabled: optimisticRemoteEnabled ?? status?.remoteEnabled ?? false,
             relayStatus: status?.relay.status ?? (isStartingHost ? "connecting" : "stopped"),
             relayReasonCode: status?.relay.reasonCode,
             computerName: computerName,
@@ -389,6 +410,8 @@ public final class MenuBarStore: ObservableObject {
     }
 
     public func toggleRemote(_ enabled: Bool) {
+        optimisticRemoteEnabled = enabled
+        syncFleetBridgeSlotAndElection()
         mutate {
             if enabled {
                 if self.status == nil {
@@ -416,18 +439,17 @@ public final class MenuBarStore: ObservableObject {
     }
 
     public func toggleHarnesses(_ ids: [String], enabled: Bool) {
+        let current = optimisticEnabledHarnesses ?? status?.config.enabledHarnesses ?? ["codex", "antigravity-cli", "antigravity-desktop", "dsh"]
+        var next = current
+        if enabled {
+            for id in ids where !next.contains(id) { next.append(id) }
+        } else {
+            let removeSet = Set(ids)
+            next.removeAll { removeSet.contains($0) }
+        }
+        optimisticEnabledHarnesses = next
+        syncFleetBridgeSlotAndElection()
         mutate {
-            let current = self.status?.config.enabledHarnesses ?? ["codex", "antigravity-cli", "antigravity-desktop", "dsh"]
-            var next: [String]
-            if enabled {
-                next = current
-                for id in ids where !next.contains(id) {
-                    next.append(id)
-                }
-            } else {
-                let removeSet = Set(ids)
-                next = current.filter { !removeSet.contains($0) }
-            }
             try await self.client.setHarnesses(next)
         }
     }

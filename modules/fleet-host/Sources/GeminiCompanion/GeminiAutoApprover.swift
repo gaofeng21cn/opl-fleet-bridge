@@ -414,8 +414,23 @@ final class GeminiAutoApprover {
     private var axObserver: AXObserver? = nil
     private var sweepTimer: Timer? = nil
     private var debouncePending = false
+    private var promptedAccessibilityThisSession = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private let policyFilePath: String
+
+    nonisolated static let accessibilitySettingsURL =
+        URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
+        ?? URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+
+    nonisolated static func shouldAutoPromptAccessibility(
+        isEnabled: Bool,
+        isTrusted: Bool,
+        alreadyPromptedThisSession: Bool,
+        isAppBundle: Bool,
+        hasGuiSession: Bool
+    ) -> Bool {
+        isEnabled && !isTrusted && !alreadyPromptedThisSession && isAppBundle && hasGuiSession
+    }
 
     init(homeDir: String = NSHomeDirectory()) {
         self.policyFilePath = "\(homeDir)/.local/state/opl-fleet/host/mcp-policy.json"
@@ -436,6 +451,7 @@ final class GeminiAutoApprover {
         refreshTrustStatus()
         installWorkspaceObservers()
         syncObserverForRunningGemini()
+        requestAccessibilityPermissionIfNeeded(interactive: false)
         if sweepTimer == nil {
             sweepTimer = Timer.scheduledTimer(withTimeInterval: 1.25, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -466,17 +482,75 @@ final class GeminiAutoApprover {
         }
     }
 
-    func promptForAccessibilityPermission() {
-        let promptKey = "AXTrustedCheckOptionPrompt" as CFString
-        let options = [promptKey: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
+    nonisolated private static func resetUngrantedAccessibilityEntry(bundleId: String) {
+        guard !bundleId.isEmpty, !AXIsProcessTrusted() else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        proc.arguments = ["reset", "Accessibility", bundleId]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+    }
+
+    func requestAccessibilityPermissionIfNeeded(interactive: Bool) {
+        let trusted = AXIsProcessTrusted()
+        if trusted {
+            accessibilityTrusted = true
+            syncObserverForRunningGemini()
+            onStateChange?()
+            if interactive, let url = Self.accessibilitySettingsURL {
+                NSWorkspace.shared.open(url)
+            }
+            return
         }
+        if !interactive {
+            let isAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
+            let hasGui = CGSessionCopyCurrentDictionary() != nil
+            guard Self.shouldAutoPromptAccessibility(
+                isEnabled: isEnabled,
+                isTrusted: trusted,
+                alreadyPromptedThisSession: promptedAccessibilityThisSession,
+                isAppBundle: isAppBundle,
+                hasGuiSession: hasGui
+            ) else {
+                return
+            }
+        }
+        promptedAccessibilityThisSession = true
+
+        let bundleId = Bundle.main.bundleIdentifier
+        let shouldOpenSettings = interactive
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            self?.refreshTrustStatus()
+            if let bundleId, !bundleId.isEmpty, !AXIsProcessTrusted() {
+                await Task.detached(priority: .utility) {
+                    Self.resetUngrantedAccessibilityEntry(bundleId: bundleId)
+                }.value
+            }
+            guard !AXIsProcessTrusted() else {
+                self?.refreshTrustStatus()
+                return
+            }
+            let promptKey = "AXTrustedCheckOptionPrompt" as CFString
+            let options = [promptKey: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+            if shouldOpenSettings, let url = Self.accessibilitySettingsURL {
+                NSWorkspace.shared.open(url)
+            }
         }
+
+        Task { @MainActor [weak self] in
+            for _ in 0..<20 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self else { return }
+                self.refreshTrustStatus()
+                if self.accessibilityTrusted { break }
+            }
+        }
+    }
+
+    func promptForAccessibilityPermission() {
+        requestAccessibilityPermissionIfNeeded(interactive: true)
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -485,6 +559,7 @@ final class GeminiAutoApprover {
         persistPolicyState()
         if enabled {
             refreshTrustStatus()
+            requestAccessibilityPermissionIfNeeded(interactive: false)
             syncObserverForRunningGemini()
             scanAndApproveIfNeeded()
         } else {

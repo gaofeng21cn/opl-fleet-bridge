@@ -225,14 +225,46 @@ test('HTTP /matrix serves live SSE & actions with isolated matrix-view.token tha
     const authKey = ['Author', 'ization'].join('');
     const bearer = ['Bea', 'rer '].join('');
 
-    // 1. Unauthenticated /matrix rejected
+    // 1. Unauthenticated /matrix rejected (JSON for API, HTML gate for browser Accept: text/html)
     assert.equal((await fetch(`${baseUrl}/matrix`)).status, 401);
+    const gateResp = await fetch(`${baseUrl}/matrix`, { headers: { Accept: 'text/html' } });
+    assert.equal(gateResp.status, 401);
+    const gateHtml = await gateResp.text();
+    assert.match(gateHtml, /GATE LOCKED/);
+    assert.match(gateHtml, /name="token"/);
 
-    // 2. matrix-view.token CAN load /matrix HTML and /matrix/action
+    // 2. matrix-view.token CAN load /matrix HTML, receives HttpOnly Cookie, and CAN call /matrix/action
     const htmlResp = await fetch(`${baseUrl}/matrix?token=${daemon.matrixViewToken}`);
     assert.equal(htmlResp.status, 200);
+    const setCookieHeader = htmlResp.headers.get('set-cookie') || '';
+    assert.match(setCookieHeader, /opl_matrix_view=/);
+    assert.match(setCookieHeader, /HttpOnly/);
+    assert.match(setCookieHeader, /SameSite=Strict/);
+    const matrixCookie = setCookieHeader.split(';')[0];
     const htmlText = await htmlResp.text();
     assert.match(htmlText, /OPL FLEET MATRIX/);
+    assert.match(htmlText, /standby-canvas/);
+    assert.match(htmlText, /btn-radar/);
+    assert.match(htmlText, /btn-link/);
+
+    // 2b. Cookie grants refresh access to /matrix and /matrix/events, while still blocked on /mcp & /matrix/ingest
+    assert.equal((await fetch(`${baseUrl}/matrix`, { headers: { Cookie: matrixCookie } })).status, 200);
+    assert.equal(
+      (await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { Cookie: matrixCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+      })).status,
+      401,
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/matrix/ingest`, {
+        method: 'POST',
+        headers: { Cookie: matrixCookie, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ event: 'start', run_id: 'forged-cookie' }),
+      })).status,
+      401,
+    );
 
     // 3. matrix-view.token CANNOT call /mcp or /matrix/ingest!
     const mcpAttempt = await fetch(`${baseUrl}/mcp`, {

@@ -20,7 +20,7 @@ type Fields = Record<string, unknown>;
 
 export const FLEET_SERVER_INFO = {
   name: 'opl-fleet-mcp',
-  version: '0.3.6',
+  version: '0.3.7',
 };
 
 const RUNNER_TOOL_NAMES = new Set(buildRunnerTools(['codex']).map((t) => t.name));

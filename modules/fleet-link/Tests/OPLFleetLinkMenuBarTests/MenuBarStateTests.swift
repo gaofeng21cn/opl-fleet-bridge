@@ -5,6 +5,15 @@ import XCTest
 @testable import OPLFleetLinkMenuBar
 
 final class MenuBarStateTests: XCTestCase {
+    @MainActor
+    func testRefreshFailureKeepsLastSnapshotUntilFourConsecutiveFailures() {
+        XCTAssertFalse(MenuBarStore.shouldClearStatusAfterRefreshFailure(consecutiveFailures: 1, isStartingHost: false))
+        XCTAssertFalse(MenuBarStore.shouldClearStatusAfterRefreshFailure(consecutiveFailures: 2, isStartingHost: false))
+        XCTAssertFalse(MenuBarStore.shouldClearStatusAfterRefreshFailure(consecutiveFailures: 3, isStartingHost: false))
+        XCTAssertTrue(MenuBarStore.shouldClearStatusAfterRefreshFailure(consecutiveFailures: 4, isStartingHost: false))
+        XCTAssertFalse(MenuBarStore.shouldClearStatusAfterRefreshFailure(consecutiveFailures: 4, isStartingHost: true))
+    }
+
     func testVisualModeDistinguishesStandalonePausedAttentionAndAppCooperation() {
         let baseConfig = HostConfigState(
             remoteEnabled: true,

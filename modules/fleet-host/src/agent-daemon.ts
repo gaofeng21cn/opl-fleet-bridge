@@ -28,7 +28,7 @@ import {
 import { executeRunnerTool } from './runner-core.ts';
 import type { RunnerToolArgs } from './runner-core.ts';
 
-export const DAEMON_VERSION = '0.3.6';
+export const DAEMON_VERSION = '0.3.7';
 const MAX_RPC_LINE_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_BRIDGE_STATE_DIR = '/tmp/opl-gemini-companion';
 const DEFAULT_STATE_KEEPALIVE_MS = 60_000;

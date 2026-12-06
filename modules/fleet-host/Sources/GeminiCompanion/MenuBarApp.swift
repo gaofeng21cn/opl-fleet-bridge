@@ -360,10 +360,15 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         NSApp.setActivationPolicy(.accessory)
         if EmbeddedLifecycle.enabled {
             signalSource = EmbeddedLifecycle.terminateApplicationOnSignal()
+            autoApprover.onStateChange = { [weak self] in self?.refreshAutoApproverState() }
+            autoApprover.start()
+            refreshAutoApproverState()
             ensureHostedDaemonRunning()
             refreshStatusAsync(checkFdaPrompt: false)
             timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
+                    self?.autoApprover.reloadPolicyFromDisk()
+                    self?.autoApprover.refreshTrustStatus()
                     self?.ensureHostedDaemonRunning()
                     self?.refreshStatusAsync(checkFdaPrompt: false)
                 }
@@ -491,7 +496,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         if !EmbeddedLifecycle.enabled || bridgeBus.readActiveSlots()[.host]?.pid == getpid() {
             bridgeBus.removeSlot(.host)
         }
-        if let proc = hostedDaemon, proc.isRunning {
+        if !EmbeddedLifecycle.enabled, let proc = hostedDaemon, proc.isRunning {
             proc.terminate()
             let deadline = Date().addingTimeInterval(0.8)
             while proc.isRunning && Date() < deadline {
@@ -626,6 +631,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             openMatrixViewport()
         case "open_fda_settings":
             openFullDiskAccessSystemSettings()
+        case "open_accessibility_settings", "prompt_accessibility":
+            openAccessibilityGuide()
         case "open_flow_dashboard":
             launchInstalledApp(named: ["One Person Lab.app"])
         case "open_bridge_popover":

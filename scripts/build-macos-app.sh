@@ -13,18 +13,20 @@ node_arch="$arch"
 [[ "$arch" != x86_64 ]] || node_arch=x64
 node_version="${OPL_BRIDGE_NODE_VERSION:-26.13.1}"
 link="$root/modules/fleet-link/host"
-dist="$root/dist"
+dist="${OPL_BRIDGE_DIST_DIR:-$root/dist}"
 mkdir -p "$dist"
 staging="$(mktemp -d "$dist/.staging.XXXXXX")"
-trap 'rm -rf "$staging"' EXIT
+trap 'python3 -c '\''import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)'\'' "$staging"' EXIT
 
 /usr/bin/swift build --build-system native -c release
 products="$(/usr/bin/swift build --build-system native -c release --show-bin-path)"
 sparkle="$(find "$root/.build/artifacts" -path '*/macos-arm64_x86_64/Sparkle.framework' -print -quit)"
 test -d "$sparkle"
+sparkle_signer="${OPL_SPARKLE_SIGN_UPDATE:-$root/.build/artifacts/sparkle/Sparkle/bin/sign_update}"
 
 npm ci --prefix "$link"
 npm run build --prefix "$link"
+npm prune --omit=dev --prefix "$link"
 
 app="$staging/OPL Fleet Bridge.app"
 contents="$app/Contents"
@@ -46,8 +48,7 @@ cp macos/Resources/AppIcon.icns "$resources/AppIcon.icns"
 install -m 755 scripts/install-from-opl-app.sh "$resources/install-from-opl-app.sh"
 cp -R modules/fleet-host/{src,bin,profiles,package.json} "$resources/companion/"
 cp -R modules/pulse-fuel/plugins "$resources/"
-cp -R "$link"/{dist,vendor,package.json,package-lock.json} "$resources/link-host/"
-npm ci --omit=dev --prefix "$resources/link-host"
+cp -R "$link"/{dist,vendor,node_modules,package.json,package-lock.json} "$resources/link-host/"
 node -e 'console.log(JSON.stringify({appVersion:process.argv[1],appBuild:process.argv[2]}))' "$version" "$build" > "$resources/link-host/build-info.json"
 
 if [[ -n "${OPL_BRIDGE_NODE_BINARY:-}" ]]; then
@@ -85,10 +86,19 @@ sign "$gateway"
 sign "$app"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
 
+/usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge.zip"
 if [[ -n "${OPL_NOTARY_PROFILE:-}" ]]; then
-    /usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge.zip"
     xcrun notarytool submit "$staging/bridge.zip" --keychain-profile "$OPL_NOTARY_PROFILE" --wait
     xcrun stapler staple "$app"
+    python3 -c 'from pathlib import Path; Path(__import__("sys").argv[1]).unlink(missing_ok=True)' "$staging/bridge.zip"
+    /usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge.zip"
+fi
+
+if "$sparkle_signer" -p "$staging/bridge.zip" > "$staging/bridge.zip.signature" 2> "$staging/sparkle-signing.log"; then
+    :
+else
+    python3 -c 'from pathlib import Path; Path(__import__("sys").argv[1]).unlink(missing_ok=True)' \
+        "$staging/bridge.zip.signature"
 fi
 
 stage_dmg="$staging/dmg"
@@ -107,4 +117,8 @@ if [[ -d "$dist/OPL Fleet Bridge.app" ]]; then
 fi
 mv "$app" "$dist/OPL Fleet Bridge.app"
 mv -f "$staging/OPL-Fleet-Bridge.dmg" "$dist/OPL-Fleet-Bridge.dmg"
-printf '%s\n' "$dist/OPL Fleet Bridge.app" "$dist/OPL-Fleet-Bridge.dmg"
+mv -f "$staging/bridge.zip" "$dist/OPL-Fleet-Bridge-v$version.zip"
+if [[ -f "$staging/bridge.zip.signature" ]]; then
+    mv -f "$staging/bridge.zip.signature" "$dist/OPL-Fleet-Bridge-v$version.zip.signature"
+fi
+printf '%s\n' "$dist/OPL Fleet Bridge.app" "$dist/OPL-Fleet-Bridge.dmg" "$dist/OPL-Fleet-Bridge-v$version.zip"

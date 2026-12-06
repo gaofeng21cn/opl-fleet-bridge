@@ -212,4 +212,43 @@ final class GeminiAutoApproverTests: XCTestCase {
         }
         XCTAssertEqual(strictEvaluator.evaluate(root: unknownCard), .notWhitelisted)
     }
+
+    func testAutoPromptAccessibilityDecisionMatrix() {
+        XCTAssertTrue(
+            GeminiAutoApprover.shouldAutoPromptAccessibility(
+                isEnabled: true,
+                isTrusted: false,
+                alreadyPromptedThisSession: false,
+                isAppBundle: true,
+                hasGuiSession: true
+            )
+        )
+        XCTAssertFalse(
+            GeminiAutoApprover.shouldAutoPromptAccessibility(
+                isEnabled: true,
+                isTrusted: true,
+                alreadyPromptedThisSession: false,
+                isAppBundle: true,
+                hasGuiSession: true
+            )
+        )
+        XCTAssertFalse(
+            GeminiAutoApprover.shouldAutoPromptAccessibility(
+                isEnabled: true,
+                isTrusted: false,
+                alreadyPromptedThisSession: true,
+                isAppBundle: true,
+                hasGuiSession: true
+            )
+        )
+        XCTAssertFalse(
+            GeminiAutoApprover.shouldAutoPromptAccessibility(
+                isEnabled: true,
+                isTrusted: false,
+                alreadyPromptedThisSession: false,
+                isAppBundle: false,
+                hasGuiSession: true
+            )
+        )
+    }
 }

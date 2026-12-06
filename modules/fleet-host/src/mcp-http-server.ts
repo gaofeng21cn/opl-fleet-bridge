@@ -6,7 +6,7 @@ import type { DesktopBridgeManager } from './desktop-daemon-bridge.ts';
 import { annotateToolsList, type JsonRpcResponse } from './desktop-mcp-proxy.ts';
 import type { JobManager } from './job-store.ts';
 import { matrixBus, type MatrixActionType } from './matrix-bus.ts';
-import { renderMatrixHtml } from './matrix-ui.ts';
+import { renderMatrixAuthHtml, renderMatrixHtml } from './matrix-ui.ts';
 import { resolveMcpApprovalPolicy, type McpToolDefinition } from './mcp-policy.ts';
 import { normalizeCarrierName } from './remote-compute-mcp.ts';
 import { executeRemoteComputeTool, remoteTools } from './remote-compute.ts';
@@ -147,7 +147,7 @@ export async function startMcpHttpServer({
   matrixViewTokens = [],
   jobManager,
   desktopBridge,
-  version = '0.3.6',
+  version = '0.3.7',
   allowRemoteHost = process.env.OPL_MCP_HTTP_ALLOW_REMOTE_HOST === '1',
 }: StartMcpHttpServerOptions): Promise<RunningMcpHttpServer> {
   const allowedMatrixViewTokens = [...matrixViewTokens, ...tokens].filter(Boolean);
@@ -498,18 +498,38 @@ export async function startMcpHttpServer({
         return;
       }
 
-      const extractMatrixBearerOrQueryToken = (allowQuery: boolean): string => {
+      const extractMatrixCookieToken = (): string => {
+        const rawCookie = req.headers.cookie;
+        if (typeof rawCookie !== 'string' || !rawCookie) return '';
+        for (const part of rawCookie.split(';')) {
+          const idx = part.indexOf('=');
+          if (idx === -1) continue;
+          if (part.slice(0, idx).trim() === 'opl_matrix_view') {
+            const rawVal = part.slice(idx + 1).trim();
+            try {
+              return decodeURIComponent(rawVal);
+            } catch {
+              return rawVal;
+            }
+          }
+        }
+        return '';
+      };
+
+      const extractMatrixToken = (allowQuery: boolean): { token: string; fromQuery: boolean } => {
         const authHeader = req.headers.authorization;
         if (typeof authHeader === 'string') {
           const idx = authHeader.indexOf(' ');
           if (idx !== -1 && authHeader.slice(0, idx).toLowerCase() === 'bearer') {
-            return authHeader.slice(idx + 1).trim();
+            return { token: authHeader.slice(idx + 1).trim(), fromQuery: false };
           }
         }
         if (allowQuery) {
-          return (urlObj.searchParams.get('token') || '').trim();
+          const qTok = (urlObj.searchParams.get('token') || '').trim();
+          if (qTok) return { token: qTok, fromQuery: true };
         }
-        return '';
+        const cTok = extractMatrixCookieToken();
+        return { token: cTok, fromQuery: false };
       };
 
       if (req.method === 'POST' && urlObj.pathname === '/matrix/ingest') {
@@ -527,18 +547,33 @@ export async function startMcpHttpServer({
         return;
       }
 
-      const suppliedMatrixTok = extractMatrixBearerOrQueryToken(req.method === 'GET');
+      const { token: suppliedMatrixTok, fromQuery: matrixTokFromQuery } = extractMatrixToken(req.method === 'GET');
       if (!suppliedMatrixTok || !safeTokenMatch(suppliedMatrixTok, allowedMatrixViewTokens)) {
-        res.writeHead(401, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'Unauthorized Matrix token' }));
+        const wantsHtml = req.method === 'GET'
+          && urlObj.pathname === '/matrix'
+          && String(req.headers.accept || '').includes('text/html');
+        if (wantsHtml) {
+          res.writeHead(401, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(renderMatrixAuthHtml({ version }));
+        } else {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'Unauthorized Matrix token' }));
+        }
         return;
       }
 
       if (req.method === 'GET' && urlObj.pathname === '/matrix') {
-        res.writeHead(200, {
+        const headers: Record<string, string> = {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
-        });
+        };
+        if (matrixTokFromQuery) {
+          headers['Set-Cookie'] = `opl_matrix_view=${encodeURIComponent(suppliedMatrixTok)}; HttpOnly; SameSite=Strict; Path=/matrix`;
+        }
+        res.writeHead(200, headers);
         res.end(renderMatrixHtml({ version }));
         return;
       }

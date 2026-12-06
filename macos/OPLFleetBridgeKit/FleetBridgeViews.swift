@@ -4,6 +4,10 @@ import CoreImage.CIFilterBuiltins
 import OPLMacMenuBarKit
 import SwiftUI
 
+public extension Notification.Name {
+    static let fleetBridgeOpenPluginCenter = Notification.Name("OPLFleetBridgeOpenPluginCenter")
+}
+
 private struct BridgeTabHeightKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -192,6 +196,9 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
             footerSection
         }
         .oplMenuBarSurface(width: 408, accentTint: effectiveTab.accentTint(for: colorScheme))
+        .onReceive(NotificationCenter.default.publisher(for: .fleetBridgeOpenPluginCenter)) { _ in
+            showsPlugins = true
+        }
     }
 
     private var segmentedDomainBar: some View {
@@ -571,7 +578,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary)
             }
-            .padding(.horizontal, 9.5)
+            .padding(.horizontal, 8.5)
             .padding(.vertical, 4.5)
             .background(
                 isDark ? Color.white.opacity(0.07) : Color.white,
@@ -666,24 +673,30 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
             versionLabel: versionLabel,
             onQuit: onQuit
         ) {
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 if state.selfSlot != .bridge || state.enabledPlugins.contains(.fleetHost) {
                     footerActionPill(
-                    title: "Flow 看板",
-                    systemImage: "rectangle.3.group",
-                    tint: .blue
-                ) {
-                    onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_flow_dashboard"))
-                }
-
+                        title: "Flow 看板",
+                        systemImage: "rectangle.3.group",
+                        tint: .blue
+                    ) {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_flow_dashboard"))
+                    }
+                    footerActionPill(
+                        title: "算力矩阵",
+                        systemImage: "square.grid.2x2",
+                        tint: .teal
+                    ) {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_matrix_wall"))
+                    }
                 }
                 if state.selfSlot != .bridge || state.enabledPlugins.contains(.gateway) {
                     footerActionPill(
-                    title: "网关面板",
-                    systemImage: "key.radiowaves.forward",
-                    tint: .indigo
-                ) {
-                    onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "open_gateway_window"))
+                        title: "网关面板",
+                        systemImage: "key.radiowaves.forward",
+                        tint: .indigo
+                    ) {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "open_gateway_window"))
                     }
                 }
             }
@@ -1185,8 +1198,8 @@ public struct FleetFuelPulseTabView: View {
                 Divider()
                 Button("恢复默认排序与显示") {
                     updateFuelPreferences { prefs in
-                        prefs.fuelSortMode = .activeFirst
-                        prefs.fuelAutoCollapseInactive = true
+                        prefs.fuelSortMode = .custom
+                        prefs.fuelAutoCollapseInactive = false
                         prefs.fuelProviderOrder = []
                         prefs.fuelProviderDisplayModes = [:]
                     }
@@ -2024,6 +2037,28 @@ public struct FleetLinkWorkbenchTabView: View {
         @Published var totpInput = ""
         @Published var copiedPairing = false
         @Published var didInitDefaults = false
+        @Published var optimisticRemoteEnabled: Bool?
+        @Published var optimisticHarnessEnabled: [String: Bool] = [:]
+
+        func setOptimisticRemoteEnabled(_ enabled: Bool) {
+            optimisticRemoteEnabled = enabled
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard self?.optimisticRemoteEnabled == enabled else { return }
+                self?.optimisticRemoteEnabled = nil
+            }
+        }
+
+        func setOptimisticHarnesses(_ ids: [String], enabled: Bool) {
+            for id in ids { optimisticHarnessEnabled[id] = enabled }
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self else { return }
+                for id in ids where self.optimisticHarnessEnabled[id] == enabled {
+                    self.optimisticHarnessEnabled[id] = nil
+                }
+            }
+        }
     }
 
     public let link: FleetLinkSlotPayload?
@@ -2086,6 +2121,15 @@ public struct FleetLinkWorkbenchTabView: View {
                 ui.isWorkbenchExpanded = link.oplAppRunningCount > 0
             }
         }
+        .onChange(of: link?.remoteEnabled) { value in
+            if value == ui.optimisticRemoteEnabled { ui.optimisticRemoteEnabled = nil }
+        }
+        .onChange(of: link?.harnesses) { harnesses in
+            guard let harnesses else { return }
+            for item in harnesses where ui.optimisticHarnessEnabled[item.id] == item.isEnabled {
+                ui.optimisticHarnessEnabled[item.id] = nil
+            }
+        }
     }
 
     private func remoteHeroSection(_ link: FleetLinkSlotPayload) -> some View {
@@ -2140,8 +2184,9 @@ public struct FleetLinkWorkbenchTabView: View {
                 Toggle(
                     "开启手机远程访问",
                     isOn: Binding(
-                        get: { link.remoteEnabled },
+                        get: { ui.optimisticRemoteEnabled ?? link.remoteEnabled },
                         set: { enabled in
+                            ui.setOptimisticRemoteEnabled(enabled)
                             onSendAction(
                                 FleetBridgeActionCommand(
                                     targetSlot: .link,
@@ -2343,16 +2388,17 @@ public struct FleetLinkWorkbenchTabView: View {
             if !link.harnesses.isEmpty {
                 VStack(spacing: 5) {
                     ForEach(LinkHarnessItem.displayOrder(link.harnesses)) { item in
+                        let isEnabled = ui.optimisticHarnessEnabled[item.id] ?? item.isEnabled
                         let visuals = harnessVisuals(for: item.name)
-                        let activeReady = item.isEnabled && item.online
+                        let activeReady = isEnabled && item.online
                         HStack(spacing: 8) {
                             RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                .fill((item.isEnabled ? visuals.tint : Color.secondary).opacity(isDark ? 0.18 : 0.12))
+                                .fill((isEnabled ? visuals.tint : Color.secondary).opacity(isDark ? 0.18 : 0.12))
                                 .frame(width: 21, height: 21)
                                 .overlay {
                                     Image(systemName: visuals.symbol)
                                         .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(item.isEnabled ? visuals.tint : .secondary)
+                                        .foregroundStyle(isEnabled ? visuals.tint : .secondary)
                                 }
 
                             Text(item.name)
@@ -2379,8 +2425,9 @@ public struct FleetLinkWorkbenchTabView: View {
                             Toggle(
                                 item.name,
                                 isOn: Binding(
-                                    get: { item.isEnabled },
+                                    get: { ui.optimisticHarnessEnabled[item.id] ?? item.isEnabled },
                                     set: { enabled in
+                                        ui.setOptimisticHarnesses(item.harnessIds, enabled: enabled)
                                         onSendAction(
                                             FleetBridgeActionCommand(
                                                 targetSlot: .link,
@@ -2406,7 +2453,7 @@ public struct FleetLinkWorkbenchTabView: View {
                             OPLMenuBarStyle.subRowFillColor(isDark: isDark),
                             in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
                         )
-                        .opacity(item.isEnabled ? 1.0 : 0.56)
+                        .opacity(isEnabled ? 1.0 : 0.56)
                     }
                 }
             } else {
@@ -2447,7 +2494,7 @@ public struct FleetLinkWorkbenchTabView: View {
                     .foregroundStyle(.secondary)
             } else {
                 VStack(spacing: 6) {
-                    ForEach(link.devices) { dev in
+                    ForEach(LinkPairedDeviceItem.displayOrder(link.devices)) { dev in
                         HStack(spacing: 8) {
                             Image(systemName: "iphone")
                                 .font(.caption.weight(.semibold))
@@ -2760,6 +2807,8 @@ public struct FleetDispatchTabView: View {
         @Published var displayName = ""
         @Published var nodeID = ""
         @Published var pendingPowerTransition: [String: String] = [:]
+        @Published var hoveredNodeId: String?
+        @Published var hoveredActionHint: [String: String] = [:]
     }
 
     public let host: FleetHostSlotPayload?
@@ -2783,12 +2832,6 @@ public struct FleetDispatchTabView: View {
             if let host {
                 clusterOverviewHero(host)
 
-                // When tasks are actively running, surface dispatches right below KPI strip so the user immediately sees them without scrolling past 6 machines!
-                if host.totalActiveTasks > 0 {
-                    dispatchesCollapsible(host)
-                        .id("fleet-dispatches-anchor")
-                }
-
                 onlineNodesCollapsible(host)
 
                 let inactiveNodes = host.sortedInactiveNodes
@@ -2796,10 +2839,8 @@ public struct FleetDispatchTabView: View {
                     inactiveNodesCollapsible(inactiveNodes)
                 }
 
-                if host.totalActiveTasks == 0 {
-                    dispatchesCollapsible(host)
-                        .id("fleet-dispatches-anchor")
-                }
+                dispatchesCollapsible(host)
+                    .id("fleet-dispatches-anchor")
             } else {
                 HStack(spacing: 10) {
                     OPLMenuBarSymbolIcon(systemImage: "server.rack", tint: .teal)
@@ -3001,6 +3042,14 @@ public struct FleetDispatchTabView: View {
 
         return VStack(alignment: .leading, spacing: 7) {
             nodeRowContent(node, tint: tint, isPureOffline: isPureOffline)
+            if ui.hoveredNodeId == node.nodeId {
+                Text(ui.hoveredActionHint[node.nodeId] ?? node.hoverDetailSummary)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.leading, 38)
+                    .transition(.opacity)
+            }
             if ui.editingNodeID == node.nodeId {
                 nodeIdentityEditor(node)
             }
@@ -3020,6 +3069,11 @@ public struct FleetDispatchTabView: View {
             }
         }
         .opacity(isPureOffline ? 0.58 : 1.0)
+        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .onHover { isHovering in
+            ui.hoveredNodeId = isHovering ? node.nodeId : (ui.hoveredNodeId == node.nodeId ? nil : ui.hoveredNodeId)
+            if !isHovering { ui.hoveredActionHint.removeValue(forKey: node.nodeId) }
+        }
     }
 
     private func triggerNodePowerTransition(_ nodeId: String, state: String, action: String) {
@@ -3042,8 +3096,6 @@ public struct FleetDispatchTabView: View {
     private func nodeRowContent(_ node: FleetBridgeNodeItem, tint: Color, isPureOffline: Bool) -> some View {
         let isDark = colorScheme == .dark
         let pendingPower = ui.pendingPowerTransition[node.nodeId]
-        let extraCaps = node.capabilityBadges.filter { $0 != .gpu || node.compactGpuBadgeText == nil }
-
         return HStack(spacing: 8.5) {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(tint.opacity(node.isLocal ? (isDark ? 0.24 : 0.14) : (isDark ? 0.16 : 0.11)))
@@ -3094,27 +3146,24 @@ public struct FleetDispatchTabView: View {
                 }
 
                 HStack(spacing: 4) {
-                    nodeLiveStateBadge(node, tint: tint, isPureOffline: isPureOffline, isDark: isDark)
-
-                    if let os = node.osFamily {
-                        nodeOSIconBadge(os, isDark: isDark)
+                    if let owner = node.activeLeaseOwner, !owner.isEmpty {
+                        Text("占用 · \(owner)")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.indigo)
+                            .padding(.horizontal, 6)
+                            .frame(height: 17)
+                            .background(Color.indigo.opacity(isDark ? 0.18 : 0.10), in: Capsule())
+                    } else if node.liveState == .drift {
+                        Text("基线待同步")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .frame(height: 17)
+                            .background(Color.orange.opacity(isDark ? 0.18 : 0.11), in: Capsule())
                     }
-
-                    if let arch = node.archFamily {
-                        nodeArchDieBadge(arch, isDark: isDark)
-                    }
-
-                    if let specText = node.compactComputeSpecText {
-                        nodeComputeSpecPill(specText, tooltip: node.computeSpecTooltip, isDark: isDark)
-                    }
-
-                    if let gpuText = node.compactGpuBadgeText {
-                        nodeGpuSpecPill(gpuText, tooltip: node.gpuBadgeTooltip ?? "独立 GPU", isDark: isDark)
-                    }
-
-                    ForEach(extraCaps) { cap in
-                        nodeCapabilityBadge(cap, isDark: isDark)
-                    }
+                    nodePlatformStackPill(node.platformStack, isDark: isDark)
+                    nodeComputeSpecPill(node.compactComputeSpecText ?? "—", tooltip: node.computeSpecTooltip, isDark: isDark)
+                    if let badge = node.aiComputeBadge { nodeAIComputePill(badge, isDark: isDark) }
                 }
                 .lineLimit(1)
             }
@@ -3141,6 +3190,10 @@ public struct FleetDispatchTabView: View {
                     .disabled(isWaking)
                     .fixedSize()
                     .help("发送局域网 WoL 魔术包远程唤醒此主机")
+                    .onHover { hovering in
+                        if hovering { ui.hoveredActionHint[node.nodeId] = "点击远程唤醒：通过局域网唤醒包启动这台主机" }
+                        else { ui.hoveredActionHint.removeValue(forKey: node.nodeId) }
+                    }
                 } else if node.liveState.isOnline && node.liveState != .leased && node.sleepCapable {
                     if pendingPower == "sleeping" {
                         Text("休眠中…")
@@ -3166,6 +3219,10 @@ public struct FleetDispatchTabView: View {
                         .buttonStyle(.plain)
                         .fixedSize()
                         .help("远程休眠：让该主机进入低功耗待命（需要时可随时唤醒）")
+                        .onHover { hovering in
+                            if hovering { ui.hoveredActionHint[node.nodeId] = "点击远程休眠：让该主机进入低功耗待命，随时可唤醒" }
+                            else { ui.hoveredActionHint.removeValue(forKey: node.nodeId) }
+                        }
                     }
                 }
             }
@@ -3356,6 +3413,64 @@ public struct FleetDispatchTabView: View {
             .accessibilityLabel(tooltip)
     }
 
+    @ViewBuilder
+    private func nodePlatformStackPill(_ stack: FleetNodePlatformStack?, isDark: Bool) -> some View {
+        let neutral = isDark ? Color.white.opacity(0.075) : Color.black.opacity(0.045)
+        if let stack {
+            HStack(spacing: 3) {
+                if stack == .windowsWSL || stack == .windows {
+                    windowsFourPaneGlyph()
+                        .foregroundStyle(isDark ? Color.cyan : Color.blue)
+                } else {
+                    Image(systemName: stack.symbolName)
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                Text(stack.label)
+                    .font(.system(size: 9.5, weight: .semibold))
+            }
+            .foregroundStyle(stack == .windowsWSL || stack == .windows ? (isDark ? Color.cyan : Color.blue) : .secondary)
+            .padding(.horizontal, 6)
+            .frame(height: 17)
+            .background(neutral, in: Capsule())
+            .fixedSize()
+        } else {
+            Text("未知平台")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .frame(height: 17)
+                .background(neutral, in: Capsule())
+                .fixedSize()
+        }
+    }
+
+    private func nodeAIComputePill(_ badge: FleetNodeAIComputeBadge, isDark: Bool) -> some View {
+        let tint: Color = badge.ecosystem == .cuda
+            ? (isDark ? Color.green : Color(red: 0.09, green: 0.56, blue: 0.29))
+            : (isDark ? Color(red: 0.76, green: 0.64, blue: 1.0) : .indigo)
+        let title = badge.ecosystem == .cuda ? "CUDA" : "MLX"
+        let symbol = badge.ecosystem == .cuda ? "bolt.fill" : "sparkles"
+        return HStack(spacing: 3) {
+            Image(systemName: symbol).font(.system(size: 8, weight: .bold))
+            Text(title).font(.system(size: 9.5, weight: .bold))
+            HStack(alignment: .bottom, spacing: 1.5) {
+                ForEach(0..<3) { index in
+                    Capsule()
+                        .fill(tint.opacity(index < badge.bars ? 1 : 0.22))
+                        .frame(width: 2.5, height: [5.0, 7.5, 10.0][index])
+                }
+            }
+            .frame(height: 10, alignment: .bottom)
+            .padding(.leading, 1)
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 6)
+        .frame(height: 17)
+        .background(tint.opacity(isDark ? 0.16 : 0.09), in: Capsule())
+        .fixedSize()
+        .accessibilityLabel("\(title) 算力等级 \(badge.bars)/3")
+    }
+
     private func nodeGpuSpecPill(_ text: String, tooltip: String, isDark: Bool) -> some View {
         let gpuColor: Color = isDark ? .green : Color(red: 0.09, green: 0.56, blue: 0.29)
         return HStack(spacing: 2.5) {
@@ -3502,7 +3617,22 @@ public struct FleetDispatchTabView: View {
             iconTint: .blue,
             cardStyle: true,
             attentionOnlyDot: true,
-            isExpanded: $ui.isDispatchesExpanded
+            isExpanded: $ui.isDispatchesExpanded,
+            headerTrailing: {
+                if host.daemonAlive {
+                    Button {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_matrix_wall"))
+                    } label: {
+                        Label("矩阵视窗", systemImage: "square.grid.2x2")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.teal)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Color.teal.opacity(colorScheme == .dark ? 0.16 : 0.10), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
         ) {
             VStack(alignment: .leading, spacing: 7) {
                 if runningItems.isEmpty && finishedPrimary.isEmpty && probeItems.isEmpty {

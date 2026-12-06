@@ -22,7 +22,7 @@ let package = Package(
         .executable(name: "OPLFleetAgentProvider", targets: ["OPLFleetAgentProvider"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/gaofeng21cn/opl-menubar-kit", exact: "0.9.0"),
+        .package(url: "https://github.com/gaofeng21cn/opl-menubar-kit", exact: "0.9.1"),
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
         .package(url: "https://github.com/LebJe/TOMLKit.git", from: "0.6.0"),
     ],

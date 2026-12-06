@@ -5,7 +5,7 @@ import { requestDaemon } from './daemon-client.ts';
 import { executeRemoteComputeTool, remoteToolTimeout, remoteTools } from './remote-compute.ts';
 
 type Fields = Record<string, unknown>;
-export const serverInfo = { name: 'opl-remote-compute', version: '0.3.6' };
+export const serverInfo = { name: 'opl-remote-compute', version: '0.3.7' };
 let initializedClientCarrier: string | undefined;
 
 export function normalizeCarrierName(raw: unknown): string | undefined {
