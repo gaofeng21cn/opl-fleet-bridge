@@ -1,0 +1,14 @@
+{
+  "backupDirectoryPath": "~/Library/Application Support/CodexModelManager/Backups",
+  "codexRuntimePath": null,
+  "codexHomePath": "~/.codex",
+  "customSourcePath": "~/.codex/custom-models.json",
+  "errorLogPath": "~/Library/Logs/CodexModelManager/sync.error.log",
+  "launchAgentLabel": "com.onepersonlab.codex-model-manager.sync",
+  "launchAgentPlistPath": "~/Library/LaunchAgents/com.onepersonlab.codex-model-manager.sync.plist",
+  "mergedCatalogPath": "~/.codex/models.json",
+  "syncLogPath": "~/Library/Logs/CodexModelManager/sync.jsonl",
+  "useBundledCatalog": false,
+  "visibilityOverrides": {},
+  "modelOverrides": {}
+}

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>OPL Fleet Host</string>
+	<key>CFBundleExecutable</key>
+	<string>GeminiCompanion</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.gaofeng21cn.opl-fleet-host</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>OPL Fleet Host</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.3.6</string>
+	<key>CFBundleVersion</key>
+	<string>306</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSMultipleInstancesProhibited</key>
+	<true/>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>OPL Fleet Host 需要自动化权限以协助检查状态和启动本地工具。</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>OPL Fleet Host 需要访问桌面目录以代表本地编码助手执行授权任务。</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>OPL Fleet Host 需要访问文稿目录以代表本地编码助手执行授权任务。</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>OPL Fleet Host 需要访问下载目录以代表本地编码助手执行授权任务。</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright 2026 One Person Lab</string>
+	<key>SUAutomaticallyUpdate</key>
+	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/gaofeng21cn/opl-fleet-host/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>ld+WYSRTi+JAP18oQRPbtCXZRB4EwzWF1Qy80W0blFo=</string>
+	<key>SUScheduledCheckInterval</key>
+	<integer>21600</integer>
+</dict>
+</plist>

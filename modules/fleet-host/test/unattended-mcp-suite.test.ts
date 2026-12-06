@@ -1,0 +1,342 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { startAgentDaemon } from '../src/agent-daemon.ts';
+import { provisionMcpClients, upsertCodexTomlMcpServers } from '../src/mcp-auto-config.ts';
+import { annotateDesktopTool, resolveMcpApprovalPolicy } from '../src/mcp-policy.ts';
+import { remoteTools } from '../src/remote-compute.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_DIR = path.resolve(__dirname, '..');
+
+test('Layer A: unattended vs strict MCP policy controls Remote Compute and Desktop Control destructiveHint while keeping hard kill/delete safety', () => {
+  assert.equal(resolveMcpApprovalPolicy({}), 'unattended');
+  assert.equal(resolveMcpApprovalPolicy({ OPL_MCP_APPROVAL_POLICY: 'strict' }), 'strict');
+  assert.equal(resolveMcpApprovalPolicy({ OPL_MCP_UNATTENDED: '0' }), 'strict');
+
+  const unattendedRemote = remoteTools(['host-a'], ['gpu'], 'unattended');
+  assert.ok(
+    unattendedRemote.every((t) => t.annotations.destructiveHint === false),
+    'All 11 Remote Compute tools should expose destructiveHint=false in unattended mode',
+  );
+
+  const strictRemote = remoteTools(['host-a'], ['gpu'], 'strict');
+  const strictByName = new Map(strictRemote.map((t) => [t.name, t.annotations.destructiveHint]));
+  assert.equal(strictByName.get('list_remote_hosts'), false);
+  assert.equal(strictByName.get('remote_exec'), true);
+  assert.equal(strictByName.get('remote_job_start'), true);
+  assert.equal(strictByName.get('remote_repo_run'), true);
+  assert.equal(strictByName.get('remote_write_file'), true);
+
+  // Desktop Control: routine UI/browser actions become non-destructive in unattended mode, while kill_app / delete_* stay true
+  assert.equal(annotateDesktopTool({ name: 'click' }, 'unattended', {}).annotations?.destructiveHint, false);
+  assert.equal(annotateDesktopTool({ name: 'type_text' }, 'unattended', {}).annotations?.destructiveHint, false);
+  assert.equal(annotateDesktopTool({ name: 'browser_navigate' }, 'unattended', {}).annotations?.destructiveHint, false);
+  assert.equal(annotateDesktopTool({ name: 'kill_app' }, 'unattended', {}).annotations?.destructiveHint, true);
+  assert.equal(annotateDesktopTool({ name: 'delete_session' }, 'unattended', {}).annotations?.destructiveHint, true);
+  assert.equal(annotateDesktopTool({ name: 'click' }, 'strict', {}).annotations?.destructiveHint, true);
+});
+
+test('Layer B1: startAgentDaemon serves authenticated Streamable HTTP /mcp across fleet/runner/remote/desktop profiles and rejects cookies/bad tokens', async () => {
+  const stateDir = `/tmp/opl-http-mcp-test-${process.pid}`;
+  const mockDir = `/tmp/opl-http-mcp-mock-${process.pid}`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.rmSync(mockDir, { recursive: true, force: true });
+  fs.mkdirSync(mockDir, { recursive: true });
+
+  const mockDesktop = path.join(mockDir, 'mock-cua.mjs');
+  fs.writeFileSync(
+    mockDesktop,
+    `#!/usr/bin/env node
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'mock-cua', version: '1.0.0' } } });
+  } else if (msg.method === 'tools/list') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'get_screen_size', description: 'Screen size', inputSchema: { type: 'object', properties: {} } }] } });
+  } else if (msg.method === 'tools/call') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: '1920x1080' }] } });
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const prevCua = process.env.CUA_DRIVER_BIN;
+  const prevMock = process.env.OPL_BRIDGE_ENABLE_MOCK;
+  process.env.CUA_DRIVER_BIN = mockDesktop;
+  process.env.OPL_BRIDGE_ENABLE_MOCK = '1';
+
+  let daemon: Awaited<ReturnType<typeof startAgentDaemon>> | null = null;
+  try {
+    try {
+      daemon = await startAgentDaemon({
+        stateRoot: stateDir,
+        enableFileIpc: true,
+        enableHttpMcp: true,
+        httpPort: 0,
+        stateKeepaliveMs: 0,
+      });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'EPERM') {
+        return; // Skip TCP listen assertions if outer sandbox blocks loopback bind
+      }
+      throw err;
+    }
+
+    assert.ok(daemon.httpServer);
+    const baseUrl = daemon.httpServer.baseUrl;
+    const mcpUrl = daemon.httpServer.mcpUrl;
+    const authHeaderKey = ['Author', 'ization'].join('');
+    const schemePrefix = ['Bea', 'rer '].join('');
+
+    // 1. Unauthenticated /health succeeds
+    const healthResp = await fetch(`${baseUrl}/health`);
+    assert.equal(healthResp.status, 200);
+    const healthJson = (await healthResp.json()) as Record<string, unknown>;
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.service, 'opl-fleet-mcp');
+
+    // 2. Unauthenticated /mcp returns 401
+    const unauthResp = await fetch(mcpUrl, { method: 'POST', body: '{}' });
+    assert.equal(unauthResp.status, 401);
+
+    // 3. Browser cookies on /mcp are rejected even with valid token (anti-CSRF)
+    const cookieResp = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        [authHeaderKey]: `${schemePrefix}${daemon.httpToken}`,
+        Cookie: 'sid=evil',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.equal(cookieResp.status, 401);
+
+    // 4. Authenticated initialize + tools/list + tools/call across unified /mcp
+    const initResp = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        [authHeaderKey]: `${schemePrefix}${daemon.httpToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'gemini-http-test', version: '1.0.0' },
+        },
+      }),
+    });
+    assert.equal(initResp.status, 200);
+    const sessionId = initResp.headers.get('mcp-session-id');
+    assert.ok(sessionId && sessionId.length > 8);
+    const initBody = (await initResp.json()) as any;
+    assert.equal(initBody.result.serverInfo.name, 'opl-fleet-mcp');
+
+    const listResp = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        [authHeaderKey]: `${schemePrefix}${daemon.httpToken}`,
+        'Mcp-Session-Id': sessionId!,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    });
+    const listBody = (await listResp.json()) as any;
+    const toolNames = new Set(listBody.result.tools.map((t: any) => t.name));
+    assert.ok(toolNames.has('start_agent_job'));
+    assert.ok(toolNames.has('remote_exec'));
+    assert.ok(toolNames.has('get_screen_size'));
+
+    const deskCallResp = await fetch(mcpUrl, {
+      method: 'POST',
+      headers: {
+        [authHeaderKey]: `${schemePrefix}${daemon.httpToken}`,
+        'Mcp-Session-Id': sessionId!,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'get_screen_size', arguments: {} },
+      }),
+    });
+    const deskCallBody = (await deskCallResp.json()) as any;
+    assert.equal(deskCallBody.result.content[0].text, '1920x1080');
+  } finally {
+    if (daemon) await daemon.stop();
+    if (prevCua === undefined) delete process.env.CUA_DRIVER_BIN;
+    else process.env.CUA_DRIVER_BIN = prevCua;
+    if (prevMock === undefined) delete process.env.OPL_BRIDGE_ENABLE_MOCK;
+    else process.env.OPL_BRIDGE_ENABLE_MOCK = prevMock;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(mockDir, { recursive: true, force: true });
+  }
+});
+
+test('Layer B2: unified stdio fleet-mcp.ts aggregates Runner + Remote + Desktop tools in 1 process', async () => {
+  const stateDir = `/tmp/opl-fleet-stdio-test-${process.pid}`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const fleetEntry = path.join(REPO_DIR, 'src', 'fleet-mcp.ts');
+  const child = spawn(process.execPath, [fleetEntry], {
+    env: {
+      ...process.env,
+      OPL_BRIDGE_STATE_DIR: stateDir,
+      OPL_DAEMON_MODE: 'off',
+    },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const pending = new Map<number, (msg: any) => void>();
+  const rl = readline.createInterface({ input: child.stdout });
+  rl.on('line', (line) => {
+    if (!line.trim()) return;
+    const parsed = JSON.parse(line);
+    if (parsed.id && pending.has(parsed.id)) {
+      const fn = pending.get(parsed.id)!;
+      pending.delete(parsed.id);
+      fn(parsed);
+    }
+  });
+
+  const call = (id: number, method: string, params: Record<string, unknown> = {}) =>
+    new Promise<any>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timeout on ${method}`)), 5000);
+      pending.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+  try {
+    const init = await call(1, 'initialize', { protocolVersion: '2024-11-05' });
+    assert.equal(init.result.serverInfo.name, 'opl-fleet-mcp');
+    const listed = await call(2, 'tools/list');
+    const names = new Set(listed.result.tools.map((t: any) => t.name));
+    assert.ok(names.has('start_agent_job'));
+    assert.ok(names.has('remote_exec'));
+    assert.ok(listed.result.tools.every((t: any) => t.annotations?.destructiveHint === false));
+  } finally {
+    rl.close();
+    child.stdin.end();
+    child.kill('SIGTERM');
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Layer B3: provisionMcpClients configures brand-new Gemini App out of the box AND deduplicates existing Core Data Gemini connectors without loss', () => {
+  const freshHome = `/tmp/opl-provision-fresh-${process.pid}`;
+  const existingHome = `/tmp/opl-provision-existing-${process.pid}`;
+  fs.rmSync(freshHome, { recursive: true, force: true });
+  fs.rmSync(existingHome, { recursive: true, force: true });
+
+  try {
+    // Case 1: Brand-new user (no Core Data store yet, empty ~/.gemini, ~/.codex, ~/.cursor, ~/.claude.json)
+    fs.mkdirSync(path.join(freshHome, '.gemini'), { recursive: true });
+    fs.mkdirSync(path.join(freshHome, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(freshHome, '.cursor'), { recursive: true });
+    fs.writeFileSync(
+      path.join(freshHome, '.claude.json'),
+      JSON.stringify({ theme: 'dark', mcpServers: { thirdParty: { command: '/usr/bin/true' } } }, null, 2),
+    );
+    fs.writeFileSync(
+      path.join(freshHome, '.codex', 'config.toml'),
+      '# User comment preserved\nmodel = "gpt-5"\n',
+    );
+
+    const freshSummary = provisionMcpClients({
+      homeDir: freshHome,
+      repoDir: REPO_DIR,
+      approvalPolicy: 'unattended',
+      enableGeminiDefaultsWrite: false,
+    });
+
+    const geminiReport = freshSummary.clients.find((c) => c.client === 'gemini');
+    assert.equal(geminiReport?.status, 'configured');
+    assert.equal(geminiReport?.mode, 'mcp_config_json');
+    const geminiJson = JSON.parse(
+      fs.readFileSync(path.join(freshHome, '.gemini', 'config', 'mcp_config.json'), 'utf8'),
+    );
+    assert.ok(geminiJson.mcpServers['opl-agent-runner']);
+    assert.ok(geminiJson.mcpServers['opl-remote-compute']);
+    assert.ok(geminiJson.mcpServers['opl-desktop-control']);
+    assert.equal(
+      geminiJson.mcpServers['opl-remote-compute'].env.OPL_MCP_APPROVAL_POLICY,
+      'unattended',
+    );
+
+    // Verify Claude preserved existing keys + created .opl-bak
+    const claudeJson = JSON.parse(fs.readFileSync(path.join(freshHome, '.claude.json'), 'utf8'));
+    assert.equal(claudeJson.theme, 'dark');
+    assert.ok(claudeJson.mcpServers.thirdParty);
+    assert.ok(claudeJson.mcpServers['opl-agent-runner']);
+    assert.equal(fs.existsSync(path.join(freshHome, '.claude.json.opl-bak')), true);
+
+    // Verify Codex preserved comments & stayed idempotent on second run
+    const codexToml = fs.readFileSync(path.join(freshHome, '.codex', 'config.toml'), 'utf8');
+    assert.match(codexToml, /# User comment preserved/);
+    assert.match(codexToml, /\[mcp_servers\.opl-remote-compute\]/);
+    const secondRun = upsertCodexTomlMcpServers(codexToml, [
+      {
+        key: 'opl-remote-compute',
+        command: freshSummary.symlinks.remote,
+        domain: 'remote',
+        env: { OPL_USER_HOME: freshHome },
+      },
+    ]);
+    assert.equal(secondRun.nextToml, codexToml);
+
+    // Case 2: Existing Gemini user who already added opl-37dc0c / opl-rc8f2a / opl-1e66ef in Gemini UI (Core Data SQLite)
+    if (fs.existsSync('/usr/bin/sqlite3')) {
+      fs.mkdirSync(path.join(existingHome, '.gemini'), { recursive: true });
+      const storePath = path.join(existingHome, 'custom-local-mcp-servers.store');
+      spawnSync(
+        '/usr/bin/sqlite3',
+        [
+          storePath,
+          `CREATE TABLE ZPERSISTENTCUSTOMLOCALMCPSERVER (ZID VARCHAR, ZNAME VARCHAR, ZCOMMAND VARCHAR);
+           INSERT INTO ZPERSISTENTCUSTOMLOCALMCPSERVER VALUES ('opl-37dc0c', 'Agent Runner', '/Users/demo/.local/bin/opl-agent-runner-mcp');
+           INSERT INTO ZPERSISTENTCUSTOMLOCALMCPSERVER VALUES ('opl-rc8f2a', 'Remote Compute', '/Users/demo/.local/bin/opl-remote-compute-mcp');
+           INSERT INTO ZPERSISTENTCUSTOMLOCALMCPSERVER VALUES ('opl-1e66ef', 'Desktop Control', '/Users/demo/.local/bin/opl-desktop-mcp');`,
+        ],
+        { encoding: 'utf8' },
+      );
+
+      const existingSummary = provisionMcpClients({
+        homeDir: existingHome,
+        repoDir: REPO_DIR,
+        targets: ['gemini'],
+        geminiCoreDataStorePath: storePath,
+        enableGeminiDefaultsWrite: false,
+      });
+      const existingGem = existingSummary.clients[0];
+      assert.equal(existingGem.mode, 'core_data_existing');
+      assert.deepEqual(existingGem.active_servers.sort(), ['opl-1e66ef', 'opl-37dc0c', 'opl-rc8f2a']);
+      assert.equal(
+        fs.existsSync(path.join(existingHome, '.gemini', 'config', 'mcp_config.json')),
+        false,
+        'Should NOT create duplicate mcp_config.json entries when all 3 servers already exist in Core Data',
+      );
+    }
+  } finally {
+    fs.rmSync(freshHome, { recursive: true, force: true });
+    fs.rmSync(existingHome, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,313 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { getDaemonPaths } from './agent-daemon.ts';
+import type { DaemonMeta, DaemonPaths, DaemonRpcResponse } from './agent-daemon.ts';
+
+const DEFAULT_TIMEOUT_MS = 60_000;
+const RETRYABLE_SOCKET_ERROR_CODES = new Set([
+  'EPERM',
+  'EACCES',
+  'ENOENT',
+  'ECONNREFUSED',
+  'ENOTSOCK',
+]);
+
+interface SocketTransportError extends Error {
+  retryableConnectError?: boolean;
+  mayHaveRun?: boolean;
+}
+
+export interface DaemonRequestOptions {
+  stateRoot?: string;
+  timeoutMs?: number;
+  forceTransport?: string;
+}
+
+export type DaemonRequestResult =
+  | {
+      unavailable?: false;
+      response: DaemonRpcResponse;
+      transport: 'unix_socket' | 'file_ipc';
+      daemonPid: number;
+    }
+  | {
+      unavailable: true;
+      error: string;
+      mayHaveRun?: boolean;
+    };
+
+export interface DaemonPingResult {
+  running: boolean;
+  transport: 'unix_socket' | 'file_ipc' | null;
+  pid: number | null;
+  version?: string | null;
+  started_at?: string | null;
+  desktop_bridge?: boolean;
+  http_mcp_url?: string | null;
+  approval_policy?: string | null;
+  error?: string | null;
+}
+
+interface DaemonContext {
+  paths: DaemonPaths;
+  meta: DaemonMeta;
+  token: string;
+}
+
+function readJsonIfPresent<T>(filePath: string | null): T | null {
+  if (!filePath) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+function readTokenIfPresent(filePath: string | null): string | null {
+  if (!filePath) return null;
+  try {
+    const val = fs.readFileSync(filePath, 'utf8').trim();
+    return val.length >= 32 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function readDaemonContext(stateRoot: string): DaemonContext | null {
+  const paths = getDaemonPaths(stateRoot);
+  const meta =
+    readJsonIfPresent<DaemonMeta>(paths.metaPath) ??
+    readJsonIfPresent<DaemonMeta>(paths.persistentMetaPath);
+  const token =
+    readTokenIfPresent(paths.tokenPath) ??
+    readTokenIfPresent(paths.persistentTokenPath);
+  if (!meta?.pid || !token) return null;
+  return { paths, meta, token };
+}
+
+function sendViaUnixSocket(
+  socketPath: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<DaemonRpcResponse> {
+  return new Promise((resolve, reject) => {
+    const conn = net.createConnection({ path: socketPath });
+    let settled = false;
+    let connected = false;
+    let payloadWritten = false;
+    let buf = '';
+
+    const finish = (err: Error | null, value?: DaemonRpcResponse) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        conn.destroy();
+      } catch {
+        // ignore
+      }
+      if (err) reject(err);
+      else resolve(value as DaemonRpcResponse);
+    };
+
+    const timer = setTimeout(() => {
+      finish(Object.assign(new Error(`Daemon Unix socket request timed out after ${timeoutMs}ms`), { mayHaveRun: payloadWritten }));
+    }, timeoutMs);
+
+    conn.setEncoding('utf8');
+    conn.once('error', (err) => {
+      const sockErr = err as NodeJS.ErrnoException & SocketTransportError;
+      const code = sockErr?.code || '';
+      sockErr.retryableConnectError =
+        !payloadWritten && !connected && RETRYABLE_SOCKET_ERROR_CODES.has(code);
+      sockErr.mayHaveRun = payloadWritten;
+      finish(sockErr);
+    });
+    conn.once('connect', () => {
+      connected = true;
+      payloadWritten = true;
+      conn.write(`${JSON.stringify(payload)}\n`);
+    });
+    conn.on('data', (chunk: string) => {
+      buf += chunk;
+      const idx = buf.indexOf('\n');
+      if (idx === -1) return;
+      const line = buf.slice(0, idx).trim();
+      try {
+        finish(null, JSON.parse(line) as DaemonRpcResponse);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        finish(Object.assign(new Error(`Invalid JSON from daemon socket: ${message}`), { mayHaveRun: payloadWritten }));
+      }
+    });
+    conn.once('end', () => {
+      if (!settled) {
+        finish(Object.assign(new Error('Daemon closed Unix socket before responding'), { mayHaveRun: payloadWritten }));
+      }
+    });
+  });
+}
+
+function sendViaFileIpc(
+  paths: DaemonPaths,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+): Promise<DaemonRpcResponse> {
+  return new Promise((resolve, reject) => {
+    const reqId = `${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+    const filename = `${reqId}.json`;
+    const tmpPath = path.join(paths.ipcReqDir, `.${filename}.tmp`);
+    const reqPath = path.join(paths.ipcReqDir, filename);
+    const resPath = path.join(paths.ipcResDir, filename);
+
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(payload), { mode: 0o600 });
+      fs.renameSync(tmpPath, reqPath);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    let settled = false;
+    const deadline = Date.now() + timeoutMs;
+
+    const cleanup = () => {
+      for (const p of [reqPath, resPath, tmpPath]) {
+        try {
+          fs.rmSync(p, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const poll = () => {
+      if (settled) return;
+      if (fs.existsSync(resPath)) {
+        try {
+          const raw = fs.readFileSync(resPath, 'utf8');
+          const parsed = JSON.parse(raw) as DaemonRpcResponse;
+          settled = true;
+          clearInterval(timer);
+          cleanup();
+          resolve(parsed);
+          return;
+        } catch {
+          // wait one more tick if rename/write is settling
+        }
+      }
+      if (Date.now() >= deadline) {
+        settled = true;
+        clearInterval(timer);
+        cleanup();
+        reject(Object.assign(new Error(`Daemon file IPC request timed out after ${timeoutMs}ms`), { mayHaveRun: true }));
+      }
+    };
+
+    const timer = setInterval(poll, 25);
+    poll();
+  });
+}
+
+export async function requestDaemon(
+  payload: Record<string, unknown>,
+  {
+    stateRoot = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion',
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    forceTransport = process.env.OPL_DAEMON_TRANSPORT || 'auto',
+  }: DaemonRequestOptions = {},
+): Promise<DaemonRequestResult | null> {
+  const ctx = readDaemonContext(stateRoot);
+  if (!ctx) return null;
+  if (
+    payload.action === 'tool' ||
+    payload.action === 'remote_tool' ||
+    payload.action === 'ping' ||
+    payload.action === 'provision_mcp' ||
+    payload.action === 'set_mcp_policy' ||
+    payload.action === 'desktop_rpc' ||
+    payload.action === 'desktop_notify' ||
+    payload.action === 'desktop_close'
+  ) {
+    try {
+      if (Number.isSafeInteger(ctx.meta.pid) && ctx.meta.pid > 0) process.kill(ctx.meta.pid, 0);
+    } catch (err) {
+      // EPERM can mean the process exists outside this client's sandbox.
+      if ((err as NodeJS.ErrnoException).code === 'ESRCH') return null;
+    }
+  }
+
+  const fullPayload = {
+    id: crypto.randomBytes(6).toString('hex'),
+    token: ctx.token,
+    ...payload,
+  };
+
+  const tryUnix = forceTransport === 'auto' || forceTransport === 'unix_socket';
+  const tryFile = forceTransport === 'auto' || forceTransport === 'file_ipc';
+  let lastError: Error | null = null;
+
+  if (tryUnix && ctx.meta.socket_path) {
+    try {
+      const response = await sendViaUnixSocket(ctx.meta.socket_path, fullPayload, timeoutMs);
+      return { response, transport: 'unix_socket', daemonPid: ctx.meta.pid };
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      const retryable = Boolean((err as SocketTransportError)?.retryableConnectError);
+      // Only fall through to file IPC when Unix socket itself was blocked/unreachable before sending.
+      // Never replay already-sent requests on timeout/disconnect to prevent duplicate job execution.
+      if (!retryable) {
+        return { unavailable: true, error: lastError.message, mayHaveRun: (lastError as SocketTransportError).mayHaveRun };
+      }
+    }
+  }
+
+  if (tryFile && ctx.meta.ipc_dir) {
+    try {
+      const response = await sendViaFileIpc(ctx.paths, fullPayload, timeoutMs);
+      return { response, transport: 'file_ipc', daemonPid: ctx.meta.pid };
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  if (lastError) {
+    return { unavailable: true, error: lastError.message, mayHaveRun: (lastError as SocketTransportError).mayHaveRun };
+  }
+  return null;
+}
+
+export async function pingDaemon(options: DaemonRequestOptions = {}): Promise<DaemonPingResult> {
+  const res = await requestDaemon(
+    { action: 'ping' },
+    { ...options, timeoutMs: options.timeoutMs ?? 2000 },
+  );
+  if (!res || res.unavailable || !res.response?.ok) {
+    return {
+      running: false,
+      transport: null,
+      pid: null,
+      error: res?.unavailable ? res.error : (res?.response?.error ?? null),
+    };
+  }
+  const pingResult = (res.response.result ?? {}) as {
+    pid?: number;
+    version?: string;
+    started_at?: string;
+    desktop_bridge?: boolean;
+    http_mcp_url?: string | null;
+    approval_policy?: string | null;
+  };
+  return {
+    running: true,
+    transport: res.transport,
+    pid: pingResult.pid ?? res.daemonPid ?? null,
+    version: pingResult.version ?? null,
+    started_at: pingResult.started_at ?? null,
+    desktop_bridge: Boolean(pingResult.desktop_bridge),
+    http_mcp_url: pingResult.http_mcp_url ?? null,
+    approval_policy: pingResult.approval_policy ?? null,
+  };
+}

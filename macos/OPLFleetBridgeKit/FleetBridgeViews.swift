@@ -1,0 +1,3716 @@
+#if os(macOS)
+import AppKit
+import CoreImage.CIFilterBuiltins
+import OPLMacMenuBarKit
+import SwiftUI
+
+private struct BridgeTabHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private extension FleetBridgeTab {
+    func accentTint(for scheme: ColorScheme) -> Color {
+        switch self {
+        case .fuel:
+            return scheme == .dark ? .cyan : .blue
+        case .link:
+            return .indigo
+        case .fleet:
+            return .teal
+        }
+    }
+}
+
+public struct FleetBridgeStripLabel: View {
+    public let symbolName: String
+    public let stripText: String
+    public let hasUpdate: Bool
+    public let hasWarning: Bool
+
+    public init(
+        symbolName: String,
+        stripText: String,
+        hasUpdate: Bool = false,
+        hasWarning: Bool = false
+    ) {
+        self.symbolName = symbolName
+        self.stripText = stripText
+        self.hasUpdate = hasUpdate
+        self.hasWarning = hasWarning
+    }
+
+    public var body: some View {
+        OPLMenuBarBadgedLabel(hasUpdate: hasUpdate) {
+            HStack(spacing: 4) {
+                Image(systemName: hasWarning ? "exclamationmark.triangle.fill" : symbolName)
+                if !stripText.isEmpty {
+                    Text(stripText)
+                        .font(.caption.monospacedDigit())
+                }
+            }
+        }
+    }
+}
+
+public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
+    @MainActor
+    private final class PopoverLayoutState: ObservableObject {
+        @Published var measuredTabHeight: CGFloat = 0
+    }
+
+    public let state: FleetBridgeState
+    @Binding public var selectedTab: FleetBridgeTab
+    @ObservedObject public var updater: OPLAppUpdater
+    public let appName: String
+    public let versionLabel: String?
+    public let onSendAction: (FleetBridgeActionCommand) -> Void
+    public let onToggleCooperation: (Bool) -> Void
+    public let onSelectStripMode: ((FleetBridgeStripMode) -> Void)?
+    public let onToggleNotifications: (Bool) -> Void
+    public let notificationsEnabled: Bool
+    public let onRefresh: () -> Void
+    public let onPluginsChanged: ((FleetBridgePreferences) -> Void)?
+    public let pluginStatus: [FleetBridgePluginID: String]
+    private let preferencesBus: FleetBridgeBus
+    @State private var showsPlugins = false
+    @State private var preferencesError: String?
+    public let onQuit: () -> Void
+    private let extraDiagnostics: ExtraDiagnostics
+    @StateObject private var layoutState = PopoverLayoutState()
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
+
+    private static var maxScrollableBodyHeight: CGFloat { 680 }
+
+    public init(
+        state: FleetBridgeState,
+        selectedTab: Binding<FleetBridgeTab>,
+        updater: OPLAppUpdater,
+        appName: String,
+        versionLabel: String? = nil,
+        notificationsEnabled: Bool = true,
+        onSendAction: @escaping (FleetBridgeActionCommand) -> Void,
+        onToggleCooperation: @escaping (Bool) -> Void,
+        onSelectStripMode: ((FleetBridgeStripMode) -> Void)? = nil,
+        onToggleNotifications: @escaping (Bool) -> Void,
+        onRefresh: @escaping () -> Void,
+        onQuit: @escaping () -> Void,
+        preferencesBus: FleetBridgeBus = FleetBridgeBus(),
+        pluginStatus: [FleetBridgePluginID: String] = [:],
+        onPluginsChanged: ((FleetBridgePreferences) -> Void)? = nil,
+        @ViewBuilder extraDiagnostics: () -> ExtraDiagnostics
+    ) {
+        self.state = state
+        self._selectedTab = selectedTab
+        self.updater = updater
+        self.appName = appName
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        self.versionLabel = versionLabel ?? (
+            Bundle.main.bundleIdentifier == "io.github.gaofeng21cn.opl-fleet-bridge"
+                ? "OPL Fleet Bridge v\(shortVersion ?? "1.0.0")"
+                : "Fleet Bridge v0.8.2" + (shortVersion.map { " · \($0)" } ?? "")
+        )
+        self.preferencesBus = preferencesBus
+        self.pluginStatus = pluginStatus
+        self.onPluginsChanged = onPluginsChanged
+        self.notificationsEnabled = notificationsEnabled
+        self.onSendAction = onSendAction
+        self.onToggleCooperation = onToggleCooperation
+        self.onSelectStripMode = onSelectStripMode
+        self.onToggleNotifications = onToggleNotifications
+        self.onRefresh = onRefresh
+        self.onQuit = onQuit
+        self.extraDiagnostics = extraDiagnostics()
+    }
+
+    private var effectiveTab: FleetBridgeTab {
+        if state.availableTabs.contains(selectedTab) {
+            return selectedTab
+        }
+        return state.availableTabs.first ?? .fuel
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            headerSection
+
+            if !showsPlugins, let err = state.hostPayload?.lastError, !err.isEmpty {
+                if err.contains("完全磁盘访问") {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.caption.weight(.medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 6)
+                        Button("去授权") {
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_fda_settings"))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.mini)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.10))
+                } else {
+                    OPLMenuBarErrorBanner(message: err, tint: .red)
+                }
+            } else if !showsPlugins, let host = state.hostPayload, (host.flowNeedsActionCount > 0 || host.flowBlockedCount > 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text("Flow 待拍板 \(host.flowNeedsActionCount) 项 · 阻塞 \(host.flowBlockedCount) 项")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    Button("打开看板") {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_flow_dashboard"))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.10))
+            }
+
+            if showsPlugins || state.availableTabs.isEmpty {
+                pluginCenter
+            } else {
+                if state.availableTabs.count >= 2 {
+                    segmentedDomainBar
+                }
+                adaptiveTabContainer
+            }
+
+            footerSection
+        }
+        .oplMenuBarSurface(width: 408, accentTint: effectiveTab.accentTint(for: colorScheme))
+    }
+
+    private var segmentedDomainBar: some View {
+        let isDark = colorScheme == .dark
+        let trackFill = isDark
+            ? Color(red: 0.078, green: 0.084, blue: 0.104)
+            : Color(red: 0.896, green: 0.909, blue: 0.935)
+
+        return HStack(spacing: 0) {
+            let tabs = state.availableTabs
+            ForEach(tabs.indices, id: \.self) { index in
+                let tab = tabs[index]
+                tabButton(tab)
+                if index + 1 < tabs.count {
+                    let showDivider = tab != effectiveTab && tabs[index + 1] != effectiveTab
+                    Rectangle()
+                        .fill(Color.primary.opacity(showDivider ? (isDark ? 0.14 : 0.11) : 0))
+                        .frame(width: 1 / max(1, displayScale), height: 13)
+                        .frame(width: 4)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .padding(3.5)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(trackFill)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(
+                    isDark ? Color.white.opacity(0.06) : Color(red: 0.82, green: 0.85, blue: 0.90),
+                    lineWidth: 0.65
+                )
+        }
+        .accessibilityLabel("舰桥模块")
+        .padding(.horizontal, 12)
+        .padding(.bottom, 6)
+    }
+
+    private func tabButton(_ tab: FleetBridgeTab) -> some View {
+        let selected = effectiveTab == tab
+        let isDark = colorScheme == .dark
+        let tint = tab.accentTint(for: colorScheme)
+        let activeTasks = state.hostPayload?.totalActiveTasks ?? 0
+
+        return Button {
+            withAnimation(.snappy(duration: 0.16)) { selectedTab = tab }
+        } label: {
+            HStack(spacing: 5.5) {
+                Image(systemName: tab.systemImage)
+                    .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? tint : .secondary)
+                Text(tab.title)
+                    .font(.caption.weight(selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? .primary : .secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                if tab == .fleet && activeTasks > 0 {
+                    Text("\(activeTasks)")
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(selected ? .white : .orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            selected ? Color.orange : Color.orange.opacity(isDark ? 0.22 : 0.16),
+                            in: Capsule()
+                        )
+                        .accessibilityLabel("\(activeTasks) 个运行中任务")
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 28)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                        .fill(isDark ? Color(red: 0.195, green: 0.208, blue: 0.246) : Color.white)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                                .strokeBorder(
+                                    LinearGradient(
+                                        colors: [
+                                            tint.opacity(isDark ? 0.52 : 0.30),
+                                            isDark ? Color.white.opacity(0.14) : Color.white,
+                                        ],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    ),
+                                    lineWidth: 0.85
+                                )
+                        }
+                        .shadow(
+                            color: Color.black.opacity(isDark ? 0.28 : 0.06),
+                            radius: 3,
+                            x: 0,
+                            y: 1
+                        )
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var adaptiveTabContainer: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                measuredActiveTabBody(scrollProxy: proxy)
+                    .id("bridge-tab-body")
+            }
+            .frame(height: layoutState.measuredTabHeight > 0
+                ? min(layoutState.measuredTabHeight, Self.maxScrollableBodyHeight)
+                : Self.maxScrollableBodyHeight)
+            .onChange(of: effectiveTab) { _ in proxy.scrollTo("bridge-tab-body", anchor: .top) }
+        }
+    }
+
+    private func measuredActiveTabBody(scrollProxy: ScrollViewProxy) -> some View {
+        activeTabBody(scrollProxy: scrollProxy)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(key: BridgeTabHeightKey.self, value: proxy.size.height)
+                }
+            )
+            .onPreferenceChange(BridgeTabHeightKey.self) { newHeight in
+                if newHeight > 0, abs(layoutState.measuredTabHeight - newHeight) > 1.0 {
+                    layoutState.measuredTabHeight = newHeight
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func activeTabBody(scrollProxy: ScrollViewProxy) -> some View {
+        switch effectiveTab {
+        case .fuel:
+            FleetFuelPulseTabView(
+                agent: state.agentPayload,
+                gateway: state.gatewayPayload,
+                onSendAction: onSendAction
+            )
+        case .link:
+            FleetLinkWorkbenchTabView(
+                link: state.linkPayload,
+                onSendAction: onSendAction
+            )
+        case .fleet:
+            FleetDispatchTabView(
+                host: state.hostPayload,
+                scrollProxy: scrollProxy,
+                onSendAction: onSendAction
+            )
+        }
+    }
+
+    private var headerSection: some View {
+        let title = state.isUnifiedBridgeMode ? "OPL Fleet Bridge" : appName
+        let isDark = colorScheme == .dark
+
+        return HStack(alignment: .center, spacing: 11) {
+            ZStack(alignment: .topTrailing) {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: state.hasAttentionWarning
+                                ? [Color.orange, Color.red.opacity(0.85)]
+                                : [Color.blue, Color.cyan.opacity(0.88)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 35, height: 35)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.white.opacity(isDark ? 0.28 : 0.48), lineWidth: 0.75)
+                    }
+                    .shadow(
+                        color: (state.hasAttentionWarning ? Color.orange : Color.blue).opacity(isDark ? 0.30 : 0.18),
+                        radius: 5,
+                        x: 0,
+                        y: 2
+                    )
+                    .overlay {
+                        Image(systemName: state.statusSymbolName)
+                            .font(.system(size: 15.5, weight: .bold))
+                            .foregroundStyle(.white)
+                    }
+
+                if state.hasAttentionWarning {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 8, height: 8)
+                        .overlay(Circle().stroke(Color.black.opacity(0.35), lineWidth: 1))
+                        .offset(x: 2, y: -2)
+                }
+            }
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 14, weight: .bold))
+                        .lineLimit(1)
+
+                    if let host = state.hostPayload, !host.daemonAlive {
+                        Text("守护离线")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.red)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.red.opacity(0.14), in: Capsule())
+                    }
+                }
+
+                headerHUDPills
+            }
+
+            Spacer(minLength: 6)
+
+            if onPluginsChanged != nil {
+                Button(action: togglePluginCenter) {
+                    Image(systemName: "puzzlepiece.extension")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(showsPlugins ? Color.accentColor : Color.secondary)
+                        .frame(width: 27, height: 27)
+                        .background(
+                            showsPlugins ? Color.accentColor.opacity(0.12)
+                                : (isDark ? Color.white.opacity(0.07) : Color.white),
+                            in: Circle()
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("插件管理中心")
+                .help("插件管理中心")
+            }
+
+            Button(action: onRefresh) {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 27, height: 27)
+                    .background(
+                        isDark ? Color.white.opacity(0.07) : Color.white,
+                        in: Circle()
+                    )
+                    .overlay {
+                        Circle()
+                            .strokeBorder(
+                                isDark ? Color.white.opacity(0.09) : Color(red: 0.84, green: 0.87, blue: 0.92),
+                                lineWidth: 0.65
+                            )
+                    }
+            }
+            .buttonStyle(.plain)
+            .help("立即刷新全部状态")
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 13)
+        .padding(.bottom, 10)
+    }
+
+    @ViewBuilder
+    private var headerHUDPills: some View {
+        let isDark = colorScheme == .dark
+        HStack(spacing: 5) {
+            if let agent = state.agentPayload {
+                let active = agent.tokensPerSecond > 0.05
+                let pulseTint: Color = isDark ? .cyan : .blue
+                hudPill(
+                    icon: "bolt.fill",
+                    text: FleetBridgeElection.compactThroughputText(agent.tokensPerSecond),
+                    tint: active ? pulseTint : nil,
+                    action: {
+                        if state.availableTabs.contains(.fuel) {
+                            withAnimation(.snappy(duration: 0.16)) { selectedTab = .fuel }
+                        }
+                    }
+                )
+            }
+
+            if let link = state.linkPayload {
+                let connected = link.remoteEnabled && link.connectedDevices > 0
+                let ready = link.remoteEnabled && link.relayStatus == "ready"
+                hudPill(
+                    icon: "iphone",
+                    text: !link.remoteEnabled
+                        ? "远控已关"
+                        : (connected ? "已连 \(link.connectedDevices) 台" : (ready ? "远控待命" : "连接中")),
+                    tint: connected ? .indigo : nil,
+                    action: {
+                        if state.availableTabs.contains(.link) {
+                            withAnimation(.snappy(duration: 0.16)) { selectedTab = .link }
+                        }
+                    }
+                )
+            }
+
+            if let host = state.hostPayload, host.daemonAlive {
+                if host.totalActiveTasks > 0 {
+                    hudPill(
+                        icon: "play.fill",
+                        text: "\(host.totalActiveTasks) 运行中",
+                        tint: .orange,
+                        action: {
+                            if state.availableTabs.contains(.fleet) {
+                                withAnimation(.snappy(duration: 0.16)) { selectedTab = .fleet }
+                            }
+                        }
+                    )
+                } else if !host.nodes.isEmpty {
+                    hudPill(
+                        icon: "server.rack",
+                        text: "\(host.onlineNodeCount)/\(host.nodes.count) 在线",
+                        tint: nil,
+                        action: {
+                            if state.availableTabs.contains(.fleet) {
+                                withAnimation(.snappy(duration: 0.16)) { selectedTab = .fleet }
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private func hudPill(
+        icon: String,
+        text: String,
+        tint: Color?,
+        action: @escaping () -> Void
+    ) -> some View {
+        let isDark = colorScheme == .dark
+        return Button(action: action) {
+            HStack(spacing: 3.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(tint ?? .secondary)
+                Text(text)
+                    .font(.system(size: 10.5, weight: tint != nil ? .semibold : .medium).monospacedDigit())
+                    .foregroundStyle(tint ?? .secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(
+                (tint != nil)
+                    ? (tint ?? .accentColor).opacity(isDark ? 0.18 : 0.11)
+                    : (isDark ? Color.white.opacity(0.065) : Color.white.opacity(0.92)),
+                in: Capsule()
+            )
+            .overlay {
+                if tint == nil {
+                    Capsule()
+                        .strokeBorder(
+                            isDark ? Color.white.opacity(0.08) : Color(red: 0.84, green: 0.87, blue: 0.92),
+                            lineWidth: 0.6
+                        )
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func footerActionPill(
+        title: String,
+        systemImage: String,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        let isDark = colorScheme == .dark
+        return Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+            }
+            .padding(.horizontal, 9.5)
+            .padding(.vertical, 4.5)
+            .background(
+                isDark ? Color.white.opacity(0.07) : Color.white,
+                in: Capsule()
+            )
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        isDark ? Color.white.opacity(0.09) : Color(red: 0.84, green: 0.87, blue: 0.92),
+                        lineWidth: 0.65
+                    )
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func togglePluginCenter() {
+        withAnimation(.easeInOut(duration: 0.18)) { showsPlugins.toggle() }
+    }
+
+    private var pluginCenter: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("插件管理中心")
+                .font(.headline)
+            ForEach(FleetBridgePluginID.allCases) { plugin in
+                let enabled = state.enabledPlugins.contains(plugin)
+                let symbol: String = switch plugin {
+                case .pulseFuel: "waveform.path.ecg"
+                case .fleetLink: "iphone"
+                case .gateway: "key.radiowaves.forward"
+                case .fleetHost: "server.rack"
+                }
+                HStack(alignment: .top, spacing: 9) {
+                    OPLMenuBarSymbolIcon(systemImage: symbol, tint: .accentColor)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(plugin.title).font(.subheadline.weight(.semibold))
+                            Text(plugin.platformLabel)
+                                .font(.system(size: 9, weight: .medium))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(.quaternary, in: Capsule())
+                        }
+                        Text(plugin.summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(enabled ? (pluginStatus[plugin] ?? "等待状态上报") : "已关闭")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(enabled ? Color.accentColor : Color.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    Toggle(plugin.title, isOn: Binding(
+                        get: { enabled },
+                        set: { setPlugin(plugin, enabled: $0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+                .padding(9)
+                .oplMenuBarCard(tint: .accentColor, cornerRadius: 10)
+            }
+            if let preferencesError {
+                OPLMenuBarErrorBanner(message: preferencesError, tint: .red)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+    }
+
+    private func setPlugin(_ plugin: FleetBridgePluginID, enabled: Bool) {
+        var preferences = preferencesBus.readPreferences()
+        if enabled {
+            preferences.enabledPlugins.insert(plugin)
+        } else {
+            preferences.enabledPlugins.remove(plugin)
+        }
+        do {
+            try preferencesBus.writePreferences(preferences)
+            preferencesError = nil
+            onPluginsChanged?(preferences)
+        } catch {
+            preferencesError = "插件设置保存失败 · \(error.localizedDescription)"
+        }
+    }
+
+    private var footerSection: some View {
+        OPLMenuBarFooter(
+            updater: updater,
+            appName: appName,
+            versionLabel: versionLabel,
+            onQuit: onQuit
+        ) {
+            HStack(spacing: 7) {
+                if state.selfSlot != .bridge || state.enabledPlugins.contains(.fleetHost) {
+                    footerActionPill(
+                    title: "Flow 看板",
+                    systemImage: "rectangle.3.group",
+                    tint: .blue
+                ) {
+                    onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_flow_dashboard"))
+                }
+
+                }
+                if state.selfSlot != .bridge || state.enabledPlugins.contains(.gateway) {
+                    footerActionPill(
+                    title: "网关面板",
+                    systemImage: "key.radiowaves.forward",
+                    tint: .indigo
+                ) {
+                    onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "open_gateway_window"))
+                    }
+                }
+            }
+        } moreMenu: {
+            if onPluginsChanged != nil {
+                Button("插件管理中心…", action: togglePluginCenter)
+                Divider()
+            }
+            if let onSelectStripMode {
+                Menu("顶栏状态显示") {
+                    ForEach(FleetBridgeStripMode.allCases) { mode in
+                        Button {
+                            onSelectStripMode(mode)
+                        } label: {
+                            HStack {
+                                Text(mode.menuTitle)
+                                if state.stripMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+                Divider()
+            }
+            if state.selfSlot != .bridge {
+                Toggle(
+                "合并舰队组件为单状态栏图标",
+                isOn: Binding(
+                    get: { state.cooperationEnabled },
+                    set: { onToggleCooperation($0) }
+                )
+            )
+            }
+            Toggle(
+                "任务投递与唤醒消息通知",
+                isOn: Binding(
+                    get: { notificationsEnabled },
+                    set: { onToggleNotifications($0) }
+                )
+            )
+            Divider()
+            extraDiagnostics
+        }
+    }
+}
+
+// MARK: - Tab 1: Local Machine Pulse, Dual-Track Fuel & OPL Gateway
+
+public struct FleetFuelPulseTabView: View {
+    @MainActor
+    private final class ViewState: ObservableObject {
+        @Published var isFuelExpanded = true
+        @Published var isGatewayExpanded = false
+        @Published var isCockpitExpanded = false
+        @Published var showGatewayLoginForm = false
+        @Published var gatewayEmail = ""
+        @Published var gatewayPassword = ""
+        @Published var gatewayCustomBaseURL = ""
+        @Published var showGatewayAdvancedURL = false
+        @Published var manualCockpitURLDraft = ""
+        @Published var didInitGatewayDefault = false
+        @Published var optimisticWindow: String?
+        @Published var preferences = FleetBridgePreferences()
+        @Published var manualCardExpanded: [String: Bool] = [:]
+    }
+
+    public let agent: FleetAgentSlotPayload?
+    public let gateway: FleetGatewaySlotPayload?
+    public let preferencesBus: FleetBridgeBus
+    public let onSendAction: (FleetBridgeActionCommand) -> Void
+    @StateObject private var ui = ViewState()
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        agent: FleetAgentSlotPayload?,
+        gateway: FleetGatewaySlotPayload?,
+        preferencesBus: FleetBridgeBus = FleetBridgeBus(),
+        onSendAction: @escaping (FleetBridgeActionCommand) -> Void
+    ) {
+        self.agent = agent
+        self.gateway = gateway
+        self.preferencesBus = preferencesBus
+        self.onSendAction = onSendAction
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            localThroughputHero
+
+            if (agent?.providers.isEmpty == false) || (gateway?.signedIn == true) {
+                dualTrackFuelCollapsible(agent?.providers ?? [])
+            }
+
+            gatewayCollapsibleSection
+
+            if let cockpit = agent?.cockpit {
+                cockpitCollapsibleSection(cockpit)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
+        .onChange(of: agent?.windowLabel) { newWindow in
+            if ui.optimisticWindow == newWindow { ui.optimisticWindow = nil }
+        }
+        .task(id: ui.optimisticWindow) {
+            guard let window = ui.optimisticWindow else { return }
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled && ui.optimisticWindow == window { ui.optimisticWindow = nil }
+        }
+        .onAppear {
+            ui.preferences = preferencesBus.readPreferences()
+            if !ui.didInitGatewayDefault {
+                ui.didInitGatewayDefault = true
+                if gateway?.signedIn != true || (gateway?.pendingModelDiffCount ?? 0) > 0 {
+                    ui.isGatewayExpanded = true
+                }
+            }
+        }
+    }
+
+    private func updateFuelPreferences(_ mutate: (inout FleetBridgePreferences) -> Void) {
+        var next = preferencesBus.readPreferences()
+        mutate(&next)
+        ui.preferences = next
+        try? preferencesBus.writePreferences(next)
+    }
+
+    @ViewBuilder
+    private var localThroughputHero: some View {
+        let isDark = colorScheme == .dark
+        let heroAccent: Color = isDark ? .cyan : .blue
+
+        if let agent {
+            let activeWindow = ui.optimisticWindow ?? agent.windowLabel
+            let windows = agent.availableWindows.isEmpty ? ["1m", "5m", "30m", "1h"] : agent.availableWindows
+            let isFlowing = agent.tokensPerSecond > 0.05
+
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "waveform.path.ecg")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(heroAccent)
+                        Text("实时吞吐脉搏")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    HStack(spacing: 2.5) {
+                        ForEach(windows, id: \.self) { win in
+                            let selected = activeWindow == win
+                            let shortLabel = ["1 分钟": "1m", "5 分钟": "5m", "30 分钟": "30m", "1 小时": "1h"][win] ?? win
+                            Button {
+                                ui.optimisticWindow = win
+                                onSendAction(
+                                    FleetBridgeActionCommand(
+                                        targetSlot: .agent,
+                                        action: "set_metric_window",
+                                        arguments: ["window": win]
+                                    )
+                                )
+                            } label: {
+                                Text(shortLabel)
+                                    .font(.system(size: 10.5, weight: selected ? .bold : .medium, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(selected ? heroAccent : .secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .padding(.horizontal, 6.5)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        selected
+                                            ? (isDark ? heroAccent.opacity(0.22) : Color.white)
+                                            : Color.clear,
+                                        in: Capsule()
+                                    )
+                                    .shadow(
+                                        color: selected && !isDark ? Color.black.opacity(0.06) : .clear,
+                                        radius: 2,
+                                        x: 0,
+                                        y: 1
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(2)
+                    .background(
+                        isDark ? Color.white.opacity(0.065) : Color(red: 0.925, green: 0.938, blue: 0.965),
+                        in: Capsule()
+                    )
+
+                    Menu {
+                        ForEach([5, 15, 30, 60], id: \.self) { sec in
+                            Button {
+                                onSendAction(
+                                    FleetBridgeActionCommand(
+                                        targetSlot: .agent,
+                                        action: "set_refresh_cadence",
+                                        arguments: ["seconds": "\(sec)"]
+                                    )
+                                )
+                            } label: {
+                                HStack {
+                                    Text(sec == 60 ? "每 1 分钟刷新" : "每 \(sec) 秒刷新")
+                                    if agent.refreshCadenceSeconds == sec {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("打开 Codex 会话目录") {
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .agent, action: "open_codex_sessions"))
+                        }
+                        Button("打开 Antigravity 会话目录") {
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .agent, action: "open_agy_sessions"))
+                        }
+                        Divider()
+                        Button(agent.launchAtLoginEnabled ? "✓ 登录时自动启动 Agent" : "登录时自动启动 Agent") {
+                            onSendAction(
+                                FleetBridgeActionCommand(
+                                    targetSlot: .agent,
+                                    action: "set_launch_at_login",
+                                    arguments: ["enabled": agent.launchAtLoginEnabled ? "false" : "true"]
+                                )
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 2.5) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("\(agent.refreshCadenceSeconds)s")
+                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 4)
+                        .background(
+                            isDark ? Color.white.opacity(0.065) : Color(red: 0.925, green: 0.938, blue: 0.965),
+                            in: Capsule()
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("采样刷新间隔与会话目录快捷入口")
+                }
+
+                HStack(alignment: .lastTextBaseline, spacing: 7) {
+                    Text(detailedRateText(agent.tokensPerSecond))
+                        .font(.system(size: 35, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(isFlowing ? .primary : .secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.72)
+                        .layoutPriority(1)
+
+                    Text("token/s")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isFlowing ? heroAccent : .secondary)
+
+                    Spacer(minLength: 10)
+
+                    VStack(alignment: .trailing, spacing: 4) {
+                        HStack(spacing: 4) {
+                            Text(String(format: "%.1f", agent.requestsPerMinute))
+                                .font(.subheadline.weight(.bold).monospacedDigit())
+                            Text("请求/分")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        let cachePct = Int(round(agent.cacheRatio * 100))
+                        Text("缓存命中 \(cachePct)%")
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(cachePct >= 50 ? Color.teal : .secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                (cachePct >= 50 ? Color.teal : Color.primary).opacity(isDark ? 0.16 : 0.10),
+                                in: Capsule()
+                            )
+                    }
+                }
+
+                let rates: [(title: String, value: Double, color: Color)] = [
+                    ("输入", max(0, agent.inputTokensPerSecond - agent.cachedInputTokensPerSecond), .blue),
+                    ("缓存", agent.cachedInputTokensPerSecond, .cyan),
+                    ("输出", agent.outputTokensPerSecond, .indigo),
+                    ("推理", agent.reasoningTokensPerSecond, .purple),
+                ]
+
+                VStack(spacing: 8) {
+                    GeometryReader { geometry in
+                        let activeRates = rates.filter { $0.value > 0 }
+                        let gaps = CGFloat(max(0, activeRates.count - 1)) * 1.5
+                        let usable = max(0, geometry.size.width - gaps)
+                        let segWidths = computeBarSegmentWidths(values: activeRates.map(\.value), usableWidth: usable)
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(isDark ? Color.white.opacity(0.09) : Color(red: 0.90, green: 0.92, blue: 0.96))
+                            HStack(spacing: 1.5) {
+                                ForEach(activeRates.indices, id: \.self) { idx in
+                                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                                        .fill(activeRates[idx].color)
+                                        .frame(width: segWidths[idx])
+                                }
+                            }
+                        }
+                        .frame(width: geometry.size.width, height: 7, alignment: .leading)
+                        .clipShape(Capsule())
+                    }
+                    .frame(height: 7)
+                    .accessibilityHidden(true)
+
+                    HStack(spacing: 6) {
+                        ForEach(rates.indices, id: \.self) { index in
+                            let rate = rates[index]
+                            rateMetricTile(title: rate.title, value: rate.value, color: rate.color)
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Label("\(agent.activeSessions) 个活跃会话", systemImage: "rectangle.stack.fill")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    let enabledSourceNames = agent.sources.filter(\.enabled).map(\.displayName)
+                    if !enabledSourceNames.isEmpty {
+                        Text("\(enabledSourceNames.joined(separator: " + ")) 采集中")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(13)
+            .oplMenuBarCard(tint: heroAccent, isHero: true, cornerRadius: 14)
+        } else {
+            HStack(spacing: 10) {
+                OPLMenuBarSymbolIcon(systemImage: "waveform.path.ecg", tint: heroAccent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("本机脉搏采集未运行")
+                        .font(.subheadline.weight(.semibold))
+                    Text("启动 OPL Fleet Agent 实时统计 Token/s 与配额。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("启动采集") {
+                    onSendAction(FleetBridgeActionCommand(targetSlot: .agent, action: "launch_agent_app"))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+            .padding(13)
+            .oplMenuBarCard(tint: heroAccent, isHero: true, cornerRadius: 14)
+        }
+    }
+
+    private func rateMetricTile(title: String, value: Double, color: Color) -> some View {
+        let isDark = colorScheme == .dark
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Circle().fill(color).frame(width: 6, height: 6)
+                Text(title)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            Text(detailedRateText(value))
+                .font(.system(size: 13, weight: .bold, design: .rounded).monospacedDigit())
+                .foregroundStyle(value > 0 ? .primary : .secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            OPLMenuBarStyle.subRowFillColor(isDark: isDark),
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+    }
+
+    // 2. Card: Dual-Track Fuel & Gateway Shared Balance Anchor
+    private func dualTrackFuelCollapsible(_ providers: [ProviderFuelItem]) -> some View {
+        let visibleProviders = ProviderFuelItem.displayOrder(providers, preferences: ui.preferences)
+        let allForMenu = ProviderFuelItem.orderedForSettings(providers, preferences: ui.preferences)
+        return OPLMenuBarCollapsibleSection(
+            title: "配额与双轨燃料",
+            systemImage: "gauge.with.dots.needle.67percent",
+            summary: fuelSectionSummary(visibleProviders),
+            iconTint: .blue,
+            cardStyle: true,
+            attentionOnlyDot: true,
+            isExpanded: $ui.isFuelExpanded,
+            headerTrailing: {
+                if !allForMenu.isEmpty {
+                    fuelPreferencesMenu(allProviders: allForMenu)
+                }
+            }
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let gw = gateway, gw.signedIn, let bal = gw.formattedBalance {
+                    gatewayBalanceBanner(gw, formattedBalance: bal)
+                }
+
+                if !visibleProviders.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        ForEach(visibleProviders) { provider in
+                            providerCard(provider)
+                        }
+                    }
+                } else if !providers.isEmpty {
+                    Text("已隐藏全部工具，点击右上角设置恢复")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
+    private func fuelPreferencesMenu(allProviders: [ProviderFuelItem]) -> some View {
+        Menu {
+            ForEach(FleetBridgeFuelSortMode.allCases) { mode in
+                Button {
+                    updateFuelPreferences { $0.fuelSortMode = mode }
+                } label: {
+                    HStack {
+                        Text(mode.menuTitle)
+                        if ui.preferences.fuelSortMode == mode {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+            }
+
+            Button {
+                updateFuelPreferences { $0.fuelAutoCollapseInactive.toggle() }
+                ui.manualCardExpanded.removeAll()
+            } label: {
+                HStack {
+                    Text("不活跃自动折叠")
+                    if ui.preferences.fuelAutoCollapseInactive {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+
+            Divider()
+
+            ForEach(Array(allProviders.enumerated()), id: \.element.providerId) { index, provider in
+                let currentMode = ui.preferences.fuelProviderDisplayModes[provider.providerId] ?? .auto
+                Menu(provider.displayName) {
+                    ForEach(FleetBridgeFuelCardMode.allCases) { mode in
+                        Button {
+                            updateFuelPreferences { prefs in
+                                if mode == .auto {
+                                    prefs.fuelProviderDisplayModes.removeValue(forKey: provider.providerId)
+                                } else {
+                                    prefs.fuelProviderDisplayModes[provider.providerId] = mode
+                                }
+                            }
+                            ui.manualCardExpanded.removeValue(forKey: provider.providerId)
+                        } label: {
+                            HStack {
+                                Text(mode.menuTitle)
+                                if currentMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    Button("上移") {
+                        moveFuelProvider(at: index, offset: -1, in: allProviders)
+                    }
+                    .disabled(index == 0)
+
+                    Button("下移") {
+                        moveFuelProvider(at: index, offset: 1, in: allProviders)
+                    }
+                    .disabled(index >= allProviders.count - 1)
+                }
+            }
+
+            if ui.preferences.fuelSortMode != .activeFirst
+                || !ui.preferences.fuelAutoCollapseInactive
+                || !ui.preferences.fuelProviderOrder.isEmpty
+                || !ui.preferences.fuelProviderDisplayModes.isEmpty
+            {
+                Divider()
+                Button("恢复默认排序与显示") {
+                    updateFuelPreferences { prefs in
+                        prefs.fuelSortMode = .activeFirst
+                        prefs.fuelAutoCollapseInactive = true
+                        prefs.fuelProviderOrder = []
+                        prefs.fuelProviderDisplayModes = [:]
+                    }
+                    ui.manualCardExpanded.removeAll()
+                }
+            }
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("排序与折叠设置")
+    }
+
+    private func moveFuelProvider(at index: Int, offset: Int, in providers: [ProviderFuelItem]) {
+        let target = index + offset
+        guard target >= 0, target < providers.count else { return }
+        var ids = providers.map(\.providerId)
+        ids.swapAt(index, target)
+        updateFuelPreferences { prefs in
+            prefs.fuelProviderOrder = ids
+            prefs.fuelSortMode = .custom
+        }
+    }
+
+    private func gatewayBalanceBanner(_ gw: FleetGatewaySlotPayload, formattedBalance: String) -> some View {
+        let isDark = colorScheme == .dark
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles.rectangle.stack.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(isDark ? Color.cyan : Color.blue)
+                    Text("OPL Gateway 共享额度池")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+
+                HStack(spacing: 5) {
+                    if let todayCost = gw.todayCost {
+                        Text("今日 \(FleetBridgeDisplayFormat.money(todayCost, currency: gw.balanceCurrency))")
+                            .monospacedDigit()
+                    }
+                    if let todayTokens = gw.todayTokens {
+                        Text("· \(FleetBridgeDisplayFormat.tokens(todayTokens))")
+                            .monospacedDigit()
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 6)
+
+            VStack(alignment: .trailing, spacing: 1) {
+                Text(formattedBalance)
+                    .font(.system(size: 15.5, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(isDark ? Color.cyan : Color.blue)
+                Text("可用余额")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            LinearGradient(
+                colors: [
+                    Color.blue.opacity(isDark ? 0.18 : 0.085),
+                    Color.cyan.opacity(isDark ? 0.08 : 0.045),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            ),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(
+                    (isDark ? Color.cyan : Color.blue).opacity(isDark ? 0.28 : 0.18),
+                    lineWidth: 0.7
+                )
+        }
+    }
+
+    private func fuelSectionSummary(_ providers: [ProviderFuelItem]) -> String {
+        let activeCount = providers.filter { ($0.tokensPerSecond ?? 0) > 0.05 }.count
+        if activeCount > 0 {
+            return "\(activeCount) 项输出中"
+        }
+        if let gw = gateway, let bal = gw.formattedBalance {
+            return bal
+        }
+        if let sub = providers.first(where: { $0.primaryWindow != nil || $0.secondaryWindow != nil }),
+           let win = sub.primaryWindow ?? sub.secondaryWindow
+        {
+            return "\(sub.displayName) \(Int(round(win.remainingPercent)))%"
+        }
+        return "\(providers.count) 项工具"
+    }
+
+    private func providerVisuals(for id: String) -> (symbol: String, tint: Color) {
+        switch id.lowercased() {
+        case "codex":
+            return ("terminal.fill", .blue)
+        case "antigravity", "agy":
+            return ("wand.and.stars", .indigo)
+        case "antigravity_cli", "antigravity-cli", "agy-cli":
+            return ("terminal", .indigo)
+        case "gemini_app", "gemini-app", "gemini":
+            return ("sparkles", .teal)
+        case "claude", "claude-code":
+            return ("sparkle", .orange)
+        default:
+            return ("cpu", .cyan)
+        }
+    }
+
+    private func computeBarSegmentWidths(values: [Double], usableWidth: CGFloat) -> [CGFloat] {
+        guard !values.isEmpty, usableWidth > 0 else { return Array(repeating: 0, count: values.count) }
+        let sum = max(0.0001, values.reduce(0) { $0 + max(0, $1) })
+        let minSeg = min(4.0, usableWidth / CGFloat(values.count))
+        var widths = values.map { usableWidth * CGFloat(max(0, $0) / sum) }
+        var lockedTotal: CGFloat = 0
+        var flexIndices: [Int] = []
+        for i in widths.indices {
+            if widths[i] < minSeg {
+                widths[i] = minSeg
+                lockedTotal += minSeg
+            } else {
+                flexIndices.append(i)
+            }
+        }
+        let remainingWidth = max(0, usableWidth - lockedTotal)
+        let flexSum = flexIndices.reduce(CGFloat(0)) { $0 + widths[$1] }
+        if flexSum > 0 {
+            for i in flexIndices {
+                widths[i] = remainingWidth * (widths[i] / flexSum)
+            }
+        }
+        return widths
+    }
+
+    private func providerCard(_ provider: ProviderFuelItem) -> some View {
+        let isDark = colorScheme == .dark
+        let matchedGroup = provider.gatewayGroupSlug.flatMap { slug in
+            gateway?.groupQuotas.first { $0.groupSlug.lowercased() == slug.lowercased() }
+        }
+        let allWindows = [provider.primaryWindow, provider.secondaryWindow].compactMap { $0 }
+        let gatewayBilled = provider.billingMode == .oplGatewayAPIKey
+        // Expand backup subscription bars whenever any backup window is below 99.5%; full >= 99.5% stays as "OPL Gateway · 订阅满额".
+        let visibleWindows = gatewayBilled
+            ? allWindows.filter { $0.remainingPercent < 99.5 }
+            : allWindows
+        let minBackupPercent = allWindows.map(\.remainingPercent).min()
+
+        let liveRate = max(0, provider.tokensPerSecond ?? 0)
+        let isGenerating = liveRate > 0.05
+        let visuals = providerVisuals(for: provider.providerId)
+        let baseDetail: String = {
+            switch provider.billingMode {
+            case .oplGatewayAPIKey:
+                return "OPL Gateway"
+            case .customAPIKey:
+                return "API"
+            case .officialSubscription:
+                let raw = provider.accountOrEndpointLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if let prefix = raw.components(separatedBy: " · ").first, !prefix.isEmpty,
+                   raw.hasSuffix(" · \(provider.displayName)")
+                {
+                    return prefix
+                }
+                return raw.isEmpty ? "官方订阅" : raw
+            case .unconfigured:
+                return "未配置"
+            }
+        }()
+        let detail: String = {
+            guard gatewayBilled, visibleWindows.isEmpty, !allWindows.isEmpty, let minPct = minBackupPercent else {
+                return baseDetail
+            }
+            if minPct >= 99.5 {
+                return "OPL Gateway · 订阅满额"
+            }
+            return "OPL Gateway · 备用 \(Int(round(minPct)))%"
+        }()
+
+        let calmTag: String? = {
+            if isGenerating { return nil }
+            if provider.activeSessions > 0 { return "\(provider.activeSessions) 会话" }
+            return nil
+        }()
+
+        let hasGroupQuotaBar = gatewayBilled && matchedGroup != nil && matchedGroup?.unlimited == false && matchedGroup?.remainingQuotaUSD != nil
+        let hasExpandableBody = !visibleWindows.isEmpty || hasGroupQuotaBar
+        let cardMode = ui.preferences.fuelProviderDisplayModes[provider.providerId] ?? .auto
+        let effectiveExpanded: Bool = {
+            if let manual = ui.manualCardExpanded[provider.providerId] {
+                return manual
+            }
+            switch cardMode {
+            case .expanded: return true
+            case .collapsed, .hidden: return false
+            case .auto:
+                return !ui.preferences.fuelAutoCollapseInactive || provider.isActive || provider.hasLowQuotaAlert
+            }
+        }()
+
+        let cardBody = Group {
+            if effectiveExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(visuals.tint.opacity(isGenerating ? (isDark ? 0.24 : 0.16) : (isDark ? 0.14 : 0.10)))
+                            .frame(width: 22, height: 22)
+                            .overlay {
+                                Image(systemName: visuals.symbol)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(visuals.tint)
+                            }
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(provider.displayName)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(detail)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if isGenerating {
+                            let badgeTint: Color = isDark ? .cyan : .blue
+                            HStack(spacing: 3) {
+                                Circle()
+                                    .fill(badgeTint)
+                                    .frame(width: 5, height: 5)
+                                Text("\(detailedRateText(liveRate)) t/s")
+                                    .font(.system(size: 11, weight: .bold, design: .rounded).monospacedDigit())
+                            }
+                            .foregroundStyle(badgeTint)
+                            .padding(.horizontal, 7.5)
+                            .padding(.vertical, 3)
+                            .background(badgeTint.opacity(isDark ? 0.18 : 0.11), in: Capsule())
+                        } else if let calmTag {
+                            Text(calmTag)
+                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(
+                                    isDark ? Color.white.opacity(0.065) : Color.white,
+                                    in: Capsule()
+                                )
+                        }
+
+                        if hasExpandableBody {
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    ForEach(visibleWindows.indices, id: \.self) { index in
+                        windowGaugeRow(visibleWindows[index], isBackup: gatewayBilled)
+                    }
+
+                    if gatewayBilled, let group = matchedGroup, !group.unlimited, let remaining = group.remainingQuotaUSD {
+                        let total = remaining + (group.usedQuotaUSD ?? 0)
+                        HStack {
+                            Text("分组密钥余量")
+                            Spacer()
+                            Text(FleetBridgeDisplayFormat.money(remaining)).monospacedDigit()
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        if let used = group.usedQuotaUSD, used >= 0, total > 0 {
+                            let percent = min(100, max(0, remaining / total * 100))
+                            customProgressBar(percent: percent, tint: percent < 15 ? .red : (percent < 35 ? .orange : .blue))
+                        }
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 7)
+            } else {
+                let minVisiblePercent = visibleWindows.map(\.remainingPercent).min()
+                HStack(spacing: 7) {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(visuals.tint.opacity(isGenerating ? (isDark ? 0.24 : 0.16) : (isDark ? 0.14 : 0.10)))
+                        .frame(width: 18, height: 18)
+                        .overlay {
+                            Image(systemName: visuals.symbol)
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(visuals.tint)
+                        }
+
+                    Text(provider.displayName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Text(detail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    if isGenerating {
+                        let badgeTint: Color = isDark ? .cyan : .blue
+                        Text("\(detailedRateText(liveRate)) t/s")
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(badgeTint)
+                    } else if let minVisiblePercent {
+                        let tintColor: Color = minVisiblePercent < 15 ? .red : (minVisiblePercent < 35 ? .orange : .secondary)
+                        Text("剩 \(Int(round(minVisiblePercent)))%")
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(tintColor)
+                    } else if let calmTag {
+                        Text(calmTag)
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if hasExpandableBody {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5.5)
+            }
+        }
+
+        return Button {
+            if #available(macOS 14, *) {
+                withAnimation(.snappy(duration: 0.16)) {
+                    ui.manualCardExpanded[provider.providerId] = !effectiveExpanded
+                }
+            } else {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    ui.manualCardExpanded[provider.providerId] = !effectiveExpanded
+                }
+            }
+        } label: {
+            cardBody
+                .contentShape(RoundedRectangle(cornerRadius: 8.5, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .background(
+            isGenerating
+                ? (isDark ? Color.cyan.opacity(0.09) : Color(red: 0.935, green: 0.965, blue: 1.0))
+                : OPLMenuBarStyle.subRowFillColor(isDark: isDark),
+            in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+        )
+        .overlay {
+            if isGenerating {
+                RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                    .strokeBorder((isDark ? Color.cyan : Color.blue).opacity(isDark ? 0.32 : 0.22), lineWidth: 0.8)
+            }
+        }
+    }
+
+    private func customProgressBar(percent: Double, tint: Color) -> some View {
+        let isDark = colorScheme == .dark
+        let clamped = min(100, max(0, percent))
+        return GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(isDark ? Color.white.opacity(0.10) : Color(red: 0.89, green: 0.91, blue: 0.95))
+                if clamped > 0 {
+                    Capsule()
+                        .fill(tint)
+                        .frame(width: max(4, geo.size.width * CGFloat(clamped / 100.0)))
+                }
+            }
+        }
+        .frame(height: 5)
+    }
+
+    private func windowGaugeRow(_ gauge: FuelWindowGauge, isBackup: Bool = false) -> some View {
+        let isDark = colorScheme == .dark
+        let gaugeTint: Color = gauge.remainingPercent < 15
+            ? .red
+            : (gauge.remainingPercent < 35 ? .orange : (isDark ? .cyan : .blue))
+        return VStack(alignment: .leading, spacing: 3.5) {
+            HStack(spacing: 4) {
+                Text(isBackup ? "备用 · \(gauge.label)" : gauge.label)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("剩余 \(Int(round(gauge.remainingPercent)))%")
+                    .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                    .foregroundStyle(gauge.remainingPercent < 35 ? gaugeTint : .primary)
+                if let hint = gauge.resetHint, !hint.isEmpty {
+                    Text("· \(hint)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+            customProgressBar(percent: gauge.remainingPercent, tint: gaugeTint)
+        }
+    }
+
+    // 3. Card: OPL Gateway Routing & Account
+    private var gatewayCollapsibleSection: some View {
+        let signedIn = gateway?.signedIn == true
+        let hasDiff = (gateway?.pendingModelDiffCount ?? 0) > 0
+        let summary: String = {
+            if let gateway, gateway.signedIn {
+                if gateway.pendingModelDiffCount > 0 {
+                    return "\(gateway.pendingModelDiffCount) 项待同步"
+                }
+                let activeCount = gateway.agentTargets.filter { $0.installed && $0.gatewayActive }.count
+                if activeCount > 0 {
+                    return "\(gateway.groupQuotas.count) 组密钥 · \(activeCount) 项托管"
+                }
+                return "\(gateway.groupQuotas.count) 组密钥"
+            }
+            return "未登录"
+        }()
+
+        return OPLMenuBarCollapsibleSection(
+            title: "网关密钥路由",
+            systemImage: "key.radiowaves.forward",
+            summary: summary,
+            statusColor: (!signedIn || hasDiff) ? .orange : .green,
+            iconTint: .indigo,
+            cardStyle: true,
+            attentionOnlyDot: true,
+            isExpanded: $ui.isGatewayExpanded
+        ) {
+            if let gateway, gateway.signedIn {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "person.crop.circle.badge.checkmark")
+                            .font(.caption)
+                            .foregroundStyle(.indigo)
+                        if let email = gateway.accountEmailMasked {
+                            Text(email)
+                                .font(.caption.weight(.medium))
+                        }
+                        Spacer()
+                        Menu {
+                            Button("刷新账户余额与分组密钥") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "refresh_gateway"))
+                            }
+                            Button("探测并刷新模型白名单") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "probe_models"))
+                            }
+                            Button("一键同步已安装 CLI") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "sync_all_agents"))
+                            }
+                            Divider()
+                            Button("打开完整网关面板…") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "open_gateway_window"))
+                            }
+                            Button("退出 OPL Gateway 账号", role: .destructive) {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "sign_out"))
+                            }
+                        } label: {
+                            Label("账号与同步", systemImage: "ellipsis.circle")
+                                .font(.caption)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                    }
+
+                    if let err = gateway.lastError, !err.isEmpty {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    } else if gateway.pendingModelDiffCount > 0 {
+                        HStack {
+                            Text("检测到 \(gateway.pendingModelDiffCount) 项模型白名单更新")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("立即同步") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "sync_model_changes"))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.mini)
+                        }
+                        .padding(7)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+
+                    if !gateway.agentTargets.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(GatewayAgentRoutingItem.displayOrder(gateway.agentTargets)) { target in
+                                let badgeTint = gatewayBadgeTint(for: target)
+                                HStack(spacing: 8) {
+                                    Text(target.displayName)
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(target.installed ? .primary : .secondary)
+                                    Spacer()
+                                    Text(target.routingBadgeTitle)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(badgeTint)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(badgeTint.opacity(colorScheme == .dark ? 0.16 : 0.11), in: Capsule())
+                                    if target.installed {
+                                        Toggle(
+                                            target.displayName,
+                                            isOn: Binding(
+                                                get: { target.gatewayActive },
+                                                set: { enableGateway in
+                                                    onSendAction(
+                                                        FleetBridgeActionCommand(
+                                                            targetSlot: .gateway,
+                                                            action: "set_agent_routing",
+                                                            arguments: [
+                                                                "target": target.targetId,
+                                                                "enabled": enableGateway ? "true" : "false",
+                                                            ]
+                                                        )
+                                                    )
+                                                }
+                                            )
+                                        )
+                                        .labelsHidden()
+                                        .toggleStyle(.switch)
+                                        .controlSize(.mini)
+                                        .disabled(gateway.isBusy)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    OPLMenuBarStyle.subRowFillColor(isDark: colorScheme == .dark),
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("登录后自动认领分组 API Key、联动余额并分发至本机 CLI。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    if let err = gateway?.lastError, !err.isEmpty {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    }
+
+                    if ui.showGatewayLoginForm {
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField("OPL Gateway 邮箱", text: $ui.gatewayEmail)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                            SecureField("密码", text: $ui.gatewayPassword)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .onSubmit { submitGatewaySignIn() }
+
+                            if ui.showGatewayAdvancedURL {
+                                TextField("可选自定义网关地址（留空默认）", text: $ui.gatewayCustomBaseURL)
+                                    .textFieldStyle(.roundedBorder)
+                                    .controlSize(.small)
+                                    .font(.caption.monospaced())
+                            }
+
+                            HStack(spacing: 6) {
+                                Button(gateway?.isBusy == true ? "登录中…" : "登录并同步密钥") {
+                                    submitGatewaySignIn()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(
+                                    ui.gatewayEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        || ui.gatewayPassword.isEmpty
+                                        || gateway?.isBusy == true
+                                )
+
+                                Button(ui.showGatewayAdvancedURL ? "收起地址" : "自定义地址") {
+                                    ui.showGatewayAdvancedURL.toggle()
+                                }
+                                .buttonStyle(.borderless)
+                                .controlSize(.small)
+
+                                Spacer()
+
+                                Button("取消") {
+                                    ui.showGatewayLoginForm = false
+                                    ui.gatewayPassword = ""
+                                }
+                                .buttonStyle(.borderless)
+                                .controlSize(.small)
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Button("账号密码登录") {
+                                ui.showGatewayLoginForm = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+
+                            Button("打开网关面板…") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "open_gateway_window"))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func gatewayBadgeTint(for target: GatewayAgentRoutingItem) -> Color {
+        guard target.installed && target.gatewayActive else { return .secondary }
+        switch target.targetId.lowercased() {
+        case "codex": return .blue
+        case "agy", "antigravity": return .teal
+        case "claude", "claude-code": return .orange
+        default: return .indigo
+        }
+    }
+
+    private func submitGatewaySignIn() {
+        let trimmedEmail = ui.gatewayEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEmail.isEmpty, !ui.gatewayPassword.isEmpty else { return }
+        var args: [String: String] = [
+            "email": trimmedEmail,
+            "password": ui.gatewayPassword,
+        ]
+        let trimmedBase = ui.gatewayCustomBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedBase.isEmpty {
+            args["base_url"] = trimmedBase
+        }
+        onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "sign_in", arguments: args))
+        ui.gatewayPassword = ""
+        ui.showGatewayLoginForm = false
+    }
+
+    // 4. Card: OPL Fleet Cockpit
+    private func cockpitCollapsibleSection(_ cockpit: AgentCockpitSettingsItem) -> some View {
+        let statusColor: Color? = cockpit.hasError || cockpit.needsPairingApproval ? .orange : nil
+
+        return OPLMenuBarCollapsibleSection(
+            title: "Fleet Cockpit 座舱",
+            systemImage: "display.2",
+            summary: cockpit.statusLabel,
+            statusColor: statusColor,
+            iconTint: .teal,
+            cardStyle: true,
+            attentionOnlyDot: true,
+            isExpanded: $ui.isCockpitExpanded
+        ) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 12) {
+                    Toggle(
+                        "发送聚合指标",
+                        isOn: Binding(
+                            get: { cockpit.enabled },
+                            set: { isOn in
+                                onSendAction(
+                                    FleetBridgeActionCommand(
+                                        targetSlot: .agent,
+                                        action: "set_ambient_enabled",
+                                        arguments: ["enabled": isOn ? "true" : "false"]
+                                    )
+                                )
+                            }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Toggle(
+                        "自动发现",
+                        isOn: Binding(
+                            get: { cockpit.autoDiscover },
+                            set: { isOn in
+                                onSendAction(
+                                    FleetBridgeActionCommand(
+                                        targetSlot: .agent,
+                                        action: "set_ambient_autodiscover",
+                                        arguments: ["enabled": isOn ? "true" : "false"]
+                                    )
+                                )
+                            }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(!cockpit.enabled)
+
+                    Button {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .agent, action: "rediscover_ambient"))
+                    } label: {
+                        Image(systemName: "arrow.trianglehead.2.clockwise.rotate.90")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!cockpit.enabled || !cockpit.autoDiscover)
+                    .help("重新发现局域网 OPL Fleet Cockpit")
+                }
+
+                if cockpit.enabled && !cockpit.autoDiscover {
+                    HStack(spacing: 6) {
+                        TextField("座舱地址（如 192.168.1.20）", text: $ui.manualCockpitURLDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+                            .font(.caption.monospaced())
+                            .onAppear {
+                                if ui.manualCockpitURLDraft.isEmpty {
+                                    ui.manualCockpitURLDraft = cockpit.manualURL
+                                }
+                            }
+                        Button("应用") {
+                            onSendAction(
+                                FleetBridgeActionCommand(
+                                    targetSlot: .agent,
+                                    action: "set_ambient_manual_url",
+                                    arguments: ["url": ui.manualCockpitURLDraft]
+                                )
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                } else if let ep = cockpit.endpointDisplay, !ep.isEmpty {
+                    Text(ep)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                if cockpit.needsPairingApproval {
+                    Button {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .agent, action: "open_ambient_pairing"))
+                    } label: {
+                        Label("打开座舱配对批准页", systemImage: "checkmark.shield")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+
+                if !cockpit.petOptions.isEmpty {
+                    HStack {
+                        Label("桌面宠物", systemImage: "bird")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Picker(
+                            "桌面宠物",
+                            selection: Binding(
+                                get: { cockpit.petValue },
+                                set: { petVal in
+                                    onSendAction(
+                                        FleetBridgeActionCommand(
+                                            targetSlot: .agent,
+                                            action: "set_ambient_pet",
+                                            arguments: ["pet": petVal]
+                                        )
+                                    )
+                                }
+                            )
+                        ) {
+                            ForEach(cockpit.petOptions) { opt in
+                                Text(opt.label).tag(opt.value)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                    }
+                    .disabled(!cockpit.enabled)
+                }
+
+                if !cockpit.machineId.isEmpty {
+                    HStack(spacing: 8) {
+                        Label("节点 ID", systemImage: "tag")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(cockpit.machineId)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if cockpit.canResetMachineId {
+                            Button("同步") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .agent, action: "reset_ambient_machine_id"))
+                            }
+                            .buttonStyle(.borderless)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func detailedRateText(_ v: Double) -> String {
+        if v >= 1_000 { return String(format: "%.1fk", v / 1_000.0) }
+        if v >= 100 { return String(format: "%.0f", v) }
+        return String(format: "%.1f", v)
+    }
+}
+
+// MARK: - Tab 2: OPL Fleet Link (Hero Bridge Card + Semantic Capability Contrast)
+
+public struct FleetLinkWorkbenchTabView: View {
+    @MainActor
+    private final class ViewState: ObservableObject {
+        @Published var isHarnessesExpanded = true
+        @Published var isDevicesExpanded = false
+        @Published var isAccountExpanded = false
+        @Published var isWorkbenchExpanded = false
+        @Published var showAccountSignInForm = false
+        @Published var emailInput = ""
+        @Published var passwordInput = ""
+        @Published var totpInput = ""
+        @Published var copiedPairing = false
+        @Published var didInitDefaults = false
+    }
+
+    public let link: FleetLinkSlotPayload?
+    public let onSendAction: (FleetBridgeActionCommand) -> Void
+    @StateObject private var ui = ViewState()
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        link: FleetLinkSlotPayload?,
+        onSendAction: @escaping (FleetBridgeActionCommand) -> Void
+    ) {
+        self.link = link
+        self.onSendAction = onSendAction
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if let link {
+                remoteHeroSection(link)
+
+                if let err = link.lastError, !err.isEmpty {
+                    OPLMenuBarErrorBanner(message: err, tint: .orange)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                harnessesCollapsibleSection(link)
+                devicesCollapsibleSection(link)
+                accountCollapsibleSection(link)
+                oplWorkbenchCollapsibleSection(link)
+            } else {
+                HStack(spacing: 10) {
+                    OPLMenuBarSymbolIcon(systemImage: "iphone.radiowaves.left.and.right", tint: .indigo)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("OPL Fleet Link 尚未运行")
+                            .font(.subheadline.weight(.semibold))
+                        Text("启动电脑端远控宿主后，手机 OPL Link 即可端到端加密连接。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("启动远控") {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "launch_link_app"))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .controlSize(.small)
+                }
+                .padding(13)
+                .oplMenuBarCard(tint: .indigo, isHero: true, cornerRadius: 14)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
+        .onAppear {
+            if !ui.didInitDefaults, let link {
+                ui.didInitDefaults = true
+                ui.isDevicesExpanded = link.connectedDevices > 0
+                ui.isAccountExpanded = !link.accountSignedIn
+                ui.isWorkbenchExpanded = link.oplAppRunningCount > 0
+            }
+        }
+    }
+
+    private func remoteHeroSection(_ link: FleetLinkSlotPayload) -> some View {
+        let isDark = colorScheme == .dark
+        let connected = link.remoteEnabled && link.connectedDevices > 0
+        let ready = link.remoteEnabled && link.relayStatus == "ready"
+        let heroTint: Color = connected ? .indigo : (ready ? .indigo : .secondary)
+
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(spacing: 10) {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: link.remoteEnabled
+                                ? [Color.indigo.opacity(isDark ? 0.32 : 0.18), Color.teal.opacity(isDark ? 0.20 : 0.11)]
+                                : [Color.secondary.opacity(0.16), Color.secondary.opacity(0.08)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 36, height: 36)
+                    .overlay {
+                        Image(systemName: "iphone.radiowaves.left.and.right")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(link.remoteEnabled ? Color.indigo : .secondary)
+                    }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(link.computerName ?? "当前电脑")
+                            .font(.system(size: 14, weight: .bold))
+                            .lineLimit(1)
+                        Text(connected ? "已连 \(link.connectedDevices) 台手机" : (ready ? "远控就绪" : "未就绪"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(connected ? Color.indigo : (ready ? Color.teal : .secondary))
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                (connected ? Color.indigo : (ready ? Color.teal : Color.secondary))
+                                    .opacity(isDark ? 0.18 : 0.12),
+                                in: Capsule()
+                            )
+                    }
+                    Text(relayHumanText(link))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Toggle(
+                    "开启手机远程访问",
+                    isOn: Binding(
+                        get: { link.remoteEnabled },
+                        set: { enabled in
+                            onSendAction(
+                                FleetBridgeActionCommand(
+                                    targetSlot: .link,
+                                    action: "set_remote_enabled",
+                                    arguments: ["enabled": enabled ? "true" : "false"]
+                                )
+                            )
+                        }
+                    )
+                )
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(.indigo)
+                .disabled(link.isMutating)
+            }
+
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text("端到端加密通道")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .foregroundStyle(ready ? Color.teal : .secondary)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3)
+                .background((ready ? Color.teal : Color.primary).opacity(isDark ? 0.14 : 0.09), in: Capsule())
+
+                Button {
+                    withAnimation(.snappy(duration: 0.16)) {
+                        ui.isAccountExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: link.accountSignedIn ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(link.accountSignedIn ? "同账号免扫码已绑定" : "绑定账号免扫码")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(link.accountSignedIn ? Color.indigo : Color.orange)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3)
+                    .background(
+                        (link.accountSignedIn ? Color.indigo : Color.orange).opacity(isDark ? 0.15 : 0.10),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 0)
+            }
+
+            if let pairing = link.activePairing {
+                inlineQRCodeCard(pairing)
+            } else {
+                HStack(spacing: 8) {
+                    let canPair = link.remoteEnabled && link.relayStatus == "ready" && !link.isMutating
+                    Button {
+                        ui.copiedPairing = false
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "create_pairing"))
+                    } label: {
+                        Label("生成手机扫码配对二维码", systemImage: "qrcode")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(canPair ? .white : .secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6.5)
+                            .background(
+                                LinearGradient(
+                                    colors: canPair
+                                        ? [Color.indigo, Color.blue.opacity(0.90)]
+                                        : [Color.secondary.opacity(0.20), Color.secondary.opacity(0.14)],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                ),
+                                in: RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canPair)
+
+                    if link.remoteEnabled && link.relayStatus != "ready" {
+                        Button("重连中继") {
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "reconnect_remote"))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+        .padding(13)
+        .oplMenuBarCard(tint: heroTint, isHero: true, cornerRadius: 14)
+    }
+
+    private func inlineQRCodeCard(_ pairing: LinkPairingSnapshot) -> some View {
+        let isDark = colorScheme == .dark
+        return TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            let remaining = pairing.secondsRemaining(now: context.date)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Label("用手机 OPL Link 扫码直连", systemImage: "qrcode.viewfinder")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(remaining > 0 ? "有效 \(remaining)s" : "已过期")
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(remaining > 15 ? Color.indigo : Color.orange)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            (remaining > 15 ? Color.indigo : Color.orange).opacity(isDark ? 0.18 : 0.11),
+                            in: Capsule()
+                        )
+                }
+
+                HStack(alignment: .center, spacing: 12) {
+                    if let qrImage = Self.makeQRCodeImage(for: pairing.pairingURL) {
+                        Image(nsImage: qrImage)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 96, height: 96)
+                            .padding(6)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .shadow(color: Color.black.opacity(0.08), radius: 3, x: 0, y: 1)
+                    }
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        if let fp = pairing.hostFingerprint, !fp.isEmpty {
+                            Text("核对本机公钥指纹")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text(fp)
+                                .font(.system(.caption, design: .monospaced).weight(.bold))
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    isDark ? Color.white.opacity(0.08) : Color.white,
+                                    in: RoundedRectangle(cornerRadius: 5)
+                                )
+                                .textSelection(.enabled)
+                        }
+                        Text("单次有效，扫码后直接建立加密连接。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        HStack(spacing: 6) {
+                            Button(ui.copiedPairing ? "✓ 已复制" : "复制链接") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(pairing.pairingURL, forType: .string)
+                                ui.copiedPairing = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.indigo)
+                            .controlSize(.mini)
+
+                            Button("刷新") {
+                                ui.copiedPairing = false
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "create_pairing"))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+
+                            Button("收起") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "clear_pairing"))
+                            }
+                            .buttonStyle(.borderless)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+            }
+            .padding(10)
+            .background(
+                OPLMenuBarStyle.subRowFillColor(isDark: isDark),
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.indigo.opacity(isDark ? 0.24 : 0.16), lineWidth: 0.7)
+            }
+        }
+    }
+
+    // 2. Card: Local Harnesses
+    private func harnessesCollapsibleSection(_ link: FleetLinkSlotPayload) -> some View {
+        let isDark = colorScheme == .dark
+        return OPLMenuBarCollapsibleSection(
+            title: "可远控本机工具",
+            systemImage: "cpu.fill",
+            summary: "\(link.onlineHarnesses) 个可远控",
+            iconTint: .indigo,
+            cardStyle: true,
+            attentionOnlyDot: true,
+            isExpanded: $ui.isHarnessesExpanded
+        ) {
+            if !link.harnesses.isEmpty {
+                VStack(spacing: 5) {
+                    ForEach(LinkHarnessItem.displayOrder(link.harnesses)) { item in
+                        let visuals = harnessVisuals(for: item.name)
+                        let activeReady = item.isEnabled && item.online
+                        HStack(spacing: 8) {
+                            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                .fill((item.isEnabled ? visuals.tint : Color.secondary).opacity(isDark ? 0.18 : 0.12))
+                                .frame(width: 21, height: 21)
+                                .overlay {
+                                    Image(systemName: visuals.symbol)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(item.isEnabled ? visuals.tint : .secondary)
+                                }
+
+                            Text(item.name)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .layoutPriority(1)
+
+                            Spacer(minLength: 4)
+
+                            let badgeLabel = item.isReadOnly ? "\(item.statusLabel) · 只读" : item.statusLabel
+                            Text(badgeLabel)
+                                .font(.system(size: 10, weight: activeReady ? .semibold : .regular))
+                                .foregroundStyle(activeReady ? Color.teal : .secondary)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(
+                                    activeReady
+                                        ? Color.teal.opacity(isDark ? 0.15 : 0.11)
+                                        : (isDark ? Color.white.opacity(0.06) : Color.white),
+                                    in: Capsule()
+                                )
+
+                            Toggle(
+                                item.name,
+                                isOn: Binding(
+                                    get: { item.isEnabled },
+                                    set: { enabled in
+                                        onSendAction(
+                                            FleetBridgeActionCommand(
+                                                targetSlot: .link,
+                                                action: "set_harnesses_enabled",
+                                                arguments: [
+                                                    "ids": item.harnessIds.joined(separator: ","),
+                                                    "enabled": enabled ? "true" : "false",
+                                                ]
+                                            )
+                                        )
+                                    }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .tint(.indigo)
+                            .controlSize(.mini)
+                            .disabled(link.isMutating)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            OPLMenuBarStyle.subRowFillColor(isDark: isDark),
+                            in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        )
+                        .opacity(item.isEnabled ? 1.0 : 0.56)
+                    }
+                }
+            } else {
+                Text("已启用 \(link.onlineHarnesses) 个本地 Harness。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func harnessVisuals(for name: String) -> (symbol: String, tint: Color) {
+        let lower = name.lowercased()
+        if lower.contains("codex") { return ("terminal.fill", .blue) }
+        if lower.contains("antigravity") || lower.contains("agy") { return ("wand.and.stars", .indigo) }
+        if lower.contains("claude") { return ("sparkle", .orange) }
+        if lower.contains("deepseek") { return ("bolt.horizontal.fill", .teal) }
+        return ("cpu", .indigo)
+    }
+
+    // 3. Card: Paired Mobile Devices
+    private func devicesCollapsibleSection(_ link: FleetLinkSlotPayload) -> some View {
+        let summary = link.pairedDevices > 0
+            ? "在线 \(link.connectedDevices)/\(link.pairedDevices) 台"
+            : "暂无设备"
+
+        return OPLMenuBarCollapsibleSection(
+            title: "已授权移动设备",
+            systemImage: "iphone",
+            summary: summary,
+            iconTint: .blue,
+            cardStyle: true,
+            attentionOnlyDot: true,
+            isExpanded: $ui.isDevicesExpanded
+        ) {
+            if link.devices.isEmpty {
+                Text("当前暂无已配对手机 · 同账号登录自动发现，免登录可点击上方生成二维码扫码。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(link.devices) { dev in
+                        HStack(spacing: 8) {
+                            Image(systemName: "iphone")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(dev.isConnected ? Color.blue : .secondary)
+                                .frame(width: 22, height: 22)
+                                .background(
+                                    (dev.isConnected ? Color.blue : Color.secondary).opacity(0.14),
+                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                )
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(dev.deviceName)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                HStack(spacing: 4) {
+                                    Text(dev.isConnected ? "当前在线" : "离线")
+                                        .foregroundStyle(dev.isConnected ? Color.teal : .secondary)
+                                    if let seen = dev.lastSeenLabel, !seen.isEmpty {
+                                        Text("· \(seen)")
+                                    }
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("移除") {
+                                onSendAction(
+                                    FleetBridgeActionCommand(
+                                        targetSlot: .link,
+                                        action: "revoke_device",
+                                        arguments: ["device_id": dev.deviceId]
+                                    )
+                                )
+                            }
+                            .buttonStyle(.borderless)
+                            .controlSize(.mini)
+                            .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            OPLMenuBarStyle.subRowFillColor(isDark: colorScheme == .dark),
+                            in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Card: OPL Account Auto-Discovery
+    private func accountCollapsibleSection(_ link: FleetLinkSlotPayload) -> some View {
+        let summary = link.accountSignedIn ? (link.accountEmail ?? "已绑定") : "未绑定"
+
+        return OPLMenuBarCollapsibleSection(
+            title: "OPL 账号自动发现",
+            systemImage: "person.badge.key.fill",
+            summary: summary,
+            statusColor: link.accountSignedIn ? .green : .orange,
+            iconTint: .teal,
+            cardStyle: true,
+            attentionOnlyDot: true,
+            isExpanded: $ui.isAccountExpanded
+        ) {
+            if link.accountSignedIn && !ui.showAccountSignInForm {
+                HStack(spacing: 8) {
+                    Text("同账号登录手机 OPL Link 即可免扫码自动发现此电脑。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Menu {
+                        Button("在浏览器打开 OPL 账号中心") {
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "open_gateway_portal"))
+                        }
+                        Button("更换账号（退出当前授权）", role: .destructive) {
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "sign_out_account"))
+                        }
+                    } label: {
+                        Label("账号", systemImage: "ellipsis.circle")
+                            .font(.caption)
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                }
+            } else if link.pending2FA {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("输入双重认证（2FA）6 位验证码")
+                        .font(.caption.weight(.semibold))
+                    TextField("6 位动态验证码", text: $ui.totpInput)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                    HStack(spacing: 8) {
+                        Button("验证并完成绑定") {
+                            onSendAction(
+                                FleetBridgeActionCommand(
+                                    targetSlot: .link,
+                                    action: "verify_2fa",
+                                    arguments: ["code": ui.totpInput.trimmingCharacters(in: .whitespacesAndNewlines)]
+                                )
+                            )
+                            ui.totpInput = ""
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(ui.totpInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || link.isMutating)
+
+                        Button("取消") {
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "cancel_sign_in"))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("绑定同一 OPL 账号后，手机无需扫码即可自动发现这台电脑。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    if ui.showAccountSignInForm {
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField("OPL 账号邮箱", text: $ui.emailInput)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                            SecureField("密码", text: $ui.passwordInput)
+                                .textFieldStyle(.roundedBorder)
+                                .controlSize(.small)
+                                .onSubmit { submitLinkSignIn() }
+                            HStack(spacing: 6) {
+                                Button("登录并绑定") {
+                                    submitLinkSignIn()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(
+                                    ui.emailInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                        || ui.passwordInput.isEmpty
+                                        || link.isMutating
+                                )
+                                Spacer()
+                                Button("取消") {
+                                    ui.showAccountSignInForm = false
+                                    ui.passwordInput = ""
+                                }
+                                .buttonStyle(.borderless)
+                                .controlSize(.small)
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 6) {
+                            if link.oplCliAvailable {
+                                Button("复用本机 OPL 账号") {
+                                    onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "reuse_opl_account"))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(link.isMutating)
+                            }
+                            Button("账号密码登录") {
+                                ui.showAccountSignInForm = true
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button("账号中心") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "open_gateway_portal"))
+                            }
+                            .buttonStyle(.borderless)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func submitLinkSignIn() {
+        let email = ui.emailInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !email.isEmpty, !ui.passwordInput.isEmpty else { return }
+        onSendAction(
+            FleetBridgeActionCommand(
+                targetSlot: .link,
+                action: "sign_in_account",
+                arguments: ["email": email, "password": ui.passwordInput]
+            )
+        )
+        ui.passwordInput = ""
+        ui.showAccountSignInForm = false
+    }
+
+    // 5. Card: One Person Lab Desktop Workbench
+    private func oplWorkbenchCollapsibleSection(_ link: FleetLinkSlotPayload) -> some View {
+        let summary = link.oplAppConnected
+            ? (link.oplAppRunningCount > 0 ? "运行中 (\(link.oplAppRunningCount))" : "在线")
+            : "未启动"
+
+        return OPLMenuBarCollapsibleSection(
+            title: "One Person Lab 工作台",
+            systemImage: "macwindow.badge.plus",
+            summary: summary,
+            iconTint: .purple,
+            cardStyle: true,
+            attentionOnlyDot: true,
+            isExpanded: $ui.isWorkbenchExpanded
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Button(link.oplAppConnected ? (link.oplAppWindowVisible ? "隐藏窗口" : "显示窗口") : "启动 OPL App") {
+                        onSendAction(
+                            FleetBridgeActionCommand(
+                                targetSlot: .link,
+                                action: link.oplAppConnected ? "toggle_opl_app_window" : "open_opl_app"
+                            )
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("新建任务") {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "new_opl_task"))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.purple)
+                    .controlSize(.small)
+
+                    if link.oplAppConnected {
+                        Button("运行状态") {
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "open_opl_runtime"))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                if !link.recentThreads.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("最近对话")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        ForEach(link.recentThreads.prefix(5)) { thread in
+                            Button {
+                                onSendAction(
+                                    FleetBridgeActionCommand(
+                                        targetSlot: .link,
+                                        action: "open_opl_thread",
+                                        arguments: ["thread_id": thread.id]
+                                    )
+                                )
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: thread.isRunning ? "circle.dotted" : "bubble.left")
+                                        .font(.caption2)
+                                        .foregroundStyle(thread.isRunning ? Color.purple : .secondary)
+                                    Text(thread.title)
+                                        .font(.caption)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Image(systemName: "arrow.up.forward")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func relayHumanText(_ link: FleetLinkSlotPayload) -> String {
+        guard link.remoteEnabled else { return "手机远程访问已暂停" }
+        switch link.relayStatus {
+        case "ready":
+            return link.connectedDevices > 0
+                ? "已建立端到端加密连接 · 实时可控"
+                : "中继在线待命 · 局域网与异地加密直连优先"
+        case "connecting", "reconnecting":
+            return "正在连接远控中继…"
+        case "account_required":
+            return "请绑定账号或生成二维码连接手机"
+        default:
+            return "远控状态：\(link.relayStatus)"
+        }
+    }
+
+    private static func makeQRCodeImage(for text: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let outputImage = filter.outputImage else { return nil }
+        let rep = NSCIImageRep(ciImage: outputImage.transformed(by: CGAffineTransform(scaleX: 6, y: 6)))
+        let nsImage = NSImage(size: rep.size)
+        nsImage.addRepresentation(rep)
+        return nsImage
+    }
+}
+
+// MARK: - Tab 3: Multi-Machine Fleet (Cluster KPI + Real-Time Running Stream + Semantic Topology)
+
+public struct FleetDispatchTabView: View {
+    @MainActor
+    private final class ViewState: ObservableObject {
+        @Published var isOnlineNodesExpanded = true
+        @Published var isInactiveNodesExpanded = false
+        @Published var isDispatchesExpanded = true
+        @Published var showProbeDispatches = false
+        @Published var editingNodeID: String?
+        @Published var displayName = ""
+        @Published var nodeID = ""
+    }
+
+    public let host: FleetHostSlotPayload?
+    public let scrollProxy: ScrollViewProxy?
+    public let onSendAction: (FleetBridgeActionCommand) -> Void
+    @StateObject private var ui = ViewState()
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        host: FleetHostSlotPayload?,
+        scrollProxy: ScrollViewProxy? = nil,
+        onSendAction: @escaping (FleetBridgeActionCommand) -> Void
+    ) {
+        self.host = host
+        self.scrollProxy = scrollProxy
+        self.onSendAction = onSendAction
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if let host {
+                clusterOverviewHero(host)
+
+                // When tasks are actively running, surface dispatches right below KPI strip so the user immediately sees them without scrolling past 6 machines!
+                if host.totalActiveTasks > 0 {
+                    dispatchesCollapsible(host)
+                        .id("fleet-dispatches-anchor")
+                }
+
+                onlineNodesCollapsible(host)
+
+                let inactiveNodes = host.sortedInactiveNodes
+                if !inactiveNodes.isEmpty {
+                    inactiveNodesCollapsible(inactiveNodes)
+                }
+
+                if host.totalActiveTasks == 0 {
+                    dispatchesCollapsible(host)
+                        .id("fleet-dispatches-anchor")
+                }
+            } else {
+                HStack(spacing: 10) {
+                    OPLMenuBarSymbolIcon(systemImage: "server.rack", tint: .teal)
+                    Text("正在连接 OPL Fleet Host 宿主守护服务…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(13)
+                .oplMenuBarCard(tint: .teal, isHero: true, cornerRadius: 14)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
+    }
+
+    // Top Hero Strip: 3 Glanceable Cluster KPI Tiles
+    private func clusterOverviewHero(_ host: FleetHostSlotPayload) -> some View {
+        let onlineCount = host.onlineNodeCount
+        let totalCount = host.nodes.count
+        let wakeCount = host.sortedInactiveNodes.filter { $0.liveState == .sleepingWakeable || $0.wakeCapable }.count
+        let activeTasks = host.totalActiveTasks
+        let isDark = colorScheme == .dark
+
+        return HStack(spacing: 8) {
+            kpiTile(
+                icon: "checkmark.circle.fill",
+                title: "在线机器",
+                value: "\(onlineCount)",
+                unit: "/ \(totalCount) 台",
+                tint: onlineCount > 0 ? .teal : .orange,
+                highlighted: false
+            )
+
+            Button {
+                if !host.sortedInactiveNodes.isEmpty {
+                    withAnimation(.snappy(duration: 0.16)) {
+                        ui.isInactiveNodesExpanded.toggle()
+                    }
+                }
+            } label: {
+                kpiTile(
+                    icon: "bolt.horizontal.circle.fill",
+                    title: "休眠待命",
+                    value: "\(wakeCount)",
+                    unit: ui.isInactiveNodesExpanded ? "点击收起" : "可唤醒",
+                    tint: wakeCount > 0 ? .orange : .secondary,
+                    highlighted: ui.isInactiveNodesExpanded && wakeCount > 0
+                )
+            }
+            .buttonStyle(.plain)
+            .help("点击展开或收起休眠与离线机器")
+
+            Button {
+                withAnimation(.snappy(duration: 0.16)) {
+                    ui.isDispatchesExpanded = true
+                    scrollProxy?.scrollTo("fleet-dispatches-anchor", anchor: .top)
+                }
+            } label: {
+                kpiTile(
+                    icon: activeTasks > 0 ? "play.circle.fill" : "sparkles",
+                    title: "活跃任务",
+                    value: "\(activeTasks)",
+                    unit: host.activeBreakdownLabel,
+                    tint: activeTasks > 0 ? (isDark ? .cyan : .blue) : .secondary,
+                    highlighted: activeTasks > 0
+                )
+            }
+            .buttonStyle(.plain)
+            .help("包含远端算力任务（Remote Compute）与本机后台编码代理（Agent Runner）")
+        }
+    }
+
+    private func kpiTile(
+        icon: String,
+        title: String,
+        value: String,
+        unit: String,
+        tint: Color,
+        highlighted: Bool
+    ) -> some View {
+        let isDark = colorScheme == .dark
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(value)
+                    .font(.system(size: 20, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(tint == .secondary ? .secondary : .primary)
+                Text(unit)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(highlighted ? tint : .secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .oplMenuBarCard(
+            tint: tint == .secondary ? nil : tint,
+            isHero: highlighted || tint == .teal,
+            cornerRadius: 12
+        )
+        .background(
+            highlighted ? tint.opacity(isDark ? 0.08 : 0.045) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+    }
+
+    // 1. Card: Online Machines
+    private func onlineNodesCollapsible(_ host: FleetHostSlotPayload) -> some View {
+        let onlineNodes = host.sortedOnlineNodes
+        return OPLMenuBarCollapsibleSection(
+            title: "在线算力机器",
+            systemImage: "server.rack",
+            summary: "\(onlineNodes.count) 台就绪",
+            statusColor: onlineNodes.isEmpty ? .orange : .green,
+            iconTint: .teal,
+            cardStyle: true,
+            attentionOnlyDot: true,
+            isExpanded: $ui.isOnlineNodesExpanded
+        ) {
+            if onlineNodes.isEmpty {
+                Text("当前暂无在线机器，可在下方展开唤醒休眠节点。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(onlineNodes) { node in
+                        nodeRow(node)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Card: Sleeping & Offline Machines
+    private func inactiveNodesCollapsible(_ inactiveNodes: [FleetBridgeNodeItem]) -> some View {
+        let wakeCount = inactiveNodes.filter { $0.liveState == .sleepingWakeable || $0.wakeCapable }.count
+        let offlineCount = max(0, inactiveNodes.count - wakeCount)
+        let summaryText: String = {
+            if wakeCount > 0 && offlineCount > 0 {
+                return "\(wakeCount) 可唤醒 · \(offlineCount) 离线"
+            } else if wakeCount > 0 {
+                return "\(wakeCount) 台可唤醒"
+            }
+            return "\(offlineCount) 台离线"
+        }()
+
+        return OPLMenuBarCollapsibleSection(
+            title: "休眠与离线机器",
+            systemImage: "moon.zzz.fill",
+            summary: summaryText,
+            iconTint: .orange,
+            cardStyle: true,
+            attentionOnlyDot: true,
+            isExpanded: $ui.isInactiveNodesExpanded
+        ) {
+            VStack(spacing: 6) {
+                ForEach(inactiveNodes) { node in
+                    nodeRow(node)
+                }
+            }
+        }
+    }
+
+    private func nodeSemanticTint(_ node: FleetBridgeNodeItem) -> Color {
+        if node.isLocal {
+            return colorScheme == .dark ? .cyan : .blue
+        }
+        switch node.liveState {
+        case .leased:
+            return .indigo
+        case .readyLan:
+            return .green
+        case .readyTailscale:
+            return .teal
+        case .sleepingWakeable, .drift:
+            return .orange
+        case .offline:
+            return .secondary
+        }
+    }
+
+    private func nodeRow(_ node: FleetBridgeNodeItem) -> some View {
+        let isDark = colorScheme == .dark
+        let tint = nodeSemanticTint(node)
+        let isPureOffline = !node.liveState.isOnline && node.liveState != .sleepingWakeable && !node.wakeCapable
+
+        return VStack(alignment: .leading, spacing: 7) {
+            nodeRowContent(node, tint: tint, isPureOffline: isPureOffline)
+            if ui.editingNodeID == node.nodeId {
+                nodeIdentityEditor(node)
+            }
+        }
+        .padding(.horizontal, 8.5)
+        .padding(.vertical, 6.5)
+        .background(
+            node.isLocal
+                ? (isDark ? tint.opacity(0.10) : Color(red: 0.935, green: 0.965, blue: 1.0))
+                : OPLMenuBarStyle.subRowFillColor(isDark: isDark),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+        .overlay {
+            if node.isLocal {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(tint.opacity(isDark ? 0.28 : 0.22), lineWidth: 0.75)
+            }
+        }
+        .opacity(isPureOffline ? 0.58 : 1.0)
+    }
+
+    private func nodeRowContent(_ node: FleetBridgeNodeItem, tint: Color, isPureOffline: Bool) -> some View {
+        let isDark = colorScheme == .dark
+        return HStack(spacing: 9) {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(tint.opacity(node.isLocal ? (isDark ? 0.24 : 0.14) : (isDark ? 0.16 : 0.11)))
+                .frame(width: 30, height: 30)
+                .overlay {
+                    Image(systemName: node.deviceSymbolName)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(tint)
+                }
+                .help("\(node.displayName)（\(node.nodeId)）")
+
+            VStack(alignment: .leading, spacing: 3.5) {
+                HStack(spacing: 4.5) {
+                    Text(node.displayName)
+                        .font(.caption.weight(node.isLocal ? .bold : .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if node.isLocal {
+                        Text("本机")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(tint.opacity(isDark ? 0.20 : 0.12), in: Capsule())
+                    }
+
+                    if node.isController {
+                        nodeMiniIconPill(
+                            symbol: "crown.fill",
+                            foreground: .indigo,
+                            fill: Color.indigo.opacity(isDark ? 0.20 : 0.11),
+                            tooltip: "舰队主控节点 (Controller)"
+                        )
+                    }
+
+                    if let siteSymbol = node.siteSymbolName, let siteLabel = node.humanSiteLabel {
+                        nodeMiniIconPill(
+                            symbol: siteSymbol,
+                            foreground: .secondary,
+                            fill: isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.045),
+                            tooltip: "部署站点：\(siteLabel)"
+                        )
+                    }
+                }
+
+                HStack(spacing: 4.5) {
+                    nodeLiveStateBadge(node, tint: tint, isPureOffline: isPureOffline, isDark: isDark)
+
+                    if let os = node.osFamily {
+                        nodeOSIconBadge(os, isDark: isDark)
+                    }
+
+                    if let arch = node.archFamily {
+                        nodeArchDieBadge(arch, isDark: isDark)
+                    }
+
+                    ForEach(node.capabilityBadges) { cap in
+                        nodeCapabilityBadge(cap, isDark: isDark)
+                    }
+                }
+                .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if !node.isLocal {
+                if node.liveState == .sleepingWakeable || (!node.liveState.isOnline && node.wakeCapable) {
+                    Button {
+                        onSendAction(
+                            FleetBridgeActionCommand(
+                                targetSlot: .host,
+                                action: "wake_node",
+                                arguments: ["node_id": node.nodeId]
+                            )
+                        )
+                    } label: {
+                        Text("唤醒")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
+                            .background(Color.orange, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else if node.liveState.isOnline && node.liveState != .leased && node.sleepCapable {
+                    Button("休眠") {
+                        onSendAction(
+                            FleetBridgeActionCommand(
+                                targetSlot: .host,
+                                action: "sleep_node",
+                                arguments: ["node_id": node.nodeId]
+                            )
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+            Menu {
+                Button("编辑名称与节点 ID…") {
+                    ui.displayName = node.displayName
+                    ui.nodeID = node.nodeId
+                    ui.editingNodeID = node.nodeId
+                }
+                Button("复制节点 ID（\(node.nodeId)）") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(node.nodeId, forType: .string)
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .foregroundStyle(.secondary)
+                    .padding(3)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .accessibilityLabel("\(node.displayName)操作")
+        }
+    }
+
+    private func nodeMiniIconPill(
+        symbol: String,
+        foreground: Color,
+        fill: Color,
+        tooltip: String
+    ) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 8.5, weight: .semibold))
+            .foregroundStyle(foreground)
+            .frame(width: 16, height: 15)
+            .background(fill, in: Capsule())
+            .help(tooltip)
+            .accessibilityLabel(tooltip)
+    }
+
+    @ViewBuilder
+    private func nodeLiveStateBadge(
+        _ node: FleetBridgeNodeItem,
+        tint: Color,
+        isPureOffline: Bool,
+        isDark: Bool
+    ) -> some View {
+        let fg: Color = isPureOffline ? .secondary : tint
+        let bg: Color = isPureOffline
+            ? (isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.04))
+            : tint.opacity(isDark ? 0.18 : 0.11)
+
+        if let leaseOwner = node.activeLeaseOwner, !leaseOwner.isEmpty {
+            HStack(spacing: 3) {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 8, weight: .bold))
+                Text(leaseOwner)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Color.indigo)
+            .padding(.horizontal, 5.5)
+            .frame(height: 17)
+            .background(Color.indigo.opacity(isDark ? 0.20 : 0.12), in: Capsule())
+            .help("任务执行占用中：\(leaseOwner)")
+            .accessibilityLabel("任务执行占用中：\(leaseOwner)")
+        } else if node.liveState == .sleepingWakeable {
+            HStack(spacing: 2.5) {
+                Image(systemName: "moon.zzz.fill")
+                    .font(.system(size: 8.5, weight: .semibold))
+                Image(systemName: "bolt.horizontal.fill")
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .foregroundStyle(fg)
+            .padding(.horizontal, 5.5)
+            .frame(height: 17)
+            .background(bg, in: Capsule())
+            .help(node.liveState.label)
+            .accessibilityLabel(node.liveState.label)
+        } else {
+            Image(systemName: node.liveStateSymbolName)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(fg)
+                .padding(.horizontal, 5.5)
+                .frame(height: 17)
+                .background(bg, in: Capsule())
+                .help(node.liveState.label)
+                .accessibilityLabel(node.liveState.label)
+        }
+    }
+
+    @ViewBuilder
+    private func nodeOSIconBadge(_ os: FleetNodeOSFamily, isDark: Bool) -> some View {
+        let neutralBg = isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.045)
+        switch os {
+        case .macOS:
+            Image(systemName: "apple.logo")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.primary.opacity(0.84))
+                .padding(.horizontal, 5.5)
+                .frame(height: 17)
+                .background(neutralBg, in: Capsule())
+                .help(os.tooltip)
+                .accessibilityLabel(os.tooltip)
+        case .windowsWSL:
+            HStack(spacing: 3.5) {
+                windowsFourPaneGlyph()
+                    .foregroundStyle(isDark ? Color.cyan : Color.blue)
+                Rectangle()
+                    .fill(Color.primary.opacity(isDark ? 0.22 : 0.14))
+                    .frame(width: 0.8, height: 8.5)
+                Image(systemName: "terminal.fill")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(isDark ? Color.mint : Color.teal)
+            }
+            .padding(.horizontal, 5.5)
+            .frame(height: 17)
+            .background(
+                (isDark ? Color.cyan : Color.blue).opacity(isDark ? 0.14 : 0.08),
+                in: Capsule()
+            )
+            .overlay {
+                Capsule()
+                    .strokeBorder((isDark ? Color.cyan : Color.blue).opacity(isDark ? 0.24 : 0.16), lineWidth: 0.6)
+            }
+            .help(os.tooltip)
+            .accessibilityLabel(os.tooltip)
+        case .windows:
+            windowsFourPaneGlyph()
+                .foregroundStyle(isDark ? Color.cyan : Color.blue)
+                .padding(.horizontal, 5.5)
+                .frame(height: 17)
+                .background(neutralBg, in: Capsule())
+                .help(os.tooltip)
+                .accessibilityLabel(os.tooltip)
+        case .linux:
+            Image(systemName: "terminal.fill")
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(isDark ? Color.mint : Color.teal)
+                .padding(.horizontal, 5.5)
+                .frame(height: 17)
+                .background(neutralBg, in: Capsule())
+                .help(os.tooltip)
+                .accessibilityLabel(os.tooltip)
+        }
+    }
+
+    private func windowsFourPaneGlyph() -> some View {
+        VStack(spacing: 1.3) {
+            HStack(spacing: 1.3) {
+                RoundedRectangle(cornerRadius: 0.8, style: .continuous).frame(width: 3.8, height: 3.8)
+                RoundedRectangle(cornerRadius: 0.8, style: .continuous).frame(width: 3.8, height: 3.8)
+            }
+            HStack(spacing: 1.3) {
+                RoundedRectangle(cornerRadius: 0.8, style: .continuous).frame(width: 3.8, height: 3.8)
+                RoundedRectangle(cornerRadius: 0.8, style: .continuous).frame(width: 3.8, height: 3.8)
+            }
+        }
+    }
+
+    private func nodeArchDieBadge(_ arch: FleetNodeArchFamily, isDark: Bool) -> some View {
+        let accent: Color = {
+            switch arch {
+            case .arm64:
+                return isDark ? Color(red: 0.72, green: 0.60, blue: 1.0) : Color.indigo
+            case .intelX86:
+                return isDark ? Color.cyan : Color(red: 0.04, green: 0.44, blue: 0.82)
+            case .x86_64:
+                return .secondary
+            }
+        }()
+
+        return ZStack {
+            // Silicon package pins (top/bottom/left/right)
+            VStack(spacing: 9.5) {
+                HStack(spacing: 3) {
+                    Capsule().frame(width: 1.2, height: 2)
+                    Capsule().frame(width: 1.2, height: 2)
+                }
+                HStack(spacing: 3) {
+                    Capsule().frame(width: 1.2, height: 2)
+                    Capsule().frame(width: 1.2, height: 2)
+                }
+            }
+            HStack(spacing: 9.5) {
+                VStack(spacing: 3) {
+                    Capsule().frame(width: 2, height: 1.2)
+                    Capsule().frame(width: 2, height: 1.2)
+                }
+                VStack(spacing: 3) {
+                    Capsule().frame(width: 2, height: 1.2)
+                    Capsule().frame(width: 2, height: 1.2)
+                }
+            }
+            // Silicon die body with etched monogram ("A" for ARM, "i" for Intel, "x" for x86)
+            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                .strokeBorder(accent, lineWidth: 1.1)
+                .background(
+                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                        .fill(accent.opacity(isDark ? 0.18 : 0.10))
+                )
+                .frame(width: 10.5, height: 10.5)
+                .overlay {
+                    Text(arch.dieMonogram)
+                        .font(.system(size: 7.5, weight: .black, design: .rounded))
+                        .foregroundStyle(accent)
+                }
+        }
+        .foregroundStyle(accent.opacity(0.85))
+        .padding(.horizontal, 4.5)
+        .frame(height: 17)
+        .background(accent.opacity(isDark ? 0.13 : 0.075), in: Capsule())
+        .help(arch.tooltip)
+        .accessibilityLabel(arch.tooltip)
+    }
+
+    private func nodeCapabilityBadge(_ cap: FleetNodeCapabilityBadge, isDark: Bool) -> some View {
+        let color: Color = {
+            switch cap {
+            case .gpu:
+                return isDark ? .green : Color(red: 0.10, green: 0.58, blue: 0.30)
+            case .container:
+                return isDark ? .cyan : .blue
+            case .virtualization:
+                return .purple
+            }
+        }()
+        return Image(systemName: cap.symbolName)
+            .font(.system(size: 8.5, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5)
+            .frame(height: 17)
+            .background(color.opacity(isDark ? 0.16 : 0.09), in: Capsule())
+            .help(cap.tooltip)
+            .accessibilityLabel(cap.tooltip)
+    }
+
+    private func nodeIdentityEditor(_ node: FleetBridgeNodeItem) -> some View {
+        let name = ui.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = ui.nodeID
+        let validID = FleetBridgeNodeItem.isValidNodeId(id)
+        return VStack(alignment: .leading, spacing: 5) {
+            TextField("显示名称", text: $ui.displayName)
+                .accessibilityLabel("显示名称")
+            TextField("节点 ID", text: $ui.nodeID)
+                .accessibilityLabel("节点 ID")
+            if !validID {
+                Text("节点 ID 须以小写字母或数字开头，最多 63 字符，可含 . _ -，不可用 IPv4 地址。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("取消") { ui.editingNodeID = nil }
+                Button("保存") {
+                    onSendAction(FleetBridgeActionCommand(
+                        targetSlot: .host,
+                        action: "update_node_identity",
+                        arguments: ["node_id": node.nodeId, "new_node_id": id, "display_name": name]
+                    ))
+                    ui.editingNodeID = nil
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(name.isEmpty || !validID)
+            }
+        }
+        .controlSize(.small)
+    }
+
+    // 3. Card: Task Dispatches (Running Vivid Focus + Live Timer vs Calm Historical Stream)
+    private func dispatchesCollapsible(_ host: FleetHostSlotPayload) -> some View {
+        let ordered = host.sortedDispatches
+        let runningItems = ordered.filter { $0.status.isRunning }
+        let finishedPrimary = ordered.filter { !$0.status.isRunning && !$0.isRoutineConnectivityProbe }
+        let probeItems = ordered.filter(\.isRoutineConnectivityProbe)
+        let summaryText = !runningItems.isEmpty
+            ? "\(runningItems.count) 个正在运行"
+            : (finishedPrimary.isEmpty ? "无近期任务" : "近期 \(finishedPrimary.count) 条")
+
+        return OPLMenuBarCollapsibleSection(
+            title: "任务投递动态",
+            systemImage: "paperplane.fill",
+            summary: summaryText,
+            statusColor: !runningItems.isEmpty ? .orange : nil,
+            iconTint: .blue,
+            cardStyle: true,
+            attentionOnlyDot: true,
+            isExpanded: $ui.isDispatchesExpanded
+        ) {
+            VStack(alignment: .leading, spacing: 7) {
+                if runningItems.isEmpty && finishedPrimary.isEmpty && probeItems.isEmpty {
+                    Text("近期暂无算力投递或本地代理任务记录。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    if !runningItems.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(runningItems) { item in
+                                dispatchAnchorCard(item, nodes: host.nodes)
+                            }
+                        }
+                    }
+
+                    if !finishedPrimary.isEmpty {
+                        if !runningItems.isEmpty {
+                            Text("最近完成记录")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 2)
+                        }
+                        VStack(spacing: 6) {
+                            ForEach(finishedPrimary.prefix(6)) { item in
+                                dispatchAnchorCard(item, nodes: host.nodes)
+                            }
+                        }
+                    } else if runningItems.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.teal)
+                            Text("当前无运行中任务（已完成 \(probeItems.count) 次后台巡检与连通自检）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !probeItems.isEmpty {
+                        Button {
+                            withAnimation(.snappy(duration: 0.15)) {
+                                ui.showProbeDispatches.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: ui.showProbeDispatches ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text("已折叠 \(probeItems.count) 条底层巡检与连通自检")
+                                    .font(.caption2)
+                            }
+                            .foregroundStyle(.tertiary)
+                        }
+                        .buttonStyle(.plain)
+
+                        if ui.showProbeDispatches {
+                            VStack(spacing: 6) {
+                                ForEach(probeItems.prefix(4)) { item in
+                                    dispatchAnchorCard(item, nodes: host.nodes)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func carrierTint(for carrier: String?) -> Color {
+        switch (carrier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "codex": return .blue
+        case "gemini": return .indigo
+        case "agy", "antigravity", "antigravity-cli", "antigravity-desktop": return .teal
+        case "claude", "claude-code": return .orange
+        case "repo-steward": return .teal
+        default: return .secondary
+        }
+    }
+
+    private func dispatchAnchorCard(_ item: FleetBridgeDispatchItem, nodes: [FleetBridgeNodeItem]) -> some View {
+        let isDark = colorScheme == .dark
+        let isRunning = item.status == .started
+        let isProblem = item.status == .failed || item.status == .timedOut
+        let highlightBarColor: Color? = isRunning
+            ? (isDark ? .cyan : .blue)
+            : (item.status == .failed ? .red : (item.status == .timedOut ? .orange : nil))
+        let cTint = carrierTint(for: item.originCarrier)
+        let targetName = item.targetDisplayName(using: nodes)
+
+        return HStack(spacing: 0) {
+            if let barColor = highlightBarColor {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(barColor)
+                    .frame(width: 3)
+                    .padding(.vertical, 5)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    HStack(spacing: 3) {
+                        Image(systemName: item.carrierSymbolName)
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(item.carrierBadgeTitle)
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(cTint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(cTint.opacity(isDark ? 0.17 : 0.11), in: Capsule())
+
+                    if let chLabel = item.humanRouteChannelLabel {
+                        Text(chLabel)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(item.isLocalAgentRunnerJob ? Color.indigo : .secondary)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                (item.isLocalAgentRunnerJob ? Color.indigo : Color.primary)
+                                    .opacity(isDark ? 0.15 : 0.08),
+                                in: Capsule()
+                            )
+                    }
+
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 8, weight: .bold))
+                        .foregroundStyle(.tertiary)
+
+                    if let remoteHop = item.remoteTargetHost {
+                        let resolvedHop = nodes.first(where: {
+                            $0.nodeId.caseInsensitiveCompare(remoteHop) == .orderedSame
+                                || $0.nodeId.lowercased().hasSuffix("-\(remoteHop.lowercased())")
+                        })?.displayName ?? remoteHop
+                        Text(resolvedHop)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    } else {
+                        Text(targetName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+
+                    if item.woken {
+                        Text("⚡唤醒")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    }
+
+                    Spacer(minLength: 4)
+
+                    dispatchStatusView(item)
+                }
+
+                HStack(spacing: 6) {
+                    if let project = item.cleanProjectContext {
+                        HStack(spacing: 3) {
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 8.5))
+                            Text(project)
+                                .font(.system(size: 10, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.blue)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.blue.opacity(isDark ? 0.15 : 0.10), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+
+                    let subtitle: String = {
+                        if let actionTitle = item.remoteTransportActionTitle {
+                            return "\(actionTitle)（经 \(targetName)）"
+                        }
+                        return item.humanIntentTitle
+                    }()
+
+                    Text(subtitle)
+                        .font(.system(size: 11, weight: isRunning ? .semibold : .medium))
+                        .foregroundStyle(isRunning ? .primary : .secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if !isRunning, let rel = relativeTimestampText(item.startedAt) {
+                        Text(rel)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                let preview = item.cleanedCommandPreview
+                if !preview.isEmpty && !item.isRoutineConnectivityProbe {
+                    Text(preview)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .padding(.leading, highlightBarColor != nil ? 8 : 9)
+            .padding(.trailing, 9)
+            .padding(.vertical, 7)
+        }
+        .background(
+            isRunning
+                ? (isDark ? Color.cyan.opacity(0.10) : Color(red: 0.935, green: 0.968, blue: 1.0))
+                : (isProblem
+                    ? (isDark ? Color.red.opacity(0.09) : Color(red: 1.0, green: 0.955, blue: 0.955))
+                    : OPLMenuBarStyle.subRowFillColor(isDark: isDark)),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+        .overlay {
+            if isRunning {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder((isDark ? Color.cyan : Color.blue).opacity(isDark ? 0.34 : 0.26), lineWidth: 0.85)
+            } else if isProblem {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(Color.red.opacity(0.24), lineWidth: 0.75)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func dispatchStatusView(_ item: FleetBridgeDispatchItem) -> some View {
+        let isDark = colorScheme == .dark
+        switch item.status {
+        case .started:
+            TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                let runTint: Color = isDark ? .cyan : .blue
+                let elapsed = item.liveElapsedSeconds(now: context.date).map(formatElapsedSeconds) ?? ""
+                HStack(spacing: 3.5) {
+                    Circle()
+                        .fill(runTint)
+                        .frame(width: 5.5, height: 5.5)
+                    Text(elapsed.isEmpty ? "运行中" : "运行中 · \(elapsed)")
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                }
+                .foregroundStyle(runTint)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(runTint.opacity(isDark ? 0.18 : 0.12), in: Capsule())
+            }
+
+        case .completed:
+            HStack(spacing: 3) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                Text(formatDurationCompact(item.durationMs))
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+            }
+            .foregroundStyle(Color.teal)
+
+        case .failed:
+            let label = item.exitCode.map { "失败 (\($0))" } ?? "失败"
+            Text(label)
+                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                .foregroundStyle(.red)
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 1.5)
+                .background(Color.red.opacity(0.14), in: Capsule())
+
+        case .timedOut:
+            Text("超时")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 1.5)
+                .background(Color.orange.opacity(0.14), in: Capsule())
+
+        case .unknown:
+            Text("未知")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func formatElapsedSeconds(_ sec: Int) -> String {
+        if sec < 60 { return "\(sec)s" }
+        let m = sec / 60
+        let s = sec % 60
+        if m < 60 { return s > 0 ? "\(m)m\(s)s" : "\(m)m" }
+        return "\(m / 60)h\(m % 60)m"
+    }
+
+    private func formatDurationCompact(_ ms: Int?) -> String {
+        guard let ms, ms > 0 else { return "完成" }
+        if ms < 1000 { return "\(ms)ms" }
+        let sec = Double(ms) / 1000.0
+        if sec < 60 { return String(format: "%.1fs", sec) }
+        return String(format: "%.1fm", sec / 60.0)
+    }
+
+    private func relativeTimestampText(_ iso: String) -> String? {
+        let f1 = ISO8601DateFormatter()
+        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let date = f1.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+        guard let date else { return nil }
+        let delta = Date().timeIntervalSince(date)
+        if delta < 45 { return "刚刚" }
+        if delta < 3600 { return "\(max(1, Int(delta / 60))) 分钟前" }
+        if delta < 86400 { return "\(Int(delta / 3600)) 小时前" }
+        return date.formatted(date: .abbreviated, time: .shortened)
+    }
+}
+#endif

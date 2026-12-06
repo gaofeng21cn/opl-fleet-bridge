@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>OPL Fleet Bridge</string>
+	<key>CFBundleExecutable</key>
+	<string>OPLFleetBridge</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.gaofeng21cn.opl-fleet-bridge</string>
+	<key>CFBundleName</key>
+	<string>OPL Fleet Bridge</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>10000</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_ambient-ops._tcp</string>
+		<string>_opl-link._tcp</string>
+	</array>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>连接局域网的 OPL Link 设备和 Fleet Cockpit。</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/gaofeng21cn/opl-fleet-bridge/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>f47LegEOaLH2W9pP0FKwvSIkIqj0Y02H8+6xxn61UKU=</string>
+</dict>
+</plist>

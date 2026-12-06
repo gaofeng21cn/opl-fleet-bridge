@@ -1,0 +1,33 @@
+{
+  "originHash" : "ff553e2c9f581e0330e3fccfbac63f313bc38c51873d7315e794de970d13c68b",
+  "pins" : [
+    {
+      "identity" : "opl-menubar-kit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/gaofeng21cn/opl-menubar-kit",
+      "state" : {
+        "revision" : "b3b7090a9dd2e75a451aa85d933e1d5069abaf66",
+        "version" : "0.9.0"
+      }
+    },
+    {
+      "identity" : "sparkle",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/sparkle-project/Sparkle",
+      "state" : {
+        "revision" : "ab7d71291238df6e0492143b120c9b696a35f603",
+        "version" : "2.10.1"
+      }
+    },
+    {
+      "identity" : "tomlkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/LebJe/TOMLKit.git",
+      "state" : {
+        "revision" : "ec6198d37d495efc6acd4dffbd262cdca7ff9b3f",
+        "version" : "0.6.0"
+      }
+    }
+  ],
+  "version" : 3
+}

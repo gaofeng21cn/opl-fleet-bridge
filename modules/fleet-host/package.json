@@ -1,0 +1,38 @@
+{
+  "name": "opl-fleet-host",
+  "version": "0.3.6",
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Local MCP servers, macOS menu bar companion, and host daemon for Gemini for Mac desktop control and multi-CLI agent execution (Codex, Claude Code, Antigravity, and custom CLIs).",
+  "author": "One Person Lab",
+  "homepage": "https://github.com/gaofeng21cn/opl-fleet-host#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/gaofeng21cn/opl-fleet-host.git"
+  },
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "doctor": "node bin/doctor.ts",
+    "mcp:setup": "node bin/mcp-setup.ts",
+    "start:runner": "node src/agent-runner-mcp.ts",
+    "start:fleet": "node src/fleet-mcp.ts",
+    "start:daemon": "node src/agent-daemon.ts",
+    "daemon:install": "sh bin/install-launchagent.sh install",
+    "daemon:status": "sh bin/install-launchagent.sh status",
+    "daemon:uninstall": "sh bin/install-launchagent.sh uninstall",
+    "build:menubar": "sh bin/build-menubar.sh",
+    "build:app": "zsh scripts/build-app.sh --configuration release",
+    "build:dmg": "zsh scripts/build-dmg.sh",
+    "sync:codex": "node bin/codex-thread-sync.ts",
+    "test": "node --test test/*.test.ts",
+    "test:swift": "swift test",
+    "verify:sparkle": "zsh scripts/verify-sparkle-contract.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,8 @@
+.build/
+dist/
+node_modules/
+.DS_Store
+__pycache__/
+.venv/
+obj/
+/windows/runtime/

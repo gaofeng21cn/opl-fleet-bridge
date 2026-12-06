@@ -1,0 +1,15 @@
+{
+  "schema_version": "opl.release.v1",
+  "subject_id": "opl-fleet-bridge",
+  "kind": "product",
+  "repository": "gaofeng21cn/opl-fleet-bridge",
+  "schedule": "manual",
+  "trigger": "tag",
+  "tag_prefix": "v",
+  "delivery_paths": ["Package.swift", "Package.resolved", "product-version.json", "macos", "modules", "windows", "linux", "scripts"],
+  "version_files": [{"path": "product-version.json", "kind": "json"}],
+  "lanes": [{
+    "lane": "stable", "workflow": "release.yml", "primary": true, "match": "tag",
+    "channel": {"kind": "github_release", "asset_pattern": "OPL-Fleet-Bridge\\.dmg"}
+  }]
+}

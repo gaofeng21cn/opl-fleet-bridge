@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "suite": "X25519_SHA256_AES_GCM_256",
+  "infoUtf8": "opl-link-push-v1",
+  "recipientPrivateKeyB64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "recipientPublicKeyB64": "j0DFrbaPJWJK5bIU6nZ6bslNgp09e14a0bpvPiE4KF8=",
+  "encapsulatedKeyB64": "NYBy1jZYgNGu6jKa35EhODhR7SGijjt16WXQ0s0WYlQ=",
+  "plaintextUtf8": "{\"v\":1,\"type\":\"turn/completed\",\"hostId\":\"host\",\"threadId\":\"thread\",\"title\":\"OPL Link\",\"body\":\"任务已完成\"}",
+  "ciphertextB64": "0AmEd4EqwEpZL5kEVsFqW3aoliX9Cm/RZE6uUWkb4yYvsX0q1ZA2jXJJhcCG2yqcWE3AHduj9JBwMEzrVIAR3pMFvK5yCCYYzKf41EGWrzZryHU460HY2q/FZn6Y5iXIeCCMfAaGHjvhH424EUahRFxBpIW4LxP+dFEYqf+exQ=="
+}

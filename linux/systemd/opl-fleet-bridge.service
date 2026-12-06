@@ -1,0 +1,17 @@
+[Unit]
+Description=OPL Fleet Bridge
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/opt/opl-fleet-bridge
+ExecStart=%h/.local/opt/opl-fleet-bridge/linux/opl-fleet-bridge
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=15
+UMask=0077
+
+[Install]
+WantedBy=default.target

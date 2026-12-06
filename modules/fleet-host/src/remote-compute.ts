@@ -1,0 +1,3035 @@
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { isIP } from 'node:net';
+import net from 'node:net';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { getCompanionConfigPath } from './gateway-env.ts';
+import {
+  resolveMcpApprovalPolicy,
+  resolveRemoteToolDestructiveHint,
+  type McpApprovalPolicy,
+} from './mcp-policy.ts';
+import { resolveExecutable } from './backends.ts';
+import { matrixBus } from './matrix-bus.ts';
+import { REMOTE_WORKER } from './remote-compute-worker.ts';
+import {
+  classifyTaskCategory,
+  extractWorkerMetricsTrailer,
+  inferAdvisoryPrefer,
+  WORKER_METRICS_TRAILER_PREFIX,
+  type WorkerResourceMetrics,
+} from './task-telemetry.ts';
+import {
+  readInflightRemoteJobs,
+  recordBridgeDispatchAndNotify,
+  recordBridgeLeaseConflictNotification,
+  registerInflightRemoteJob,
+  resolveOriginProvenance,
+  unregisterInflightRemoteJob,
+  writeFleetNodesToBridgeSnapshot,
+  type BridgeNodeSnapshot,
+} from './fleet-bridge-host.ts';
+
+type Fields = Record<string, unknown>;
+type Source = 'opl_fleet' | 'companion_config' | 'merged';
+type PowerKind = 'wol' | 'gcp_instance' | 'opl_fleet' | 'none';
+
+interface Host {
+  id: string;
+  source: Source;
+  isLocal: boolean;
+  metadata: Fields;
+  route: Fields;
+  power: Fields;
+  powerKind: PowerKind;
+  fleetSleep: boolean;
+  wakeTimeoutSec: number;
+  wakeScope: string;
+  roots?: string[];
+}
+
+interface WakeGuardRecord {
+  scope: string;
+  hostId: string;
+  powerKind: PowerKind;
+  startedAtMs: number;
+  bootWindowUntilMs: number;
+  inFlight: boolean;
+  settledOnline: boolean;
+}
+
+const activeWakes = new Map<string, WakeGuardRecord>();
+
+export function resetWakeGuardForTests() {
+  activeWakes.clear();
+}
+
+interface LeaseHandle {
+  node_id: string;
+  lease_id: string;
+  generation: number;
+  nonce: string;
+  owner_task: string;
+}
+
+interface HostSelectionInfo {
+  selected_by: 'opl_fleet' | 'registry_fallback' | 'explicit_host';
+  score: number;
+  selection_status: string;
+  woken: boolean;
+  wake_ms?: number;
+  auto_prefer_applied?: boolean;
+  effective_prefer?: string[];
+}
+
+interface RunStreamHooks {
+  onStdout?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+  stderrLimit?: number;
+}
+
+const HOST_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/i;
+const SSH_ALIAS = /^[a-z0-9][a-z0-9._-]{0,119}$/i;
+const MAX_OUTPUT = 262_144;
+const SSH_FLAGS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'ConnectionAttempts=1', '-T'];
+
+function object(value: unknown): Fields {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
+}
+
+function parseObject(json: string): Fields {
+  try {
+    return object(JSON.parse(json));
+  } catch {
+    return {};
+  }
+}
+
+function readObject(file: string): Fields {
+  try {
+    return parseObject(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function home(): string {
+  return process.env.OPL_USER_HOME || os.homedir();
+}
+
+function expandHome(file: string): string {
+  return file.startsWith('~/') ? path.join(home(), file.slice(2)) : file;
+}
+
+function string(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length && !value.includes('\0') ? value : undefined;
+}
+
+function strings(value: unknown): string[] | undefined {
+  return Array.isArray(value) && value.every((item) => string(item) !== undefined) ? value : undefined;
+}
+
+function fleetPaths() {
+  const configDir = path.join(home(), '.config', 'opl-flow');
+  const pointerRaw = process.env.OPL_FLEET_INSTANCE_POINTER || process.env.OPL_FLOW_INSTANCE_POINTER;
+  const routesRaw = process.env.OPL_FLEET_ROUTES_PATH || process.env.OPL_FLEET_ROUTES;
+  const stateRaw = process.env.OPL_FLEET_STATE_ROOT || process.env.OPL_FLEET_STATE_DIR;
+  const pointer = expandHome(pointerRaw || path.join(configDir, 'instance.json'));
+  const routes = expandHome(routesRaw || path.join(configDir, 'fleet', 'routes.json'));
+  const stateRoot = stateRaw ? expandHome(stateRaw) : undefined;
+  return { pointer, routes, stateRoot };
+}
+
+function loadRegistry() {
+  const { pointer, routes: routesPath } = fleetPaths();
+  const instance = string(readObject(pointer).path);
+  const nodes = instance ? object(readObject(path.join(expandHome(instance), 'fleet', 'nodes.json')).nodes) : {};
+  const routes = object(readObject(routesPath).routes);
+  const config = readObject(getCompanionConfigPath());
+  const overrides = object(config.remote_hosts);
+  const hosts = new Map<string, Host>();
+  for (const id of new Set([...Object.keys(nodes), ...Object.keys(overrides)])) {
+    if (!HOST_ID.test(id) || isIP(id)) continue;
+    const node = object(Object.hasOwn(nodes, id) ? nodes[id] : undefined);
+    const fleetRoute = object(Object.hasOwn(routes, id) ? routes[id] : undefined);
+    const override = object(Object.hasOwn(overrides, id) ? overrides[id] : undefined);
+    const fromFleet = node.approved === true;
+    const hasOverride = Object.keys(override).length > 0;
+    if (override.enabled === false ||
+        (Object.hasOwn(nodes, id) && !fromFleet) || (!fromFleet && !hasOverride)) continue;
+
+    const isLocal = node.local === true || fleetRoute.local === true || override.local === true;
+    const route = { ...(fromFleet ? fleetRoute : {}), ...override };
+    const power = object(override.power);
+    const fleetPower = object(fleetRoute.power_control);
+    const fleetSleep = !isLocal && fromFleet && Boolean(string(fleetPower.sleep_command));
+    const powerKind = isLocal ? 'none'
+      : power.kind === 'gcp_instance' ? 'gcp_instance'
+      : power.kind === 'none' ? 'none'
+      : fromFleet && fleetPower.kind === 'wol' ? 'wol'
+      : fromFleet && (fleetSleep || string(fleetPower.kind)) ? 'opl_fleet'
+      : 'none';
+    const rawWakeTimeout = fleetPower.wake_timeout_seconds;
+    const wakeTimeoutSec = typeof rawWakeTimeout === 'number'
+      && Number.isSafeInteger(rawWakeTimeout)
+      && rawWakeTimeout >= 10
+      && rawWakeTimeout <= 600
+      ? rawWakeTimeout
+      : powerKind === 'wol'
+        ? 90
+        : 60;
+    const roots = strings(override.allowed_remote_roots);
+    if (override.allowed_remote_roots !== undefined && !roots) continue;
+    hosts.set(id, {
+      id,
+      source: fromFleet ? (hasOverride ? 'merged' : 'opl_fleet') : 'companion_config',
+      isLocal,
+      metadata: { ...node, ...override, scheduling: { ...object(node.scheduling), ...object(override.scheduling) } },
+      route,
+      power,
+      powerKind,
+      fleetSleep,
+      wakeTimeoutSec,
+      wakeScope: routesPath,
+      roots,
+    });
+  }
+  return { hosts, blacklist: object(config.remote_compute).command_blacklist };
+}
+
+function hostSummary(host: Host) {
+  const { id, source, isLocal, metadata, powerKind } = host;
+  const scheduling = object(metadata.scheduling);
+  const rawPriority = metadata.priority ?? scheduling.priority;
+  const priority = typeof rawPriority === 'number' ? rawPriority : null;
+  return {
+    host_id: id,
+    source,
+    is_local: isLocal,
+    display_name: string(metadata.display_name) || id,
+    tier: string(metadata.tier) || (isLocal ? 'tier1_host' : powerKind === 'gcp_instance' ? 'tier3_cloud_spot' : 'tier2_fleet'),
+    availability_policy: string(metadata.availability_policy) ?? null,
+    labels: strings(metadata.labels) ?? [],
+    site: string(metadata.site ?? scheduling.site) ?? null,
+    network_tier: string(metadata.network_tier ?? scheduling.network_tier) ?? (isLocal ? 'lan' : null),
+    preferred_for: strings(metadata.preferred_for ?? scheduling.preferred_for) ?? [],
+    priority,
+    power_kind: powerKind,
+    sleep_configured: host.fleetSleep && (powerKind === 'wol' || powerKind === 'opl_fleet'),
+  };
+}
+
+interface ProcessResult {
+  code: number | null;
+  timedOut: boolean;
+  missing: boolean;
+  stdout: Buffer;
+  stderr: Buffer;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+}
+
+function commandEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    PATH: [process.env.PATH, path.join(home(), '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin']
+      .filter(Boolean).join(path.delimiter),
+  };
+}
+
+function run(
+  executable: string,
+  args: string[],
+  timeoutMs: number,
+  limit: number,
+  input?: Buffer,
+  env = commandEnv(),
+  cwd?: string,
+  hooks?: RunStreamHooks,
+): Promise<ProcessResult> {
+  return new Promise((resolve) => {
+    const child = spawn(executable, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    let timedOut = false;
+    let missing = false;
+    const capture = (stream: NodeJS.ReadableStream, maxBytes: number, onChunk?: (text: string) => void) => {
+      const chunks: Buffer[] = [];
+      let length = 0;
+      let truncated = false;
+      const decoder = onChunk ? new TextDecoder('utf-8', { ignoreBOM: true }) : null;
+      stream.on('data', (chunk: Buffer) => {
+        if (decoder && onChunk) {
+          const decoded = decoder.decode(chunk, { stream: true });
+          if (decoded) onChunk(decoded);
+        }
+        const remaining = maxBytes - length;
+        if (chunk.length > remaining) truncated = true;
+        if (remaining > 0) {
+          const part = chunk.subarray(0, remaining);
+          chunks.push(part);
+          length += part.length;
+        }
+      });
+      stream.once('end', () => {
+        if (decoder && onChunk) {
+          const tail = decoder.decode();
+          if (tail) onChunk(tail);
+        }
+      });
+      return { bytes: () => Buffer.concat(chunks, length), truncated: () => truncated };
+    };
+    const out = capture(child.stdout, limit, hooks?.onStdout);
+    const err = capture(child.stderr, hooks?.stderrLimit ?? limit, hooks?.onStderr);
+    child.once('error', () => { missing = true; });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        if (child.pid) process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        child.kill('SIGKILL');
+      }
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.stdin.destroy();
+    }, timeoutMs);
+    child.stdin.on('error', () => { /* command may exit before consuming stdin */ });
+    child.stdin.end(input);
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, timedOut, missing, stdout: out.bytes(), stderr: err.bytes(),
+        stdoutTruncated: out.truncated(), stderrTruncated: err.truncated() });
+    });
+  });
+}
+
+function tcpProbe(address: string, port: number, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.createConnection({ host: address, port });
+    const finish = (online: boolean) => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(online);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+}
+
+function sshAlias(value: unknown): string | undefined {
+  const alias = string(value);
+  return alias && SSH_ALIAS.test(alias) ? alias : undefined;
+}
+
+async function selectRoute(host: Host, timeoutMs = 1000) {
+  const defaultAlias = sshAlias(host.route.ssh);
+  const lanAlias = sshAlias(host.route.lan_ssh) || defaultAlias;
+  const address = string(host.route.lan_host);
+  const port = host.route.lan_probe_port ?? object(host.route.power_control).lan_probe_port;
+  const probePort = typeof port === 'number' && Number.isInteger(port) && port > 0 && port <= 65535 ? port : 22;
+  if (address && lanAlias && await tcpProbe(address, probePort, timeoutMs)) {
+    return { alias: lanAlias, channel: 'lan' as const };
+  }
+  return { alias: defaultAlias, channel: defaultAlias ? 'tailscale_or_ssh' as const : null };
+}
+
+function ssh(alias: string, command: string, timeoutMs: number, limit: number, input?: Buffer, hooks?: RunStreamHooks) {
+  return run('ssh', [...SSH_FLAGS, alias, command], timeoutMs, limit, input, commandEnv(), undefined, hooks);
+}
+
+async function probeSsh(host: Host, budgetMs = 5000) {
+  if (host.isLocal) {
+    return { online: true, channel: 'local' as const };
+  }
+  const deadline = Date.now() + budgetMs;
+  const route = await selectRoute(host, Math.min(1000, budgetMs));
+  const remaining = deadline - Date.now();
+  const online = route.alias && remaining > 0 ? (await ssh(route.alias, 'true', remaining, 1024)).code === 0 : false;
+  return { online, channel: route.channel };
+}
+
+async function readTailscale() {
+  const result = await run('tailscale', ['status', '--json'], 3000, 2 * 1024 * 1024);
+  if (result.code !== 0 || result.stdoutTruncated) return null;
+  const payload = parseObject(result.stdout.toString());
+  return Object.keys(payload).length ? [payload.Self, ...Object.values(object(payload.Peer))].map(object) : null;
+}
+
+function tailscaleOnline(host: Host, peers: Fields[] | null): boolean | null {
+  const name = string(host.route.tailscale_host)?.toLowerCase().replace(/\.$/, '');
+  if (!name || !peers) return null;
+  return peers.some((peer) => peer.Online === true && [peer.HostName, peer.DNSName]
+    .some((value) => string(value)?.toLowerCase().replace(/\.$/, '') === name));
+}
+
+export function remoteHostCounts() {
+  const hosts = [...loadRegistry().hosts.values()];
+  return {
+    fleet: hosts.filter((host) => host.source !== 'companion_config').length,
+    config: hosts.filter((host) => host.source !== 'opl_fleet').length,
+    merged: hosts.filter((host) => host.source === 'merged').length,
+  };
+}
+
+export async function executeRemoteComputeTool(name: string, rawArgs: unknown = {}): Promise<unknown> {
+  const args = object(rawArgs);
+  const { hosts, blacklist } = loadRegistry();
+  if (name === 'list_remote_hosts') {
+    const entries = [...hosts.values()].sort((a, b) => a.id.localeCompare(b.id));
+    if (args.probe !== true) return { hosts: entries.map(hostSummary) };
+    const peers = await readTailscale();
+    return { hosts: await Promise.all(entries.map(async (host) => ({
+      ...hostSummary(host), ...await probeSsh(host), tailscale_online: tailscaleOnline(host, peers),
+    }))) };
+  }
+  if (name === 'select_remote_host') {
+    return selectRemoteHost(hosts, args);
+  }
+  if (name === 'discover_fleet_nodes') {
+    return executeFleetDiscoverTool(args);
+  }
+  if (name === 'fleet_dispatch_analytics') {
+    return executeFleetAnalyticsTool(args);
+  }
+  const execRuntime: ExecRuntime = name === 'remote_exec' ? parseExecRuntime(args.runtime) : 'wsl';
+  const allowAuto = name === 'remote_exec' || name === 'remote_job_start' || name === 'remote_repo_run';
+  const targetLookupArgs: Fields =
+    name === 'remote_exec' && execRuntime === 'windows' && args.host === 'auto'
+      ? {
+          ...args,
+          requires: Array.from(
+            new Set([
+              ...(args.requires === undefined ? [] : stringList(args.requires, 'requires')),
+              'windows',
+              'wsl',
+            ]),
+          ),
+        }
+      : args;
+  const { host, selection } = await resolveTargetHost(hosts, targetLookupArgs, allowAuto);
+  if (name === 'remote_host_power') return hostPower(host, args, hosts);
+
+  const cwd = optionalString(args.cwd, 'cwd');
+  const requires = targetLookupArgs.requires === undefined ? [] : stringList(targetLookupArgs.requires, 'requires');
+  const explicitPrefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
+  const prefer = explicitPrefer.length ? explicitPrefer : (selection?.effective_prefer ?? []);
+  const autoPreferApplied = explicitPrefer.length === 0 && Boolean(selection?.auto_prefer_applied);
+  const hostSecrets = hostPrivateSecrets(host);
+
+  if (name === 'remote_exec') {
+    if (execRuntime === 'windows' && !hostSupportsWindowsRuntime(host)) {
+      throw new Error(`目标主机 ${host.id} 不支持 runtime="windows"（需具备 windows / wsl 双轨能力）。`);
+    }
+    const argv = commandArguments(args, blacklist, true, execRuntime);
+    const isWinDriveCwd = execRuntime === 'windows' && cwd !== undefined && /^[A-Za-z]:[\\/]/.test(cwd);
+    if (isWinDriveCwd) {
+      if (cwd.includes('..')) {
+        throw new Error('Windows cwd 不允许包含 .. 路径段。');
+      }
+      if (host.roots !== undefined) {
+        throw new Error('该主机配置了 allowed_remote_roots，runtime="windows" 请使用受控 WSL 路径或省略 cwd。');
+      }
+    }
+    const workerCwd = isWinDriveCwd ? undefined : cwd;
+    const encodedCommand =
+      execRuntime === 'windows'
+        ? buildWindowsPowerShellEncodedCommand(
+            args,
+            argv,
+            isWinDriveCwd ? cwd : undefined,
+            cwd === undefined && host.roots === undefined,
+          )
+        : undefined;
+    const timeout = integer(args.timeout_sec, 30, 1, 600, 'timeout_sec');
+    const limit = integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
+    const rawSummary = redactRouteText(host, summarizeCommand(args));
+    const summary = execRuntime === 'windows' ? `[win] ${rawSummary}` : rawSummary;
+    const taskCategory = classifyTaskCategory(rawSummary, { argv, cwd, prefer, requires });
+    const leaseSetup = await maybeAcquireLease(
+      host,
+      args,
+      Math.max(300, timeout + 120),
+      execRuntime === 'windows' ? 'rc-win-exec' : 'rc-exec',
+    );
+    let leaseReleased: boolean | undefined;
+    const startedAt = new Date().toISOString();
+    const execRunId = 'rc-exec-' + randomBytes(6).toString('hex');
+    const prov = resolveOriginProvenance(args);
+    const trimmedCmd = rawSummary.trim();
+    const isQuickProbe =
+      execRuntime !== 'windows' &&
+      (trimmedCmd === 'true' || trimmedCmd === 'pwd' || trimmedCmd === 'hostname' || trimmedCmd === 'uname -a' ||
+        (trimmedCmd.startsWith('printf ') && /(-ok|job-done|probe|ping)/.test(trimmedCmd)));
+    if (!isQuickProbe) {
+      matrixBus.startPane(
+        {
+          paneId: execRunId,
+          executedOn: host.id,
+          routeChannel: host.isLocal ? 'local' : 'ssh',
+          originCarrier: prov.originCarrier,
+          originContext: prov.originContext || (cwd ? cwdBasename(cwd) : null),
+          taskCategory,
+          commandSummary: summary,
+          startedAt,
+          woken: selection?.woken === true,
+        },
+        hostSecrets,
+      );
+      registerInflightRemoteJob({
+        job_id: execRunId,
+        run_id: execRunId,
+        kind: 'exec',
+        host_id: host.id,
+        started_at: startedAt,
+        summary,
+        cwd,
+        origin_node: prov.originNode,
+        origin_carrier: prov.originCarrier,
+        origin_context: prov.originContext ?? undefined,
+        route_channel: host.isLocal ? 'local' : null,
+        woken: selection?.woken === true,
+      });
+      recordBridgeDispatchAndNotify(
+        {
+          run_id: execRunId,
+          origin_node: prov.originNode,
+          origin_carrier: prov.originCarrier,
+          origin_context: prov.originContext || (cwd ? cwdBasename(cwd) : null),
+          executed_on: host.id,
+          route_channel: host.isLocal ? 'local' : null,
+          command_summary: summary,
+          status: 'started',
+          started_at: startedAt,
+          finished_at: startedAt,
+          duration_ms: 0,
+          exit_code: null,
+          woken: selection?.woken === true,
+          fallback: false,
+        },
+        { isBackgroundOrRepoJob: false },
+      );
+    }
+    let recordedTerminal = false;
+    let stderrHold = '';
+    const streamHooks: RunStreamHooks = {
+      stderrLimit: limit + 4096,
+      ...(isQuickProbe
+        ? {}
+        : {
+            onStdout: (chunk) => matrixBus.appendChunk(execRunId, 'stdout', chunk, hostSecrets),
+            onStderr: (chunk) => {
+              stderrHold += chunk;
+              const markerIdx = stderrHold.indexOf(WORKER_METRICS_TRAILER_PREFIX);
+              if (markerIdx !== -1) {
+                const before = stderrHold.slice(0, markerIdx);
+                if (before) matrixBus.appendChunk(execRunId, 'stderr', before, hostSecrets);
+                stderrHold = '';
+                return;
+              }
+              const nlIdx = stderrHold.lastIndexOf('\n');
+              if (nlIdx !== -1) {
+                const emitPart = stderrHold.slice(0, nlIdx + 1);
+                stderrHold = stderrHold.slice(nlIdx + 1);
+                if (emitPart) matrixBus.appendChunk(execRunId, 'stderr', emitPart, hostSecrets);
+              }
+            },
+          }),
+    };
+    try {
+      const { result, channel } = await runWorker(
+        host,
+        'exec',
+        {
+          argv,
+          cwd: workerCwd,
+          timeout,
+          emit_metrics: true,
+          ...(execRuntime === 'windows' ? { runtime: 'windows', encoded_command: encodedCommand } : {}),
+        },
+        timeout * 1000 + 500,
+        limit,
+        undefined,
+        streamHooks,
+      );
+      if (!isQuickProbe && stderrHold && !stderrHold.includes(WORKER_METRICS_TRAILER_PREFIX)) {
+        matrixBus.appendChunk(execRunId, 'stderr', stderrHold, hostSecrets);
+      }
+      const rawFullStderr = result.stderr.toString('utf8');
+      const { cleanStderr: strippedStderrStr, metrics } = extractWorkerMetricsTrailer(rawFullStderr);
+      const strippedStderrBuf = Buffer.from(strippedStderrStr, 'utf8');
+      const stderrTruncated = strippedStderrBuf.length > limit;
+      const boundedStderrBuf = stderrTruncated ? strippedStderrBuf.subarray(0, limit) : strippedStderrBuf;
+
+      const finishedAt = new Date().toISOString();
+      const timedOut = result.timedOut || result.code === 124;
+      const finalStatus = timedOut ? 'timed_out' : result.code === 0 ? 'completed' : 'failed';
+      if (!isQuickProbe) {
+        unregisterInflightRemoteJob(execRunId);
+        matrixBus.completePane({
+          paneId: execRunId,
+          status: finalStatus,
+          exitCode: result.code,
+          finishedAt,
+          peakRssMb: metrics.peak_rss_mb ?? null,
+        });
+      }
+      recordedTerminal = true;
+      await recordFleetRunHistory(host, {
+        runId: execRunId,
+        status: finalStatus,
+        summary,
+        cwd,
+        exitCode: result.code,
+        timedOut,
+        startedAt,
+        finishedAt,
+        dispatchId: leaseSetup.lease?.lease_id,
+        score: selection?.score,
+        requires,
+        prefer,
+        autoPreferApplied,
+        taskCategory,
+        originNode: prov.originNode,
+        originCarrier: prov.originCarrier,
+        originContext: prov.originContext ?? undefined,
+        routeChannel: channel,
+        woken: selection?.woken === true,
+        wakeMs: selection?.wake_ms,
+        metrics,
+        isBackgroundOrRepoJob: false,
+      });
+      return {
+        host_id: host.id, channel, exit_code: result.code,
+        ...(args.runtime !== undefined || execRuntime === 'windows' ? { runtime: execRuntime } : {}),
+        timed_out: timedOut,
+        stdout: redactRouteText(host, textOutput(result.stdout, result.stdoutTruncated)),
+        stderr: result.code === 255 ? transportDiagnostic(host, boundedStderrBuf)
+          : redactRouteText(host, textOutput(boundedStderrBuf, stderrTruncated)),
+        stdout_truncated: result.stdoutTruncated, stderr_truncated: stderrTruncated,
+        ...(selection ? { selection } : {}),
+        ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
+        ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
+        ...(leaseSetup.lease ? { lease_released: leaseReleased = await releaseFleetLease(leaseSetup.lease) } : {}),
+      };
+    } finally {
+      if (!isQuickProbe && !recordedTerminal) {
+        unregisterInflightRemoteJob(execRunId);
+        const failAt = new Date().toISOString();
+        matrixBus.completePane({ paneId: execRunId, status: 'failed', exitCode: 1, finishedAt: failAt });
+        recordBridgeDispatchAndNotify(
+          {
+            run_id: execRunId,
+            origin_node: prov.originNode,
+            origin_carrier: prov.originCarrier,
+            origin_context: prov.originContext || (cwd ? cwdBasename(cwd) : null),
+            executed_on: host.id,
+            route_channel: host.isLocal ? 'local' : null,
+            command_summary: summary,
+            status: 'failed',
+            started_at: startedAt,
+            finished_at: failAt,
+            duration_ms: Math.max(0, Date.parse(failAt) - Date.parse(startedAt)) || 0,
+            exit_code: 1,
+            woken: selection?.woken === true,
+            fallback: false,
+          },
+          { isBackgroundOrRepoJob: false },
+        );
+      }
+      if (leaseSetup.lease && leaseReleased === undefined) {
+        await releaseFleetLease(leaseSetup.lease);
+      }
+    }
+  }
+  if (name === 'remote_job_start') {
+    const argv = commandArguments(args, blacklist, false);
+    const id = Date.now() + '-' + randomBytes(8).toString('hex');
+    const startedAt = new Date().toISOString();
+    const summary = redactRouteText(host, summarizeCommand(args));
+    const taskCategory = classifyTaskCategory(summary, { argv, cwd, prefer, requires });
+    const leaseSetup = await maybeAcquireLease(host, args, 3600, 'rc-job-' + id, Boolean(selection));
+    let response: Fields;
+    try {
+      response = await workerJson(host, 'start', {
+        id, argv, cwd, started_at: startedAt, summary,
+        ...(leaseSetup.lease ? { lease: leaseSetup.lease } : {}),
+      });
+    } catch (err) {
+      if (leaseSetup.lease) await releaseFleetLease(leaseSetup.lease);
+      throw err;
+    }
+    const prov = resolveOriginProvenance(args);
+    matrixBus.startPane(
+      {
+        paneId: 'rc-job-' + id,
+        executedOn: host.id,
+        routeChannel: host.isLocal ? 'local' : 'job',
+        originCarrier: prov.originCarrier,
+        originContext: prov.originContext || (cwd ? path.basename(cwd) : null),
+        taskCategory,
+        commandSummary: summary,
+        startedAt,
+        woken: selection?.woken === true,
+      },
+      hostSecrets,
+    );
+    trackMatrixBackgroundJob(id, host.id);
+    registerInflightRemoteJob({
+      job_id: id,
+      host_id: host.id,
+      started_at: startedAt,
+      summary,
+      cwd,
+      origin_carrier: prov.originCarrier,
+      origin_context: prov.originContext ?? undefined,
+      woken: selection?.woken === true,
+    });
+    await recordFleetRunHistory(host, {
+      runId: 'rc-job-' + id,
+      status: 'started',
+      summary,
+      cwd,
+      exitCode: null,
+      timedOut: false,
+      startedAt,
+      finishedAt: startedAt,
+      dispatchId: leaseSetup.lease?.lease_id,
+      score: selection?.score,
+      requires,
+      prefer,
+      autoPreferApplied,
+      taskCategory,
+      originNode: prov.originNode,
+      originCarrier: prov.originCarrier,
+      originContext: prov.originContext ?? undefined,
+      woken: selection?.woken === true,
+      wakeMs: selection?.wake_ms,
+      isBackgroundOrRepoJob: true,
+    });
+    return {
+      ...response,
+      host_id: host.id,
+      ...(selection ? { selection } : {}),
+      ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
+      ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
+    };
+  }
+  if (name === 'remote_repo_run') {
+    return executeRepoRun(host, args, blacklist, selection);
+  }
+  if (name === 'remote_job_list') {
+    return workerJson(host, 'list', { limit: integer(args.limit, 20, 1, 100, 'limit') });
+  }
+  if (name === 'remote_job_status' || name === 'remote_job_kill') {
+    const id = string(args.job_id);
+    if (!id || !/^[0-9]{13}-[0-9a-f]{16}$/.test(id)) throw new Error('job_id 格式无效。');
+    const rawResponse = name === 'remote_job_kill'
+      ? await workerJson(host, 'kill', { id })
+      : await workerJson(host, 'status', {
+          id,
+          tail: integer(args.tail_bytes, 16384, 1, MAX_OUTPUT, 'tail_bytes'),
+          offset: args.offset === undefined ? undefined : integer(args.offset, 0, 0, Number.MAX_SAFE_INTEGER, 'offset'),
+        });
+    return finalizeJobTerminalResponse(host, id, rawResponse);
+  }
+  if (name === 'remote_read_file') {
+    const file = requiredString(args.path, 'path');
+    const max = integer(args.max_bytes, 65536, 1, MAX_OUTPUT, 'max_bytes');
+    const { result } = await runWorker(host, 'read', { path: file, max }, 30_000, max + 1);
+    checkWorkerResult(host, result);
+    if (result.stdout.includes(0)) throw new Error('文件含二进制 NUL 字节。');
+    const truncated = result.stdoutTruncated || result.stdout.length > max;
+    const bytes = result.stdout.subarray(0, max);
+    let content: string;
+    try {
+      content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes, { stream: truncated });
+    } catch {
+      throw new Error('文件包含无效 UTF-8 数据。');
+    }
+    return { content, bytes_read: bytes.length, truncated };
+  }
+  if (name === 'remote_write_file') {
+    const file = requiredString(args.path, 'path');
+    if (typeof args.content !== 'string') throw new Error('content 必须是字符串。');
+    const input = Buffer.from(args.content);
+    if (args.append !== undefined && typeof args.append !== 'boolean') throw new Error('append 必须是布尔值。');
+    const mode = optionalString(args.mode, 'mode');
+    if (mode && !/^0?[0-7]{3}$/.test(mode)) throw new Error('mode 必须是八进制权限，如 0644。');
+    const { result } = await runWorker(host, 'write', {
+      path: file, append: args.append === true, mode: mode ? Number.parseInt(mode, 8) : undefined,
+    }, 30_000, 1024, input);
+    checkWorkerResult(host, result);
+    return { written: true, bytes_written: input.length, append: args.append === true };
+  }
+  throw new Error('未知的 Remote Compute 工具。');
+}
+
+function requiredString(value: unknown, name: string): string {
+  const result = string(value);
+  if (!result) throw new Error(name + ' 必须是非空字符串且不能包含 NUL。');
+  return result;
+}
+
+function optionalString(value: unknown, name: string): string | undefined {
+  return value === undefined ? undefined : requiredString(value, name);
+}
+
+function integer(value: unknown, fallback: number, min: number, max: number, name: string): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(name + ' 必须是 ' + min + ' 到 ' + max + ' 之间的整数。');
+  }
+  return value;
+}
+
+type ExecRuntime = 'wsl' | 'windows';
+
+function parseExecRuntime(value: unknown): ExecRuntime {
+  if (value === undefined) return 'wsl';
+  if (value === 'wsl' || value === 'windows') return value;
+  throw new Error('runtime 必须是 "wsl" 或 "windows"。');
+}
+
+function hostSupportsWindowsRuntime(host: Host): boolean {
+  if (host.metadata.windows_wsl_interop === true) return true;
+  const labelSet = new Set(hostSummary(host).labels.map((item) => item.toLowerCase()));
+  return labelSet.has('windows') && labelSet.has('wsl');
+}
+
+function cwdBasename(value: string): string {
+  return path.win32.basename(value) || value;
+}
+
+function psSingleQuote(value: string): string {
+  return "'" + value.replaceAll("'", "''") + "'";
+}
+
+function buildWindowsPowerShellEncodedCommand(
+  args: Fields,
+  argv: string[],
+  winDriveCwd?: string,
+  defaultUserProfileCwd = false,
+): string {
+  const lines: string[] = [
+    "$ProgressPreference = 'SilentlyContinue'",
+    '[Console]::InputEncoding = [System.Text.Encoding]::UTF8',
+    '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+    '$OutputEncoding = [System.Text.Encoding]::UTF8',
+  ];
+  if (winDriveCwd !== undefined) {
+    lines.push(
+      `try { Set-Location -LiteralPath ${psSingleQuote(winDriveCwd)} -ErrorAction Stop } catch { [Console]::Error.WriteLine($_); exit 125 }`,
+    );
+  } else if (defaultUserProfileCwd) {
+    lines.push(
+      'if ($env:USERPROFILE -and (Test-Path -LiteralPath $env:USERPROFILE)) { Set-Location -LiteralPath $env:USERPROFILE }',
+    );
+  }
+  if (args.command !== undefined) {
+    const scriptBody = requiredString(args.command, 'command');
+    lines.push(
+      '$global:LASTEXITCODE = 0',
+      'try {',
+      scriptBody,
+      '  if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+      '} catch {',
+      '  [Console]::Error.WriteLine($_)',
+      '  exit 1',
+      '}',
+    );
+  } else {
+    const quotedInvocation = argv.map(psSingleQuote).join(' ');
+    lines.push(
+      '$global:LASTEXITCODE = 0',
+      'try {',
+      `  & ${quotedInvocation}`,
+      '  if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }',
+      '  if (-not $?) { exit 1 }',
+      '  exit 0',
+      '} catch {',
+      '  [Console]::Error.WriteLine($_)',
+      '  exit 127',
+      '}',
+    );
+  }
+  const encoded = Buffer.from(lines.join('\n'), 'utf16le').toString('base64');
+  if (encoded.length > 65_536) {
+    throw new Error('远端 Windows PowerShell 编码命令过长。');
+  }
+  return encoded;
+}
+
+function commandArguments(
+  args: Fields,
+  blacklist: unknown,
+  allowArgv: boolean,
+  runtime: ExecRuntime = 'wsl',
+): string[] {
+  const shell = args.command !== undefined;
+  if (shell === (args.argv !== undefined) || (!shell && !allowArgv)) {
+    throw new Error(allowArgv ? '请提供 command 或 argv，两者选一。' : '请提供 command。');
+  }
+  let argv: string[];
+  if (shell) {
+    const cmdText = requiredString(args.command, 'command');
+    argv = runtime === 'windows' ? ['powershell.exe', '-Command', cmdText] : ['bash', '-lc', cmdText];
+  } else {
+    const value = args.argv;
+    if (!Array.isArray(value) || !string(value[0]) ||
+        !value.every((part) => typeof part === 'string' && !part.includes('\0'))) {
+      throw new Error('argv 必须是非空字符串数组，参数不能包含 NUL。');
+    }
+    argv = value;
+  }
+  const original = shell ? argv[2] : argv.join(' ');
+  if (Buffer.byteLength(JSON.stringify(argv)) > 32 * 1024) throw new Error('远端命令参数过长。');
+  // Catch direct, high-impact operations. Remote OS permissions are the execution boundary.
+  const command = original.replace(/\\\r?\n/g, '').replace(/['"\\]/g, '').replace(/\r/g, ' ');
+  const winCommand = original.replace(/`\r?\n/g, '').replace(/[`'"]/g, '').replace(/\r/g, ' ');
+  const sensitive = /(?:^|[\s\/=])(?:authorized_keys2?|sshd_config(?:\.d)?)(?:$|[\s\/;&|<>])/i;
+  const writer = /[>]|(?:^|[\s\/;|&])(?:tee|cp|mv|install|rm|truncate|sed|chmod|chown|chattr|unlink|ln|touch|dd|python[0-9.]*|perl|ruby|node)(?:\s|$)/i;
+  const disk = /(?:^|[\s\/;|&()])(?:mkfs(?:\.[\w.-]+)?|mke2fs|newfs(?:_[\w]+)?|diskutil\s+(?:erase\w*|partitionDisk)|wipefs|blkdiscard|shred)(?=\s|$)/i;
+  const rootMutation = /(?:^|[\s\/;|&()])(?:rm|chmod|chown|chgrp|rsync)\s+[^;&|\n]*?(?<=\s)(?:\/+(?:\.{1,2}\/+)*[.*?]*|\/+(?:etc|usr|bin|sbin|boot|System|Library)(?:\/[*?]*)?)(?=$|[\s;&|)])/i;
+  const rawDisk = /\bof\s*=\s*\/dev\/(?!null\b|zero\b|stdout\b|stderr\b|fd\/)[^\s;&|]+|>\s*\/dev\/(?:r?disk|sd|vd|nvme|mmcblk|mapper\/)/i;
+  const forkBomb = /(?:^|[;\s])(?:function\s+)?([:\w]+)\s*\(\s*\)\s*\{\s*\1\s*\|\s*\1\s*&/;
+  const systemRoot = /^(?:\/+|\/+(?:etc|usr|bin|sbin|boot|System|Library)\/*)$/i;
+  const winDisk = /(?:^|[\s;|&({])(?:format-volume|clear-disk|initialize-disk|format\.com|diskpart(?:\.exe)?|bcdedit(?:\.exe)?\s+\/delete\w*|wbadmin(?:\.exe)?\s+delete|vssadmin(?:\.exe)?\s+delete\s+shadows)(?=\s|$)|(?:^|[\s;|&({])format(?:\.com)?\s+[a-z]:/i;
+  const winRootMutation = /(?:^|[\s;|&({])(?:remove-item|ri|rm|rmdir|rd|del|erase|takeown|icacls)\b[^;&|\n]*?(?<=\s)(?:[a-z]:[\\/](?:[*?]+)?|[a-z]:[\\/](?:windows|program\s+files(?:\s*\(x86\))?|system\s+volume\s+information)(?:[\\/][*?]*|[\\/]system32(?:[\\/][*?]*)?)?)(?=$|[\s;&|)])/i;
+  const winRegMutation = /(?:^|[\s;|&({])reg(?:\.exe)?\s+delete\s+hklm\\(?:system|sam|security|software\\microsoft\\windows\s*nt)\b|(?:^|[\s;|&({])(?:remove-item|ri|rm|del)\b[^;&|\n]*?(?<=\s)hklm:[\\/](?:system|sam|security)\b/i;
+  const winRawDisk = /\\\\\.\\physicaldrive\d+/i;
+  const winSensitive = /(?:administrators_authorized_keys|programdata[\\/]ssh[\\/]sshd_config)/i;
+  const winWriter = /[>]|(?:^|[\s;|&({])(?:set-content|add-content|out-file|copy-item|move-item|new-item|remove-item|icacls|takeown|tee-object|sc|ac|ni|cp|mv|rm|del|copy|move)(?:\s|$)/i;
+  const direct = argv[0].split(/[\\/]/).at(-1)?.toLowerCase();
+  if (disk.test(command) || rootMutation.test(command) || rawDisk.test(command) || forkBomb.test(command) ||
+      winDisk.test(winCommand) || winRootMutation.test(winCommand) || winRegMutation.test(winCommand) || winRawDisk.test(winCommand) ||
+      (sensitive.test(command) && writer.test(command)) ||
+      (winSensitive.test(winCommand) && (writer.test(command) || winWriter.test(winCommand))) ||
+      (!shell && direct && ['rm', 'chmod', 'chown', 'chgrp'].includes(direct) &&
+        argv.slice(1).some((arg) => systemRoot.test(path.posix.normalize(arg))))) {
+    throw new Error('远程命令触发内置高危操作拦截。');
+  }
+  if (blacklist !== undefined) {
+    const patterns = strings(blacklist);
+    if (!patterns) throw new Error('remote_compute.command_blacklist 必须是正则字符串数组。');
+    let blocked: boolean;
+    try {
+      blocked = patterns.map((pattern) => new RegExp(pattern, 'u')).some((pattern) => pattern.test(original));
+    } catch {
+      throw new Error('remote_compute.command_blacklist 含无效正则。');
+    }
+    if (blocked) throw new Error('远程命令触发自定义黑名单。');
+  }
+  return argv;
+}
+
+function quote(value: string): string {
+  return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+function textOutput(value: Buffer, truncated: boolean): string {
+  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(value, { stream: truncated });
+}
+
+function hostPrivateSecrets(host: Host): string[] {
+  const power = object(host.route.power_control);
+  return [power.mac, power.broadcast, host.route.lan_host, host.route.tailscale_host, host.route.ssh, host.route.lan_ssh]
+    .map(string)
+    .filter((entry): entry is string => !!entry && (entry === power.mac || isIP(entry) !== 0));
+}
+
+function redactRouteText(host: Host, value: string): string {
+  for (const secret of hostPrivateSecrets(host)) value = value.replaceAll(secret, '[redacted]');
+  return value;
+}
+
+function localPythonExecutable(): string {
+  for (const candidate of ['/opt/homebrew/bin/python3', '/usr/bin/python3']) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // try next python3 candidate
+    }
+  }
+  return resolveExecutable('OPL_LOCAL_PYTHON_BIN', 'python3') || 'python3';
+}
+
+async function runWorker(
+  host: Host,
+  action: string,
+  fields: Fields,
+  timeoutMs: number,
+  limit: number,
+  input?: Buffer,
+  hooks?: RunStreamHooks,
+) {
+  const options = JSON.stringify({ ...fields, roots: host.roots });
+  if (host.isLocal) {
+    const args = ['-c', REMOTE_WORKER, action, options];
+    if (action === 'start' || (action === 'repo_run' && fields.mode === 'job')) args.push(REMOTE_WORKER);
+    const localHome = home();
+    const result = await run(
+      localPythonExecutable(),
+      args,
+      timeoutMs,
+      limit,
+      input,
+      { ...commandEnv(), HOME: localHome },
+      localHome,
+      hooks,
+    );
+    if (result.missing) throw new Error('宿主机无法启动 python3。');
+    return { result, channel: 'local' as const };
+  }
+  const route = await selectRoute(host);
+  if (!route.alias) throw new Error('该主机没有可用的 SSH 路由。');
+  const script = ['python3', '-c', quote(REMOTE_WORKER), quote(action), quote(options)];
+  if (action === 'start' || (action === 'repo_run' && fields.mode === 'job')) script.push(quote(REMOTE_WORKER));
+  const command = script.join(' ');
+  if (Buffer.byteLength(command) > 120_000) throw new Error('编码后的远端参数过长。');
+  const result = await ssh(route.alias, command, timeoutMs, limit, input, hooks);
+  if (result.missing) throw new Error('宿主机无法启动 ssh。');
+  return { result, channel: route.channel };
+}
+
+function transportDiagnostic(host: Host, stderr: Buffer): string {
+  const message = redactRouteText(host, stderr.toString().trim());
+  if (message.startsWith('ssh:') || message.includes('host key') || message.includes('Permission denied (')) {
+    return 'SSH 连接失败，请核对主机状态、信任记录和非交互认证。';
+  }
+  return message
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '[redacted]')
+    .replace(/\b(?:[a-f0-9]{2}[:-]){5}[a-f0-9]{2}\b/gi, '[redacted]')
+    .replace(/[a-f0-9:]*::[a-f0-9:]*|\b(?:[a-f0-9]{1,4}:){3,7}[a-f0-9]{1,4}\b/gi, (value) => isIP(value) ? '[redacted]' : value);
+}
+
+function checkWorkerResult(host: Host, result: ProcessResult): void {
+  if (result.timedOut) throw new Error('远端操作超时，请先核对结果。');
+  if (result.code !== 0) {
+    throw new Error(transportDiagnostic(host, result.stderr) || '远端操作失败（退出码 ' + result.code + '）。');
+  }
+}
+
+async function workerJson(
+  host: Host,
+  action: string,
+  fields: Fields,
+  timeoutMs = 30_000,
+  onLiveChunk?: (chunk: string) => void,
+) {
+  // JSON escapes can take up to six bytes per log byte, for each of two streams.
+  const limit = action === 'status'
+    ? Number(fields.tail) * 12 + 4096
+    : action === 'repo_run' && fields.mode === 'sync'
+      ? Number(fields.max_output_bytes || 32768) * 12 + 8192
+      : 32_768;
+  let liveBuf = '';
+  const hooks: RunStreamHooks | undefined = onLiveChunk
+    ? {
+        stderrLimit: Math.max(limit, 131_072),
+        onStderr: (chunk) => {
+          liveBuf += chunk;
+          let nl: number;
+          while ((nl = liveBuf.indexOf('\n')) !== -1) {
+            const line = liveBuf.slice(0, nl + 1);
+            liveBuf = liveBuf.slice(nl + 1);
+            if (line.startsWith('__OPL_LIVE__:')) {
+              onLiveChunk(line.slice('__OPL_LIVE__:'.length));
+            }
+          }
+        },
+      }
+    : undefined;
+  const { result } = await runWorker(host, action, fields, timeoutMs, limit, undefined, hooks);
+  if (onLiveChunk && liveBuf.startsWith('__OPL_LIVE__:')) {
+    onLiveChunk(liveBuf.slice('__OPL_LIVE__:'.length));
+  }
+  const cleanedStderr = onLiveChunk
+    ? Buffer.from(
+        result.stderr
+          .toString('utf8')
+          .split('\n')
+          .filter((ln) => !ln.startsWith('__OPL_LIVE__:'))
+          .join('\n'),
+        'utf8',
+      )
+    : result.stderr;
+  checkWorkerResult(host, { ...result, stderr: cleanedStderr });
+  const value = parseObject(result.stdout.toString());
+  if (result.stdoutTruncated || !Object.keys(value).length) throw new Error('远端任务响应无效。');
+  for (const field of ['output', 'stdout', 'stderr']) {
+    if (typeof value[field] === 'string') value[field] = redactRouteText(host, value[field]);
+  }
+  return value;
+}
+
+async function gcloud(host: Host, action: string, timeoutMs: number) {
+  const { project, zone, instance } = host.power;
+  if (![project, zone, instance].every((value) => typeof value === 'string' && /^[a-z0-9][a-z0-9:._-]{0,127}$/i.test(value))) {
+    throw new Error('GCP 电源配置缺少有效的 project、zone 或 instance。');
+  }
+  const env = commandEnv();
+  if (fs.existsSync('/opt/homebrew/bin/python3')) env.CLOUDSDK_PYTHON = '/opt/homebrew/bin/python3';
+  const flags = action === 'describe' ? ['--format=value(status)'] : ['--quiet', ...(action === 'start' ? ['--async'] : [])];
+  return run('gcloud', ['compute', 'instances', action, String(instance),
+    '--project', String(project), '--zone', String(zone), ...flags], timeoutMs, 4096, undefined, env);
+}
+
+function fleetExecutable(): string | undefined {
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const explicit = string(process.env.OPL_FLEET_BIN);
+  const candidates = [
+    ...(explicit ? [expandHome(explicit)] : []),
+    path.join(home(), '.local/bin/opl-fleet'),
+    ...pathDirs.map((dir) => path.join(dir, 'opl-fleet')),
+  ];
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // ignore missing/non-executable candidates
+    }
+  }
+  return undefined;
+}
+
+function summarizeCommand(args: Fields): string {
+  const raw = typeof args.command === 'string'
+    ? args.command
+    : Array.isArray(args.argv)
+      ? args.argv.join(' ')
+      : '';
+  const redacted = raw
+    .replace(/(\s(?:--token|--api-key|--apikey|--password|--pass|--secret|--auth|--bearer|-t|-p)\s+)(\S+)/gi, '$1***')
+    .replace(/(\b[A-Za-z0-9_.-]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|AUTH|BEARER)[A-Za-z0-9_.-]*=)(\S+)/gi, '$1***')
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16})\b/g, '***')
+    .trim();
+  return redacted.length > 160 ? redacted.slice(0, 159) + '…' : redacted;
+}
+
+async function recordFleetRunHistory(host: Host, entry: {
+  runId: string;
+  status: 'completed' | 'failed' | 'started' | 'unknown' | 'timed_out';
+  summary: string;
+  cwd?: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  startedAt: string;
+  finishedAt: string;
+  dispatchId?: string;
+  score?: number;
+  requires?: string[];
+  prefer?: string[];
+  autoPreferApplied?: boolean;
+  taskCategory?: string;
+  originNode?: string;
+  originCarrier?: string;
+  originContext?: string;
+  routeChannel?: string | null;
+  woken?: boolean;
+  wakeMs?: number;
+  metrics?: WorkerResourceMetrics;
+  isBackgroundOrRepoJob?: boolean;
+}): Promise<void> {
+  const summary = redactRouteText(host, entry.summary) || 'remote-compute';
+  const durationMs = Math.max(0, Date.parse(entry.finishedAt) - Date.parse(entry.startedAt)) || 0;
+  recordBridgeDispatchAndNotify(
+    {
+      run_id: entry.runId,
+      origin_node: entry.originNode || os.hostname().split('.')[0] || 'local',
+      origin_carrier: entry.originCarrier || 'mcp',
+      origin_context: entry.originContext || (entry.cwd ? cwdBasename(entry.cwd) : null),
+      executed_on: host.id,
+      route_channel: entry.routeChannel ?? null,
+      command_summary: summary,
+      status: entry.status,
+      started_at: entry.startedAt,
+      finished_at: entry.finishedAt,
+      duration_ms: durationMs,
+      exit_code: entry.exitCode,
+      woken: entry.woken === true,
+      fallback: false,
+    },
+    { isBackgroundOrRepoJob: entry.isBackgroundOrRepoJob },
+  );
+  if (host.source === 'companion_config' || process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY === '0') return;
+  const executable = fleetExecutable();
+  if (!executable) return;
+  const baseArgs: string[] = [
+    ...fleetBaseArgs(),
+    'run-record',
+    '--run-id', entry.runId,
+    '--executed-on', host.id,
+    '--status', entry.status,
+    '--source', 'remote-compute',
+    '--command-summary', summary,
+    '--started-at', entry.startedAt,
+    '--finished-at', entry.finishedAt,
+  ];
+  if (entry.cwd) baseArgs.push('--cwd-label', cwdBasename(entry.cwd));
+  if (entry.exitCode !== null && Number.isInteger(entry.exitCode)) baseArgs.push('--exit-code', String(entry.exitCode));
+  if (entry.timedOut) baseArgs.push('--timed-out');
+  const extraArgs: string[] = [];
+  if (entry.dispatchId) extraArgs.push('--dispatch-id', entry.dispatchId);
+  if (typeof entry.score === 'number' && Number.isSafeInteger(entry.score)) extraArgs.push('--score', String(entry.score));
+  if (entry.requires?.length) extraArgs.push('--requires', entry.requires.join(','));
+  if (entry.prefer?.length) extraArgs.push('--prefer', entry.prefer.join(','));
+  if (entry.autoPreferApplied) extraArgs.push('--auto-prefer');
+  if (entry.taskCategory) extraArgs.push('--task-category', entry.taskCategory);
+  if (entry.originNode) extraArgs.push('--origin-node', entry.originNode);
+  if (entry.originCarrier) extraArgs.push('--origin-carrier', entry.originCarrier);
+  if (entry.originContext) extraArgs.push('--origin-context', entry.originContext);
+  if (entry.routeChannel) extraArgs.push('--route-channel', entry.routeChannel);
+  if (entry.woken) extraArgs.push('--woken');
+  if (typeof entry.wakeMs === 'number' && Number.isFinite(entry.wakeMs) && entry.wakeMs > 0) {
+    extraArgs.push('--wake-ms', String(Math.round(entry.wakeMs)));
+  }
+  if (entry.metrics) {
+    const m = entry.metrics;
+    if (typeof m.setup_ms === 'number' && Number.isFinite(m.setup_ms)) extraArgs.push('--setup-ms', String(Math.round(m.setup_ms)));
+    if (typeof m.exec_ms === 'number' && Number.isFinite(m.exec_ms)) extraArgs.push('--exec-ms', String(Math.round(m.exec_ms)));
+    if (typeof m.peak_rss_mb === 'number' && Number.isFinite(m.peak_rss_mb)) extraArgs.push('--peak-rss-mb', String(m.peak_rss_mb));
+    if (typeof m.cpu_user_ms === 'number' && Number.isFinite(m.cpu_user_ms)) extraArgs.push('--cpu-user-ms', String(Math.round(m.cpu_user_ms)));
+    if (typeof m.cpu_sys_ms === 'number' && Number.isFinite(m.cpu_sys_ms)) extraArgs.push('--cpu-sys-ms', String(Math.round(m.cpu_sys_ms)));
+    if (typeof m.load_1m === 'number' && Number.isFinite(m.load_1m)) extraArgs.push('--load-1m', String(m.load_1m));
+  }
+  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+  const result = await run(executable, [...baseArgs, ...extraArgs], 4000, 4096, undefined, env).catch(() => null);
+  if (extraArgs.length && (!result || result.code !== 0)) {
+    await run(executable, baseArgs, 4000, 4096, undefined, env).catch(() => null);
+  }
+}
+
+function stringList(value: unknown, field: string): string[] {
+  if (value === undefined) return [];
+  const items = strings(value);
+  if (!items) throw new Error(field + ' 必须是字符串数组。');
+  return items.map((item) => item.trim().toLowerCase()).filter(Boolean);
+}
+
+function fallbackScoreHost(host: Host, prefer: string[], selectionStatus: string) {
+  const summary = hostSummary(host);
+  const preferred = new Set(summary.preferred_for.map((item) => item.toLowerCase()));
+  const preferredMatch = Math.min(800, 400 * prefer.filter((tag) => preferred.has(tag)).length);
+  const availabilityTier = selectionStatus === 'cloud' ? 200
+    : summary.availability_policy === 'always_on' ? 280
+    : 180;
+  const networkLocality = summary.network_tier === 'lan' ? 120
+    : summary.network_tier === 'wan' ? 40
+    : 0;
+  const priorityScore = typeof summary.priority === 'number' ? Math.round(summary.priority / 10) : 50;
+  const score = preferredMatch + availabilityTier + networkLocality + priorityScore;
+  return {
+    ...summary,
+    selection_status: selectionStatus,
+    score,
+    score_breakdown: {
+      preferred_match: preferredMatch,
+      availability_tier: availabilityTier,
+      network_locality: networkLocality,
+      node_priority: priorityScore,
+    },
+  };
+}
+
+function cloudMatchesRequirements(host: Host, requires: string[], gpuApi: string, minGpuMem: number, gpuModel?: string): boolean {
+  const summary = hostSummary(host);
+  const labelSet = new Set(summary.labels.map((item) => item.toLowerCase()));
+  if (!requires.every((req) => labelSet.has(req))) return false;
+  if (gpuApi !== 'any' && !labelSet.has(gpuApi) && !labelSet.has('gpu')) return false;
+  if (minGpuMem > 0 && !labelSet.has('gpu') && !labelSet.has('cuda')) return false;
+  if (gpuModel && !labelSet.has(gpuModel.toLowerCase())) return false;
+  return true;
+}
+
+function fleetBaseArgs(opts: { includeInstance?: boolean } = {}): string[] {
+  const args: string[] = [];
+  const { pointer, routes, stateRoot } = fleetPaths();
+  if (fs.existsSync(pointer)) args.push('--instance-pointer', pointer);
+  if (opts.includeInstance !== false) {
+    const instancePath = string(readObject(pointer).path);
+    if (instancePath) args.push('--instance', expandHome(instancePath));
+  }
+  if (fs.existsSync(routes)) args.push('--routes', routes);
+  if (stateRoot) args.push('--state-root', stateRoot);
+  return args;
+}
+
+async function acquireFleetLease(host: Host, opts: {
+  ownerTask: string;
+  ownerRun: string;
+  ttlSec: number;
+}): Promise<LeaseHandle> {
+  const executable = fleetExecutable();
+  if (!executable) throw new Error('宿主机未安装 opl-fleet，无法申请租约。');
+  const cliArgs = [
+    ...fleetBaseArgs(),
+    'lease', 'acquire', host.id,
+    '--owner-task', opts.ownerTask,
+    '--owner-thread', opts.ownerTask,
+    '--owner-run', opts.ownerRun,
+    '--workload-class', 'job',
+    '--priority', '300',
+    '--ttl-seconds', String(opts.ttlSec),
+    '--allow-drifted',
+    '--allow-interactive',
+  ];
+  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+  const result = await run(executable, cliArgs, 35_000, 65_536, undefined, env);
+  if (result.timedOut) {
+    throw new Error('获取 Fleet 租约超时，请检查主控与目标节点连通性。');
+  }
+  if (result.code === 0) {
+    const payload = parseObject(result.stdout.toString());
+    const lease = object(payload.lease);
+    const leaseId = string(lease.lease_id);
+    const nonce = string(lease.nonce);
+    const ownerTask = string(lease.owner_task);
+    const generation = typeof lease.generation === 'number' && Number.isSafeInteger(lease.generation)
+      ? lease.generation : undefined;
+    if (leaseId && nonce && ownerTask && generation !== undefined) {
+      return { node_id: host.id, lease_id: leaseId, generation, nonce, owner_task: ownerTask };
+    }
+  }
+  const detail = redactRouteText(host, (result.stderr.toString() + '\n' + result.stdout.toString()).trim());
+  if (/active lease/i.test(detail)) {
+    recordBridgeLeaseConflictNotification(host.id, '目标主机存在活动租约，已拦截并发占用。');
+    throw new Error('目标主机存在活动租约，拒绝并发占用。');
+  }
+  if (/lease admission rejected/i.test(detail)) {
+    throw new Error('Fleet 租约准入未通过：' + detail);
+  }
+  throw new Error(detail ? '获取 Fleet 租约失败：' + detail : '获取 Fleet 租约失败。');
+}
+
+async function maybeAcquireLease(
+  host: Host,
+  args: Fields,
+  defaultTtlSec: number,
+  prefix: string,
+  autoDefaultLease = false,
+): Promise<{ lease?: LeaseHandle; skippedReason?: string }> {
+  if (args.acquire_lease !== undefined && typeof args.acquire_lease !== 'boolean') {
+    throw new Error('acquire_lease 必须是布尔值。');
+  }
+  const ttl = integer(args.lease_ttl_sec, Math.max(60, Math.min(86_400, defaultTtlSec)), 60, 86_400, 'lease_ttl_sec');
+  const explicit = args.acquire_lease === true;
+  const autoDefault = args.acquire_lease === undefined && autoDefaultLease;
+  if (!explicit && !autoDefault) return {};
+  if (host.source === 'companion_config') return { skippedReason: 'non_fleet_host' };
+  if (autoDefault && !fleetExecutable()) return { skippedReason: 'opl_fleet_unavailable' };
+  const ownerTask = `${prefix}-${randomBytes(4).toString('hex')}`;
+  try {
+    const lease = await acquireFleetLease(host, { ownerTask, ownerRun: ownerTask, ttlSec: ttl });
+    return { lease };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '';
+    if (explicit || /存在活动租约/.test(message)) throw err;
+    return { skippedReason: 'auto_lease_skipped' };
+  }
+}
+
+async function releaseFleetLease(lease: LeaseHandle): Promise<boolean> {
+  const executable = fleetExecutable();
+  if (!executable) return false;
+  const cliArgs = [
+    ...fleetBaseArgs(),
+    'lease', 'release', lease.node_id,
+    '--lease-id', lease.lease_id,
+    '--generation', String(lease.generation),
+    '--nonce', lease.nonce,
+    '--owner-task', lease.owner_task,
+  ];
+  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+  const result = await run(executable, cliArgs, 8_000, 16_384, undefined, env).catch(() => null);
+  return result?.code === 0;
+}
+
+async function renewFleetLease(lease: LeaseHandle, ttlSec = 3600): Promise<LeaseHandle | null> {
+  const executable = fleetExecutable();
+  if (!executable) return null;
+  const cliArgs = [
+    ...fleetBaseArgs(),
+    'lease', 'renew', lease.node_id,
+    '--lease-id', lease.lease_id,
+    '--generation', String(lease.generation),
+    '--nonce', lease.nonce,
+    '--owner-task', lease.owner_task,
+    '--ttl-seconds', String(ttlSec),
+  ];
+  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+  const result = await run(executable, cliArgs, 8_000, 16_384, undefined, env).catch(() => null);
+  if (!result || result.code !== 0) return null;
+  const payload = parseObject(result.stdout.toString());
+  const next = parseLeaseHandle({ node_id: lease.node_id, ...object(payload.lease) });
+  return next && next.lease_id === lease.lease_id ? next : null;
+}
+
+function parseLeaseHandle(raw: unknown): LeaseHandle | undefined {
+  const obj = object(raw);
+  const nodeId = string(obj.node_id);
+  const leaseId = string(obj.lease_id);
+  const nonce = string(obj.nonce);
+  const ownerTask = string(obj.owner_task);
+  const generation = typeof obj.generation === 'number' && Number.isSafeInteger(obj.generation)
+    ? obj.generation : undefined;
+  if (!nodeId || !leaseId || !nonce || !ownerTask || generation === undefined) return undefined;
+  return { node_id: nodeId, lease_id: leaseId, generation, nonce, owner_task: ownerTask };
+}
+
+async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: Fields): Promise<Fields> {
+  const response: Fields = { ...rawResponse, host_id: host.id };
+  const activeLease = parseLeaseHandle(response._active_lease);
+  delete response._active_lease;
+  const paneId = 'rc-job-' + id;
+  const hostSecrets = hostPrivateSecrets(host);
+  if (typeof response.output === 'string' && response.output && argsOffsetWasProvided(rawResponse)) {
+    matrixBus.appendChunk(paneId, 'stdout', response.output, hostSecrets);
+  }
+  const hasTerminal = Object.hasOwn(response, '_terminal_event');
+  const terminalEvent = object(response._terminal_event);
+  delete response._terminal_event;
+  if (!hasTerminal || response.status === 'running') {
+    if (response.status === 'running' && activeLease) {
+      response.lease_id = activeLease.lease_id;
+      const renewed = await renewFleetLease(activeLease, 3600);
+      response.lease_renewed = renewed !== null;
+      if (renewed) {
+        await workerJson(host, 'update_lease', {
+          id,
+          lease: renewed,
+          previous_lease: activeLease,
+        }).catch(() => null);
+      }
+    }
+    return response;
+  }
+  const inflight = unregisterInflightRemoteJob(id);
+  const finishedAt = string(terminalEvent.finished_at) ?? new Date().toISOString();
+  const startedAt = string(terminalEvent.started_at) ?? inflight?.started_at ?? finishedAt;
+  const summary = string(terminalEvent.summary) ?? inflight?.summary ?? `remote-job ${id}`;
+  const cwd = string(terminalEvent.cwd) ?? inflight?.cwd;
+  const exitCode = typeof response.exit_code === 'number' && Number.isInteger(response.exit_code)
+    ? response.exit_code : null;
+  const lease = parseLeaseHandle(terminalEvent.lease);
+  const rawMetrics = object(terminalEvent.metrics);
+  const jobMetrics: WorkerResourceMetrics = {
+    ...(typeof rawMetrics.exec_ms === 'number' ? { exec_ms: rawMetrics.exec_ms } : {}),
+    ...(typeof rawMetrics.peak_rss_mb === 'number' ? { peak_rss_mb: rawMetrics.peak_rss_mb } : {}),
+    ...(typeof rawMetrics.cpu_user_ms === 'number' ? { cpu_user_ms: rawMetrics.cpu_user_ms } : {}),
+    ...(typeof rawMetrics.cpu_sys_ms === 'number' ? { cpu_sys_ms: rawMetrics.cpu_sys_ms } : {}),
+    ...(typeof rawMetrics.load_1m === 'number' ? { load_1m: rawMetrics.load_1m } : {}),
+  };
+  untrackMatrixBackgroundJob(id);
+  matrixBus.completePane({
+    paneId,
+    status: response.status === 'completed' ? 'completed' : 'failed',
+    exitCode,
+    finishedAt,
+    peakRssMb: jobMetrics.peak_rss_mb ?? null,
+  });
+  await recordFleetRunHistory(host, {
+    runId: 'rc-job-' + id,
+    status: response.status === 'completed' ? 'completed' : 'failed',
+    summary,
+    cwd,
+    exitCode,
+    timedOut: false,
+    startedAt,
+    finishedAt,
+    dispatchId: lease?.lease_id,
+    taskCategory: classifyTaskCategory(summary, { cwd }),
+    originCarrier: inflight?.origin_carrier,
+    originContext: inflight?.origin_context,
+    routeChannel: inflight?.route_channel ?? null,
+    woken: inflight?.woken === true,
+    metrics: jobMetrics,
+    isBackgroundOrRepoJob: true,
+  });
+  if (lease) {
+    response.lease_released = await releaseFleetLease(lease);
+  }
+  return response;
+}
+
+async function resolveTargetHost(
+  hosts: Map<string, Host>,
+  args: Fields,
+  allowAuto: boolean,
+): Promise<{ host: Host; selection?: HostSelectionInfo }> {
+  const id = string(args.host);
+  if (args.allow_wake !== undefined && typeof args.allow_wake !== 'boolean') {
+    throw new Error('allow_wake 必须是布尔值。');
+  }
+  const allowWake = args.allow_wake === true;
+  const hasExplicitWakeWait = args.wake_wait_sec !== undefined;
+  const requestedWakeWait = hasExplicitWakeWait ? integer(args.wake_wait_sec, 90, 0, 600, 'wake_wait_sec') : undefined;
+
+  if (allowAuto && id === 'auto') {
+    const ranked = await selectRemoteHost(hosts, {
+      ...args,
+      include_wakeable: allowWake || args.include_wakeable === true,
+    });
+    if (!ranked.candidates.length) {
+      throw new Error('没有符合筛选条件的可选远端主机。');
+    }
+    for (const candidate of ranked.candidates) {
+      const host = hosts.get(candidate.host_id);
+      if (!host) continue;
+      const probe = await probeSsh(host, 4000);
+      if (probe.online) {
+        return {
+          host,
+          selection: {
+            selected_by: ranked.source,
+            score: candidate.score,
+            selection_status: string(candidate.selection_status) ?? 'online',
+            woken: false,
+            ...(ranked.auto_prefer_applied ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer } : {}),
+          },
+        };
+      }
+    }
+    if (allowWake) {
+      for (const candidate of ranked.candidates) {
+        const host = hosts.get(candidate.host_id);
+        if (!host || !['wol', 'gcp_instance'].includes(host.powerKind)) continue;
+        const effectiveWait = requestedWakeWait ?? host.wakeTimeoutSec;
+        let stopCascadeError: string | null = null;
+        try {
+          const wakeStartMs = Date.now();
+          const woken = await hostPower(
+            host,
+            { action: 'wake', wait_sec: effectiveWait, ...(args.force !== undefined ? { force: args.force } : {}) },
+            hosts,
+          );
+          const wokenOnline = ('online' in woken && woken.online === true)
+            || (effectiveWait === 0 && (await probeSsh(host, 4000)).online);
+          if (wokenOnline) {
+            return {
+              host,
+              selection: {
+                selected_by: ranked.source,
+                score: candidate.score,
+                selection_status: string(candidate.selection_status) ?? 'wakeable',
+                woken: true,
+                wake_ms: Math.max(0, Date.now() - wakeStartMs),
+                ...(ranked.auto_prefer_applied ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer } : {}),
+              },
+            };
+          }
+          if (woken.skipped_reason) {
+            stopCascadeError = string(woken.message) || `已阻止自动唤醒备用机 ${host.id}（${String(woken.skipped_reason)}）。`;
+          } else if (woken.still_booting_possible === true) {
+            stopCascadeError = string(woken.hint)
+              || `主机 ${host.id} 已发送 WoL 魔术包，可能仍在冷启动窗口内，请用 remote_host_power(action="status") 复查后再决定是否切换备用机。`;
+          } else if ((await probeSsh(host, 3000)).online) {
+            return {
+              host,
+              selection: {
+                selected_by: ranked.source,
+                score: candidate.score,
+                selection_status: string(candidate.selection_status) ?? 'wakeable',
+                woken: true,
+                wake_ms: Math.max(0, Date.now() - wakeStartMs),
+                ...(ranked.auto_prefer_applied ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer } : {}),
+              },
+            };
+          }
+        } catch {
+          // Try next wakeable candidate.
+        }
+        if (stopCascadeError) {
+          throw new Error(stopCascadeError);
+        }
+      }
+      throw new Error('自动选机未能唤醒在线的远端主机。');
+    }
+    throw new Error('所有候选远端主机当前离线（如需自动唤醒可传 allow_wake: true）。');
+  }
+  const host = id && HOST_ID.test(id) && !isIP(id) ? hosts.get(id) : undefined;
+  if (!host) throw new Error('host 必须是已批准且启用的 host_id。');
+  if (allowAuto && allowWake) {
+    const probe = await probeSsh(host, 4000);
+    if (probe.online) return { host };
+    if (!['wol', 'gcp_instance'].includes(host.powerKind)) {
+      throw new Error(`目标主机 ${host.id} 当前离线且未配置自动唤醒。`);
+    }
+    const effectiveWait = requestedWakeWait ?? host.wakeTimeoutSec;
+    const wakeStartMs = Date.now();
+    const woken = await hostPower(
+      host,
+      { action: 'wake', wait_sec: effectiveWait, ...(args.force !== undefined ? { force: args.force } : {}) },
+      hosts,
+    );
+    const wokenOnline = ('online' in woken && woken.online === true)
+      || (effectiveWait === 0 && (await probeSsh(host, 4000)).online);
+    if (wokenOnline) {
+      return {
+        host,
+        selection: {
+          selected_by: 'explicit_host',
+          score: 0,
+          selection_status: 'wakeable',
+          woken: true,
+          wake_ms: Math.max(0, Date.now() - wakeStartMs),
+        },
+      };
+    }
+    if (woken.skipped_reason) {
+      throw new Error(string(woken.message) || `已阻止唤醒 ${host.id}（${String(woken.skipped_reason)}）。`);
+    }
+    throw new Error(
+      string(woken.hint)
+      || `主机 ${host.id} 已发送唤醒指令但暂未就绪；请先用 remote_host_power(action="status") 复查，切勿顺手唤醒备用机。`,
+    );
+  }
+  return { host };
+}
+
+async function executeRepoRun(
+  host: Host,
+  args: Fields,
+  blacklist: unknown,
+  selection?: HostSelectionInfo,
+): Promise<Fields> {
+  const repoName = requiredString(args.repo_name, 'repo_name');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,120}$/.test(repoName) || repoName.includes('..') || repoName.includes('//') || repoName.endsWith('/')) {
+    throw new Error('repo_name 格式无效。');
+  }
+  const gitRef = optionalString(args.git_ref, 'git_ref');
+  if (gitRef !== undefined && (!/^(?!-)[A-Za-z0-9._\/@^~-]{1,120}$/.test(gitRef) || gitRef.includes('..') || /\s/.test(gitRef))) {
+    throw new Error('git_ref 格式无效。');
+  }
+  const remoteUrl = optionalString(args.remote_url, 'remote_url');
+  if (remoteUrl !== undefined && !/^(?:https:\/\/|ssh:\/\/|git@[A-Za-z0-9._-]+:)[^\s\0]+$/.test(remoteUrl)) {
+    throw new Error('remote_url 格式无效。');
+  }
+  const mode = optionalString(args.mode, 'mode') ?? 'sync';
+  if (mode !== 'sync' && mode !== 'job') {
+    throw new Error('mode 必须是 sync 或 job。');
+  }
+  if (args.keep_worktree !== undefined && typeof args.keep_worktree !== 'boolean') {
+    throw new Error('keep_worktree 必须是布尔值。');
+  }
+  const keepWorktree = args.keep_worktree === true;
+  const workspaceRoot = optionalString(args.cwd, 'cwd');
+  const argv = commandArguments(args, blacklist, true);
+  const timeout = integer(args.timeout_sec, 120, 1, 600, 'timeout_sec');
+  const limit = integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
+  const summary = redactRouteText(host, `${repoName}: ${summarizeCommand(args)}`);
+  const startedAt = new Date().toISOString();
+  const jobId = Date.now() + '-' + randomBytes(8).toString('hex');
+  const defaultTtl = mode === 'job' ? 3600 : Math.max(300, timeout + 180);
+  const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
+  const explicitPrefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
+  const prefer = explicitPrefer.length ? explicitPrefer : (selection?.effective_prefer ?? []);
+  const autoPreferApplied = explicitPrefer.length === 0 && Boolean(selection?.auto_prefer_applied);
+  const taskCategory = classifyTaskCategory(summary, { argv, cwd: repoName, prefer, requires });
+  const hostSecrets = hostPrivateSecrets(host);
+  const leaseSetup = await maybeAcquireLease(host, args, defaultTtl, mode === 'job' ? 'rc-repo-job-' + jobId : 'rc-repo', Boolean(selection));
+  const workerTimeout = mode === 'job' ? 90_000 : (timeout + 60) * 1000;
+  let leaseReleased: boolean | undefined;
+  const syncRepoRunId = 'rc-repo-' + randomBytes(6).toString('hex');
+  const provEarly = resolveOriginProvenance(args, path.basename(repoName));
+  let repoSyncRecorded = false;
+  if (mode === 'sync') {
+    matrixBus.startPane(
+      {
+        paneId: syncRepoRunId,
+        executedOn: host.id,
+        routeChannel: host.isLocal ? 'local' : 'worktree',
+        originCarrier: provEarly.originCarrier,
+        originContext: provEarly.originContext || path.basename(repoName),
+        taskCategory,
+        commandSummary: summary,
+        startedAt,
+        woken: selection?.woken === true,
+      },
+      hostSecrets,
+    );
+    registerInflightRemoteJob({
+      job_id: syncRepoRunId,
+      run_id: syncRepoRunId,
+      kind: 'repo_sync',
+      host_id: host.id,
+      started_at: startedAt,
+      summary,
+      cwd: repoName,
+      origin_node: provEarly.originNode,
+      origin_carrier: provEarly.originCarrier,
+      origin_context: provEarly.originContext ?? undefined,
+      route_channel: host.isLocal ? 'local' : null,
+      woken: selection?.woken === true,
+    });
+    recordBridgeDispatchAndNotify(
+      {
+        run_id: syncRepoRunId,
+        origin_node: provEarly.originNode,
+        origin_carrier: provEarly.originCarrier,
+        origin_context: provEarly.originContext || path.basename(repoName),
+        executed_on: host.id,
+        route_channel: host.isLocal ? 'local' : null,
+        command_summary: summary,
+        status: 'started',
+        started_at: startedAt,
+        finished_at: startedAt,
+        duration_ms: 0,
+        exit_code: null,
+        woken: selection?.woken === true,
+        fallback: false,
+      },
+      { isBackgroundOrRepoJob: true },
+    );
+  }
+
+  try {
+    const streamLive = mode === 'sync' && matrixBus.subscriberCount > 0;
+    const response = await workerJson(
+      host,
+      'repo_run',
+      {
+        repo_name: repoName,
+        git_ref: gitRef,
+        remote_url: remoteUrl,
+        workspace_root: workspaceRoot,
+        mode,
+        keep_worktree: keepWorktree,
+        id: jobId,
+        argv,
+        timeout,
+        max_output_bytes: limit,
+        started_at: startedAt,
+        summary,
+        stream_live: streamLive,
+        ...(mode === 'job' && leaseSetup.lease ? { lease: leaseSetup.lease } : {}),
+      },
+      workerTimeout,
+      streamLive ? (chunk) => matrixBus.appendChunk(syncRepoRunId, 'stdout', chunk, hostSecrets) : undefined,
+    );
+    const finishedAt = new Date().toISOString();
+    const prov = resolveOriginProvenance(args, path.basename(repoName));
+    if (mode === 'job') {
+      matrixBus.startPane(
+        {
+          paneId: 'rc-job-' + jobId,
+          executedOn: host.id,
+          routeChannel: 'worktree-job',
+          originCarrier: prov.originCarrier,
+          originContext: prov.originContext || path.basename(repoName),
+          taskCategory,
+          commandSummary: summary,
+          startedAt,
+          woken: selection?.woken === true,
+        },
+        hostSecrets,
+      );
+      trackMatrixBackgroundJob(jobId, host.id);
+      registerInflightRemoteJob({
+        job_id: jobId,
+        host_id: host.id,
+        started_at: startedAt,
+        summary,
+        cwd: repoName,
+        origin_carrier: prov.originCarrier,
+        origin_context: prov.originContext ?? undefined,
+        woken: selection?.woken === true,
+      });
+      await recordFleetRunHistory(host, {
+        runId: 'rc-job-' + jobId,
+        status: 'started',
+        summary,
+        cwd: repoName,
+        exitCode: null,
+        timedOut: false,
+        startedAt,
+        finishedAt: startedAt,
+        dispatchId: leaseSetup.lease?.lease_id,
+        score: selection?.score,
+        requires,
+        prefer,
+        autoPreferApplied,
+        taskCategory,
+        originNode: prov.originNode,
+        originCarrier: prov.originCarrier,
+        originContext: prov.originContext ?? undefined,
+        woken: selection?.woken === true,
+        wakeMs: selection?.wake_ms,
+        metrics: typeof response.setup_ms === 'number' ? { setup_ms: response.setup_ms } : undefined,
+        isBackgroundOrRepoJob: true,
+      });
+      return {
+        ...response,
+        host_id: host.id,
+        repo_name: repoName,
+        mode,
+        ...(selection ? { selection } : {}),
+        ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
+        ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
+      };
+    }
+    const timedOut = response.timed_out === true || response.exit_code === 124;
+    const exitCode = typeof response.exit_code === 'number' ? response.exit_code : null;
+    const finalStatus = timedOut ? 'timed_out' : exitCode === 0 ? 'completed' : 'failed';
+    if (!streamLive) {
+      if (typeof response.stdout === 'string' && response.stdout) {
+        matrixBus.appendChunk(syncRepoRunId, 'stdout', response.stdout, hostSecrets);
+      }
+      if (typeof response.stderr === 'string' && response.stderr) {
+        matrixBus.appendChunk(syncRepoRunId, 'stderr', response.stderr, hostSecrets);
+      }
+    }
+    const repoMetrics: WorkerResourceMetrics = {
+      ...(typeof response.setup_ms === 'number' ? { setup_ms: response.setup_ms } : {}),
+      ...(typeof response.exec_ms === 'number' ? { exec_ms: response.exec_ms } : {}),
+      ...(typeof response.peak_rss_mb === 'number' ? { peak_rss_mb: response.peak_rss_mb } : {}),
+      ...(typeof response.cpu_user_ms === 'number' ? { cpu_user_ms: response.cpu_user_ms } : {}),
+      ...(typeof response.cpu_sys_ms === 'number' ? { cpu_sys_ms: response.cpu_sys_ms } : {}),
+      ...(typeof response.load_1m === 'number' ? { load_1m: response.load_1m } : {}),
+    };
+    unregisterInflightRemoteJob(syncRepoRunId);
+    matrixBus.completePane({
+      paneId: syncRepoRunId,
+      status: finalStatus,
+      exitCode,
+      finishedAt,
+      peakRssMb: repoMetrics.peak_rss_mb ?? null,
+    });
+    repoSyncRecorded = true;
+    await recordFleetRunHistory(host, {
+      runId: syncRepoRunId,
+      status: finalStatus,
+      summary,
+      cwd: repoName,
+      exitCode,
+      timedOut,
+      startedAt,
+      finishedAt,
+      dispatchId: leaseSetup.lease?.lease_id,
+      score: selection?.score,
+      requires,
+      prefer,
+      autoPreferApplied,
+      taskCategory,
+      originNode: prov.originNode,
+      originCarrier: prov.originCarrier,
+      originContext: prov.originContext ?? undefined,
+      woken: selection?.woken === true,
+      wakeMs: selection?.wake_ms,
+      metrics: repoMetrics,
+      isBackgroundOrRepoJob: true,
+    });
+    if (leaseSetup.lease) {
+      leaseReleased = await releaseFleetLease(leaseSetup.lease);
+    }
+    return {
+      ...response,
+      host_id: host.id,
+      repo_name: repoName,
+      mode,
+      ...(selection ? { selection } : {}),
+      ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id, lease_released: leaseReleased } : {}),
+      ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
+    };
+  } catch (err) {
+    if (mode === 'sync' && !repoSyncRecorded) {
+      unregisterInflightRemoteJob(syncRepoRunId);
+      const failAt = new Date().toISOString();
+      matrixBus.completePane({ paneId: syncRepoRunId, status: 'failed', exitCode: 1, finishedAt: failAt });
+      recordBridgeDispatchAndNotify(
+        {
+          run_id: syncRepoRunId,
+          origin_node: provEarly.originNode,
+          origin_carrier: provEarly.originCarrier,
+          origin_context: provEarly.originContext || path.basename(repoName),
+          executed_on: host.id,
+          route_channel: host.isLocal ? 'local' : null,
+          command_summary: summary,
+          status: 'failed',
+          started_at: startedAt,
+          finished_at: failAt,
+          duration_ms: Math.max(0, Date.parse(failAt) - Date.parse(startedAt)) || 0,
+          exit_code: 1,
+          woken: selection?.woken === true,
+          fallback: false,
+        },
+        { isBackgroundOrRepoJob: true },
+      );
+    }
+    if (leaseSetup.lease) {
+      await releaseFleetLease(leaseSetup.lease);
+    }
+    throw err;
+  }
+}
+
+async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
+  const requires = stringList(args.requires, 'requires');
+  const explicitPrefer = stringList(args.prefer, 'prefer');
+  const cmdHint = summarizeCommand(args);
+  const inferredPrefer = explicitPrefer.length === 0 && (cmdHint || requires.length > 0)
+    ? inferAdvisoryPrefer(cmdHint, { requires })
+    : [];
+  const prefer = explicitPrefer.length ? explicitPrefer : inferredPrefer;
+  const autoPreferApplied = explicitPrefer.length === 0 && inferredPrefer.length > 0;
+  const minMemoryGb = integer(args.min_memory_gb, 0, 0, 4096, 'min_memory_gb');
+  const gpuApi = optionalString(args.gpu_api, 'gpu_api') ?? 'any';
+  if (!['any', 'cuda', 'metal'].includes(gpuApi)) throw new Error('gpu_api 必须是 any、cuda 或 metal。');
+  const minGpuMem = integer(args.min_gpu_memory_gb, 0, 0, 1024, 'min_gpu_memory_gb');
+  const gpuModel = optionalString(args.gpu_model, 'gpu_model');
+  const includeOnDemand = args.include_on_demand !== false;
+  const includeWakeable = args.include_wakeable !== false;
+  const includeCloud = args.include_cloud !== false;
+
+  let usedFleet = false;
+  const candidates: Array<Record<string, unknown> & { host_id: string; score: number }> = [];
+  const fleetIds = new Set<string>();
+  const executable = fleetExecutable();
+  if (executable) {
+    const cliArgs: string[] = [...fleetBaseArgs(), 'select'];
+    if (requires.length) cliArgs.push('--requires', requires.join(','));
+    if (prefer.length) cliArgs.push('--prefer', prefer.join(','));
+    if (minMemoryGb > 0) cliArgs.push('--min-memory-gb', String(minMemoryGb));
+    if (gpuApi !== 'any') cliArgs.push('--gpu-api', gpuApi);
+    if (minGpuMem > 0) cliArgs.push('--min-gpu-memory-gb', String(minGpuMem));
+    if (gpuModel) cliArgs.push('--gpu-model', gpuModel);
+    if (includeOnDemand) cliArgs.push('--include-on-demand');
+    if (includeWakeable) cliArgs.push('--include-wakeable');
+    const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+    const result = await run(executable, cliArgs, 15_000, 512 * 1024, undefined, env).catch(() => null);
+    if (result && result.code === 0 && !result.stdoutTruncated) {
+      const payload = parseObject(result.stdout.toString());
+      if (Array.isArray(payload.nodes)) {
+        usedFleet = true;
+        for (const item of payload.nodes) {
+          const entry = object(item);
+          const id = string(entry.node_id);
+          const host = id ? hosts.get(id) : undefined;
+          if (!host || host.source === 'companion_config') continue;
+          fleetIds.add(host.id);
+          const summary = hostSummary(host);
+          candidates.push({
+            ...summary,
+            selection_status: string(entry.selection_status) ?? 'online',
+            score: typeof entry.score === 'number' ? entry.score : 0,
+            score_breakdown: object(entry.score_breakdown),
+            network_tier: string(entry.network_tier) ?? summary.network_tier,
+            site: string(entry.site) ?? summary.site,
+          });
+        }
+      }
+    }
+  }
+
+  if (!usedFleet) {
+    for (const host of hosts.values()) {
+      if (host.source === 'companion_config') continue;
+      if (!includeOnDemand && host.metadata.availability_policy === 'on_demand') continue;
+      if (!cloudMatchesRequirements(host, requires, gpuApi, minGpuMem, gpuModel)) continue;
+      const status = host.metadata.availability_policy === 'on_demand' ? 'on_demand_stale' : 'online';
+      candidates.push(fallbackScoreHost(host, prefer, status));
+    }
+  }
+
+  if (includeCloud) {
+    for (const host of hosts.values()) {
+      if (host.source !== 'companion_config' || fleetIds.has(host.id)) continue;
+      if (!cloudMatchesRequirements(host, requires, gpuApi, minGpuMem, gpuModel)) continue;
+      candidates.push(fallbackScoreHost(host, prefer, 'cloud'));
+    }
+  }
+
+  candidates.sort((a, b) => (b.score - a.score) || a.host_id.localeCompare(b.host_id));
+  return {
+    recommended_host_id: candidates[0]?.host_id ?? null,
+    source: usedFleet ? ('opl_fleet' as const) : ('registry_fallback' as const),
+    ...(autoPreferApplied ? { auto_prefer_applied: true, effective_prefer: prefer } : {}),
+    candidates,
+  };
+}
+
+async function executeFleetDiscoverTool(args: Fields): Promise<Fields> {
+  const executable = fleetExecutable();
+  if (!executable) {
+    throw new Error('宿主机未安装 opl-fleet，无法执行节点自动发现。');
+  }
+  const cliArgs: string[] = [...fleetBaseArgs(), 'discover', '--json'];
+  if (args.include_mdns === false) cliArgs.push('--no-mdns');
+  if (args.sync_routes === true) cliArgs.push('--sync-routes');
+  const approve = optionalString(args.approve, 'approve');
+  if (approve) {
+    if (!HOST_ID.test(approve) || isIP(approve)) throw new Error('approve 候选节点 ID 格式无效。');
+    cliArgs.push('--approve', approve);
+    const displayName = optionalString(args.display_name, 'display_name');
+    if (displayName) cliArgs.push('--display-name', displayName);
+    const site = optionalString(args.site, 'site');
+    if (site) cliArgs.push('--site', site);
+    const networkTier = optionalString(args.network_tier, 'network_tier');
+    if (networkTier) cliArgs.push('--network-tier', networkTier);
+    const availability = optionalString(args.availability, 'availability');
+    if (availability) cliArgs.push('--availability', availability);
+    const prefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
+    if (prefer.length) cliArgs.push('--prefer', prefer.join(','));
+    const labels = args.labels === undefined ? [] : stringList(args.labels, 'labels');
+    if (labels.length) cliArgs.push('--labels', labels.join(','));
+    if (args.priority !== undefined) {
+      cliArgs.push('--priority', String(integer(args.priority, 500, 1, 1000, 'priority')));
+    }
+    const sshAliasVal = optionalString(args.ssh_alias, 'ssh_alias');
+    if (sshAliasVal) cliArgs.push('--ssh-alias', sshAliasVal);
+  }
+  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+  const result = await run(executable, cliArgs, 20_000, 1024 * 1024, undefined, env);
+  if (result.timedOut) throw new Error('opl-fleet discover 执行超时。');
+  if (result.code !== 0) {
+    const detail = (result.stderr.toString('utf8') || result.stdout.toString('utf8')).trim();
+    throw new Error(detail ? `节点发现失败：${detail}` : `节点发现失败（退出码 ${result.code}）。`);
+  }
+  if (approve || args.sync_routes === true) {
+    void probeFleetNodesForBridge().catch(() => {});
+  }
+  return parseObject(result.stdout.toString('utf8'));
+}
+
+async function executeFleetAnalyticsTool(args: Fields): Promise<Fields> {
+  const executable = fleetExecutable();
+  if (!executable) {
+    throw new Error('宿主机未安装 opl-fleet，无法执行算力统计分析。');
+  }
+  const cliArgs: string[] = [...fleetBaseArgs(), 'analytics', '--json'];
+  if (args.days !== undefined) {
+    cliArgs.push('--days', String(integer(args.days, 30, 1, 3650, 'days')));
+  }
+  if (args.limit !== undefined) {
+    cliArgs.push('--limit', String(integer(args.limit, 10000, 1, 100000, 'limit')));
+  }
+  if (args.include_archive === false) {
+    cliArgs.push('--no-include-archive');
+  }
+  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+  const result = await run(executable, cliArgs, 20_000, 2 * 1024 * 1024, undefined, env);
+  if (result.timedOut) throw new Error('opl-fleet analytics 执行超时。');
+  if (result.code !== 0) {
+    const detail = (result.stderr.toString('utf8') || result.stdout.toString('utf8')).trim();
+    throw new Error(detail ? `算力统计分析失败：${detail}` : `算力统计分析失败（退出码 ${result.code}）。`);
+  }
+  return parseObject(result.stdout.toString('utf8'));
+}
+
+function argsOffsetWasProvided(rawResponse: Fields): boolean {
+  return typeof rawResponse.next_offset === 'number';
+}
+
+const matrixJobOffsets = new Map<string, { hostId: string; offset: number }>();
+let matrixJobTailTimer: ReturnType<typeof setInterval> | null = null;
+let matrixTailInFlight = false;
+
+function trackMatrixBackgroundJob(jobId: string, hostId: string): void {
+  matrixJobOffsets.set(jobId, { hostId, offset: 0 });
+  syncMatrixJobTailer();
+}
+
+function untrackMatrixBackgroundJob(jobId: string): void {
+  matrixJobOffsets.delete(jobId);
+  syncMatrixJobTailer();
+}
+
+function syncMatrixJobTailer(): void {
+  const shouldRun = matrixBus.subscriberCount > 0 && matrixJobOffsets.size > 0;
+  if (shouldRun && !matrixJobTailTimer) {
+    matrixJobTailTimer = setInterval(() => {
+      if (matrixTailInFlight) return;
+      matrixTailInFlight = true;
+      void tailMatrixBackgroundJobsOnce().finally(() => {
+        matrixTailInFlight = false;
+      });
+    }, 1500);
+    matrixJobTailTimer.unref?.();
+  } else if (!shouldRun && matrixJobTailTimer) {
+    clearInterval(matrixJobTailTimer);
+    matrixJobTailTimer = null;
+  }
+}
+
+matrixBus.onSubscriberChange(() => syncMatrixJobTailer());
+
+async function tailMatrixBackgroundJobsOnce(): Promise<void> {
+  if (matrixBus.subscriberCount === 0 || matrixJobOffsets.size === 0) {
+    syncMatrixJobTailer();
+    return;
+  }
+  const { hosts } = loadRegistry();
+  for (const [jobId, cursor] of [...matrixJobOffsets.entries()]) {
+    const host = hosts.get(cursor.hostId);
+    if (!host) {
+      matrixJobOffsets.delete(jobId);
+      continue;
+    }
+    try {
+      const raw = await workerJson(host, 'status', { id: jobId, tail: 16384, offset: cursor.offset }, 8000);
+      if (typeof raw.next_offset === 'number' && raw.next_offset > cursor.offset) {
+        cursor.offset = raw.next_offset;
+      }
+      const finalized = await finalizeJobTerminalResponse(host, jobId, raw);
+      if (finalized.status !== 'running') {
+        matrixJobOffsets.delete(jobId);
+      }
+    } catch {
+      // ignore transient SSH hiccups during live tail
+    }
+  }
+  syncMatrixJobTailer();
+}
+
+async function fleetPower(host: Host, action: 'wake' | 'sleep') {
+  const executable = fleetExecutable();
+  if (!executable) throw new Error('宿主机未安装 opl-fleet 电源控制。');
+  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
+  const cliArgs = [
+    ...fleetBaseArgs({ includeInstance: false }),
+    'power',
+    action,
+    host.id,
+    ...(action === 'wake' ? ['--wait', '0'] : []),
+    '--json',
+  ];
+  const result = await run(executable, cliArgs, 25_000, 16_384, undefined, env);
+  if (result.code === 0) return;
+  const payload = parseObject(result.stdout.toString());
+  const combined = [string(payload.message) || '', result.stderr.toString(), result.stdout.toString()].join('\n');
+  if (payload.error_code === 'active_lease' || /active lease/i.test(combined)) {
+    throw new Error('opl-fleet 拒绝休眠，主机存在活动租约。');
+  }
+  throw new Error(result.timedOut ? 'opl-fleet 电源操作超时，请先核对主机状态。'
+    : 'opl-fleet 电源操作失败（退出码 ' + result.code + '）。');
+}
+
+async function waitForSsh(host: Host, seconds: number) {
+  const deadline = Date.now() + seconds * 1000;
+  let state: { online: boolean; channel: 'lan' | 'tailscale_or_ssh' | 'local' | null } = { online: false, channel: null };
+  while (Date.now() < deadline) {
+    state = await probeSsh(host, Math.min(4000, deadline - Date.now()));
+    if (state.online) break;
+    await delay(Math.max(0, Math.min(1500, deadline - Date.now())));
+  }
+  return state;
+}
+
+async function hostPower(host: Host, args: Fields, allHosts?: Map<string, Host>): Promise<Fields> {
+  const { action } = args;
+  if (action !== 'status' && action !== 'wake' && action !== 'stop') throw new Error('action 必须是 status、wake 或 stop。');
+  if (args.force !== undefined && typeof args.force !== 'boolean') {
+    throw new Error('force 必须是布尔值。');
+  }
+  const force = args.force === true;
+  const wakeKey = `${host.wakeScope}::${host.id}`;
+  const bootWindowSec = host.wakeTimeoutSec;
+  const wait = args.wait_sec === undefined ? bootWindowSec : integer(args.wait_sec, bootWindowSec, 0, 600, 'wait_sec');
+  const metadata = { host_id: host.id, action, power_kind: host.powerKind };
+  const usesGcp = host.powerKind === 'gcp_instance';
+  if (action === 'status') {
+    const [sshStatus, peers, cloud] = await Promise.all([
+      probeSsh(host), readTailscale(), usesGcp ? gcloud(host, 'describe', 12_000).catch(() => null) : null,
+    ]);
+    const rec = activeWakes.get(wakeKey);
+    if (rec && sshStatus.online) {
+      rec.settledOnline = true;
+      rec.bootWindowUntilMs = Math.max(rec.bootWindowUntilMs, Date.now() + 30_000);
+    }
+    const cloudState = cloud?.stdout.toString().trim() ?? '';
+    const cloudStatus = cloud?.code === 0 && /^[A-Z][A-Z_]{0,39}$/.test(cloudState) ? cloudState : null;
+    return { ...metadata, ...sshStatus, tailscale_online: tailscaleOnline(host, peers),
+      ...(usesGcp ? { gcp_status: cloudStatus, ...(cloudStatus ? {} : { warning: '无法从 gcloud 获取虚拟机状态。' }) } : {}),
+    };
+  }
+  if (action === 'stop') {
+    if (usesGcp) {
+      const result = await gcloud(host, 'stop', 120_000);
+      if (result.missing) throw new Error('宿主机无法启动 gcloud。');
+      if (result.code !== 0) throw new Error(result.timedOut ? 'GCP 电源操作超时，请先查询状态。'
+        : 'gcloud 电源操作失败（退出码 ' + result.code + '）。');
+    } else if (host.fleetSleep && ['wol', 'opl_fleet'].includes(host.powerKind)) {
+      await fleetPower(host, 'sleep');
+    } else {
+      throw new Error('该主机未配置此电源操作。');
+    }
+    activeWakes.delete(wakeKey);
+    return { ...metadata, triggered: true };
+  }
+  if (!usesGcp && host.powerKind !== 'wol') {
+    throw new Error('该主机未配置此电源操作。');
+  }
+
+  const now = Date.now();
+  for (const [key, rec] of activeWakes.entries()) {
+    if (!rec.inFlight && now >= rec.bootWindowUntilMs) {
+      activeWakes.delete(key);
+    }
+  }
+
+  if (host.powerKind === 'wol' && !force) {
+    for (const other of activeWakes.values()) {
+      if (other.scope !== host.wakeScope || other.hostId === host.id || other.powerKind !== 'wol') continue;
+      const remainingBootWindowSec = Math.max(0, Math.ceil((other.bootWindowUntilMs - now) / 1000));
+      if (other.inFlight) {
+        return {
+          ...metadata,
+          triggered: false,
+          online: false,
+          skipped_reason: 'other_host_wake_in_progress',
+          active_wake_host: other.hostId,
+          ...(remainingBootWindowSec > 0 ? { remaining_boot_window_sec: remainingBootWindowSec } : {}),
+          message: `主机 ${other.hostId} 正在执行 WoL 唤醒，已阻止同轮并行唤醒备用机 ${host.id}；请先等待原主机并做 status 复查（确需同时开启多台主机请显式传 force=true）。`,
+        };
+      }
+      if (now < other.bootWindowUntilMs) {
+        if (!other.settledOnline) {
+          const otherHost = allHosts?.get(other.hostId);
+          if (otherHost && (await probeSsh(otherHost, 3000)).online) {
+            other.settledOnline = true;
+          }
+        }
+        if (other.settledOnline) {
+          return {
+            ...metadata,
+            triggered: false,
+            online: false,
+            skipped_reason: 'other_host_just_woke_online',
+            active_wake_host: other.hostId,
+            active_wake_online: true,
+            message: `主目标主机 ${other.hostId} 刚刚唤醒并已在线，已阻止并发/顺手唤醒备用机 ${host.id}；若确需同时开启多台主机请显式传 force=true。`,
+          };
+        }
+        return {
+          ...metadata,
+          triggered: false,
+          online: false,
+          skipped_reason: 'other_host_wake_boot_window',
+          active_wake_host: other.hostId,
+          active_wake_online: false,
+          remaining_boot_window_sec: remainingBootWindowSec,
+          message: `主机 ${other.hostId} 仍处于 WoL 冷启动窗口内（剩余约 ${remainingBootWindowSec}s），已阻止并行唤醒备用机 ${host.id}；请先等待并用 action="status" 复查原主机（确需同时开启多台主机请显式传 force=true）。`,
+        };
+      }
+    }
+
+    const existing = activeWakes.get(wakeKey);
+    if (existing && (existing.inFlight || (wait > 0 && now < existing.bootWindowUntilMs))) {
+      if (wait === 0) {
+        return {
+          ...metadata,
+          triggered: false,
+          already_waking: true,
+          boot_window_sec: bootWindowSec,
+          message: `主机 ${host.id} 已处于 WoL 冷启动窗口内，无需重复发送魔术包。`,
+        };
+      }
+      const state = await waitForSsh(host, wait);
+      if (state.online) {
+        existing.settledOnline = true;
+        existing.bootWindowUntilMs = Math.max(existing.bootWindowUntilMs, Date.now() + 30_000);
+        return { ...metadata, triggered: false, already_waking: true, ...state, timed_out: false };
+      }
+      const remainingBootSec = Math.max(0, Math.ceil((existing.bootWindowUntilMs - Date.now()) / 1000));
+      return {
+        ...metadata,
+        triggered: false,
+        already_waking: true,
+        ...state,
+        timed_out: true,
+        boot_window_sec: bootWindowSec,
+        ...(remainingBootSec > 0
+          ? {
+              still_booting_possible: true,
+              remaining_boot_window_sec: remainingBootSec,
+              hint: `主机 ${host.id} 仍在 ${bootWindowSec}s 冷启动窗口内（剩余约 ${remainingBootSec}s），请用 remote_host_power(action="status") 复查，切勿顺手唤醒备用机。`,
+            }
+          : {}),
+      };
+    }
+  }
+
+  const record: WakeGuardRecord = {
+    scope: host.wakeScope,
+    hostId: host.id,
+    powerKind: host.powerKind,
+    startedAtMs: now,
+    bootWindowUntilMs: now + Math.max(wait, bootWindowSec) * 1000,
+    inFlight: true,
+    settledOnline: false,
+  };
+  if (host.powerKind === 'wol') {
+    activeWakes.set(wakeKey, record);
+  }
+  try {
+    if (usesGcp) {
+      const result = await gcloud(host, 'start', 25_000);
+      if (result.missing) throw new Error('宿主机无法启动 gcloud。');
+      if (result.code !== 0) throw new Error(result.timedOut ? 'GCP 电源操作超时，请先查询状态。'
+        : 'gcloud 电源操作失败（退出码 ' + result.code + '）。');
+    } else {
+      await fleetPower(host, 'wake');
+    }
+  } catch (err) {
+    if (host.powerKind === 'wol') activeWakes.delete(wakeKey);
+    throw err;
+  } finally {
+    record.inFlight = false;
+  }
+
+  if (wait === 0) {
+    return {
+      ...metadata,
+      triggered: true,
+      ...(host.powerKind === 'wol' ? { boot_window_sec: bootWindowSec } : {}),
+    };
+  }
+  const state = await waitForSsh(host, wait);
+  if (state.online) {
+    if (host.powerKind === 'wol') {
+      record.settledOnline = true;
+      record.bootWindowUntilMs = Math.max(record.bootWindowUntilMs, Date.now() + 30_000);
+    }
+    return { ...metadata, triggered: true, ...state, timed_out: false };
+  }
+  const remainingBootSec = host.powerKind === 'wol'
+    ? Math.max(0, Math.ceil((record.bootWindowUntilMs - Date.now()) / 1000))
+    : 0;
+  return {
+    ...metadata,
+    triggered: true,
+    ...state,
+    timed_out: true,
+    ...(host.powerKind === 'wol' ? { boot_window_sec: bootWindowSec } : {}),
+    ...(remainingBootSec > 0
+      ? {
+          still_booting_possible: true,
+          remaining_boot_window_sec: remainingBootSec,
+          hint: `主机 ${host.id} 已发送 WoL 魔术包，可能仍在 ${bootWindowSec}s 冷启动窗口内（剩余约 ${remainingBootSec}s），请先用 remote_host_power(action="status") 复查，切勿并发唤醒备用机。`,
+        }
+      : {}),
+  };
+}
+
+export function remoteToolTimeout(name: string, args: Fields): number {
+  const wakeExtra = args.allow_wake === true
+    ? (integer(args.wake_wait_sec, 90, 0, 600, 'wake_wait_sec') + 20) * 1000
+    : 0;
+  const autoLease = (name === 'remote_repo_run' || name === 'remote_job_start')
+    && args.host === 'auto' && args.acquire_lease !== false;
+  const leaseExtra = (args.acquire_lease === true || autoLease) ? 35_000 : 0;
+  if (name === 'remote_exec') return (integer(args.timeout_sec, 30, 1, 600, 'timeout_sec') + 15) * 1000 + wakeExtra + leaseExtra;
+  if (name === 'remote_repo_run') {
+    const mode = args.mode === 'job' ? 'job' : 'sync';
+    const base = mode === 'job' ? 105_000 : (integer(args.timeout_sec, 120, 1, 600, 'timeout_sec') + 75) * 1000;
+    return base + wakeExtra + leaseExtra;
+  }
+  if (name === 'remote_job_start') return 40_000 + wakeExtra + leaseExtra;
+  if (name === 'remote_host_power' && args.action === 'wake') {
+    return (integer(args.wait_sec, 90, 0, 600, 'wait_sec') + 35) * 1000;
+  }
+  return name === 'remote_host_power' && args.action === 'stop' ? 130_000 : 40_000;
+}
+
+export function remoteTools(
+  hostIds: string[],
+  preferTags: string[] = [],
+  policy: McpApprovalPolicy = resolveMcpApprovalPolicy(),
+) {
+  const host = {
+    type: 'string', pattern: HOST_ID.source,
+    ...(hostIds.length ? { enum: hostIds } : {}),
+    description: hostIds.length ? '已批准且启用的 host_id。'
+      : '已批准且启用的 host_id。请检查宿主 daemon、opl-fleet 注册表或 config.json 的 remote_hosts。',
+  };
+  const autoHost = {
+    type: 'string', pattern: HOST_ID.source,
+    ...(hostIds.length ? { enum: ['auto', ...hostIds] } : {}),
+    description: '已批准且启用的 host_id，或传 "auto" 自动筛选最佳可用主机（支持下方的筛选参数、allow_wake 与 acquire_lease）。',
+  };
+  const text = { type: 'string' };
+  const bool = { type: 'boolean' };
+  const numeric = (minimum: number, maximum: number, fallback?: number) => ({
+    type: 'integer', minimum, maximum, ...(fallback === undefined ? {} : { default: fallback }),
+  });
+  const requiresProp = {
+    type: 'array',
+    items: text,
+    description: '必须满足的硬件或运行时特征（如 docker、x86_64、wsl、cuda、metal、tart、vmware、android-emulator）。',
+  };
+  const preferProp = {
+    type: 'array',
+    items: preferTags.length ? { type: 'string', enum: preferTags } : text,
+    description: '可选负载偏好桶（如 general、linux、gpu、apple-gui；每命中一项在选机时加 400 分，留空则按综合在线与优先级选最佳节点）。',
+  };
+  const commandDesc = 'shell 命令字符串：默认由远端 bash -lc 执行；当 runtime="windows" 时作为 Windows PowerShell 脚本经 WSLInterop 执行（与 argv 二选一）。';
+  const argvProp = { type: 'array', items: text, minItems: 1, description: '推荐：直接参数数组，绕过 shell 转义（runtime="windows" 时经 PowerShell 单引号字面量安全调用原生 Windows 程序；与 command 二选一）。' };
+  const runtimeProp = {
+    type: 'string',
+    enum: ['wsl', 'windows'],
+    default: 'wsl',
+    description: '可选执行轨道：默认 "wsl"（POSIX / WSL2 Linux 默认主轨）；对 Windows+WSL2 双轨主机传 "windows" 时经 WSLInterop 安全调用 Windows PowerShell 并共用同一把单机 Fleet 租约。',
+  };
+  const selectionProps: Fields = {
+    requires: requiresProp,
+    prefer: preferProp,
+    min_memory_gb: numeric(0, 4096, 0),
+    gpu_api: { type: 'string', enum: ['any', 'cuda', 'metal'] },
+    min_gpu_memory_gb: numeric(0, 1024, 0),
+    gpu_model: text,
+    include_on_demand: bool,
+    include_wakeable: bool,
+    include_cloud: bool,
+    allow_wake: bool,
+    wake_wait_sec: { type: 'integer', minimum: 0, maximum: 600, default: 90, description: '允许自动唤醒时的等待秒数（省略时优先使用节点 wake_timeout_seconds，WoL 默认 90s）。' },
+    force: { type: 'boolean', description: '仅在确需同时唤醒多台 WoL 主机时传 true；默认 false 会在前一台 WoL 主机冷启动窗口或刚上线时阻止并行唤醒备用机。' },
+    acquire_lease: bool,
+    lease_ttl_sec: numeric(60, 86400),
+  };
+  function tool(name: string, description: string, readOnlyHint: boolean, destructiveHint: boolean,
+    properties: Fields, required: string[] = ['host'], schema: Fields = {}, allowAutoHost = false) {
+    const resolvedDestructive = resolveRemoteToolDestructiveHint(name, destructiveHint, policy);
+    return {
+      name, description, annotations: { readOnlyHint, destructiveHint: resolvedDestructive, openWorldHint: true },
+      inputSchema: {
+        type: 'object',
+        properties: { ...(required.includes('host') ? { host: allowAutoHost ? autoHost : host } : {}), ...properties },
+        required,
+        ...schema,
+      },
+    };
+  }
+
+  return [
+    tool('list_remote_hosts', '发现已批准的远端及宿主机算力，可选探测连通性与 Tailscale。', true, false, { probe: bool }, []),
+    tool('select_remote_host', '基于能力、专长标签、内存/GPU 需求与网络局部性筛选并排序最佳远端算力节点（优先复用 opl-fleet 评分，不可用时回退本地注册表评分）。', true, false,
+      {
+        requires: requiresProp,
+        prefer: preferProp,
+        min_memory_gb: numeric(0, 4096, 0),
+        gpu_api: { type: 'string', enum: ['any', 'cuda', 'metal'] },
+        min_gpu_memory_gb: numeric(0, 1024, 0),
+        gpu_model: text,
+        include_on_demand: bool,
+        include_wakeable: bool,
+        include_cloud: bool,
+      }, []),
+    tool('remote_host_power', '查询、唤醒或停止登记主机。stop 会停止 GCP 虚拟机或令 Fleet 主机休眠，先获得用户确认。WoL 主机冷启动一般需 40–90 秒（省略 wait_sec 时默认按节点 wake_timeout_seconds 即 90s 等待）；禁止同轮并发唤醒多台主机，也禁止在原主机冷启动超时后未等 status 复查就直接唤醒备用机（除非显式传 force=true）。',
+      false, false, {
+        action: { type: 'string', enum: ['status', 'wake', 'stop'] },
+        wait_sec: { type: 'integer', minimum: 0, maximum: 600, default: 90, description: '唤醒后等待 SSH 就绪的秒数（省略时优先使用节点 wake_timeout_seconds，WoL 默认 90s）。' },
+        force: { type: 'boolean', description: '仅在确需同时唤醒多台 WoL 主机时传 true；默认 false 会在前一台 WoL 主机冷启动窗口或刚上线时阻止并行唤醒备用机。' },
+      }, ['host', 'action']),
+    tool('remote_exec', '在已批准目标节点运行短命令（远端经 SSH，本机节点直接在宿主机执行；Windows+WSL2 主机可通过 runtime="windows" 经 WSLInterop 调用原生 PowerShell 并共享单机租约）。提供 argv（推荐）或 command（二选一），支持 host="auto" 一键选机与 allow_wake=true 自动唤醒。',
+      false, true, { command: { type: 'string', description: commandDesc }, argv: argvProp, runtime: runtimeProp, cwd: text,
+        timeout_sec: numeric(1, 600, 30), max_output_bytes: numeric(1, MAX_OUTPUT, 32768), ...selectionProps }, ['host'],
+      {}, true),
+    tool('remote_job_start', '启动可在断连后继续运行的远端后台任务。支持 host="auto" 一键选机（默认自动申请并在结束/终止后释放 Fleet 租约）；显式指定 host 亦支持 allow_wake=true 自动唤醒。', false, true,
+      { command: { type: 'string', description: '要在后台启动的 shell 命令字符串。' }, cwd: text, ...selectionProps }, ['host', 'command'], {}, true),
+    tool('remote_repo_run', '在远端隔离 git worktree 中执行指定 Git 引用的代码切片任务（fetch + detached worktree + sync 执行并自动清理，或 mode="job" 转后台任务）；提供 argv（推荐）或 command（二选一），host="auto" 时默认自动申请并在完成后释放 Fleet 租约，显式 host 亦支持 allow_wake=true 自动唤醒。',
+      false, true, {
+        repo_name: text,
+        git_ref: text,
+        remote_url: text,
+        mode: { type: 'string', enum: ['sync', 'job'] },
+        keep_worktree: bool,
+        command: { type: 'string', description: commandDesc },
+        argv: argvProp,
+        cwd: text,
+        timeout_sec: numeric(1, 600, 120),
+        max_output_bytes: numeric(1, MAX_OUTPUT, 32768),
+        ...selectionProps,
+      }, ['host', 'repo_name'], {}, true),
+    tool('remote_job_status', '查看远端任务状态与日志，使用 next_offset 增量读取 stdout。任务终态时自动补录运行历史并释放关联租约。', true, false,
+      { job_id: text, tail_bytes: numeric(1, MAX_OUTPUT, 16384), offset: numeric(0, Number.MAX_SAFE_INTEGER) }, ['host', 'job_id']),
+    tool('remote_job_kill', '先发送 TERM，再在宽限期后清理远端任务进程组，并自动释放关联租约。', false, false,
+      { job_id: text }, ['host', 'job_id']),
+    tool('remote_job_list', '列出该主机最近的远端后台任务。', true, false, { limit: numeric(1, 100, 20) }),
+    tool('remote_read_file', '读取远端 UTF-8 文本，不经过 shell 转义。', true, false,
+      { path: text, max_bytes: numeric(1, MAX_OUTPUT, 65536) }, ['host', 'path']),
+    tool('remote_write_file', '经由 SSH stdin 原子写入或追加远端文本。mode 是八进制权限。', false, true,
+      { path: text, content: text, append: bool, mode: text }, ['host', 'path', 'content']),
+    tool('discover_fleet_nodes', '扫描 Tailscale Tailnet 与局域网 mDNS 算力节点，审计缺失路由（sync_routes=true 自动自愈），或一键批准候选机器入网（approve）。',
+      false, false, {
+        sync_routes: bool,
+        approve: text,
+        display_name: text,
+        site: text,
+        network_tier: text,
+        availability: { type: 'string', enum: ['always_on', 'on_demand'] },
+        prefer: preferProp,
+        labels: { type: 'array', items: text },
+        priority: numeric(1, 1000, 500),
+        ssh_alias: text,
+        include_mdns: bool,
+      }, []),
+    tool('fleet_dispatch_analytics', '统计分析 Fleet 任务投递账本：节点分担比、主控本机过载率、10 类任务 P50/P95 耗时、唤醒/建树开销、峰值内存与 Runner 扩容建议。',
+      true, false, {
+        days: numeric(1, 3650),
+        limit: numeric(1, 100000, 10000),
+        include_archive: bool,
+      }, []),
+  ];
+}
+
+/**
+ * Zero-SSH-storm live node probe (merges single `tailscale status --json` + millisecond LAN TCP connect)
+ * and publishes both `~/.local/state/opl-flow/fleet/live_probes.json` and `${stateRoot}/fleet-bridge-host.json`.
+ */
+export async function probeFleetNodesForBridge(stateRoot?: string): Promise<BridgeNodeSnapshot[]> {
+  const { hosts } = loadRegistry();
+  const entries = [...hosts.values()].sort((a, b) => {
+    const pa = typeof (a.metadata.priority ?? object(a.metadata.scheduling).priority) === 'number'
+      ? Number(a.metadata.priority ?? object(a.metadata.scheduling).priority) : 500;
+    const pb = typeof (b.metadata.priority ?? object(b.metadata.scheduling).priority) === 'number'
+      ? Number(b.metadata.priority ?? object(b.metadata.scheduling).priority) : 500;
+    return (pb - pa) || a.id.localeCompare(b.id);
+  });
+  const peers = entries.length ? await readTailscale() : null;
+  const nowIso = new Date().toISOString();
+  const liveProbesMap: Record<string, { online: boolean; channel: string | null; tailscale_online: boolean | null; probed_at: string }> = {};
+
+  // Read active leases if opl-fleet CLI is available
+  const leaseOwners = new Map<string, string>();
+  const executable = fleetExecutable();
+  if (executable) {
+    const res = await run(executable, [...fleetBaseArgs(), 'lease', 'show'], 4000, 65_536, undefined, {
+      ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1',
+    }).catch(() => null);
+    if (res && res.code === 0) {
+      const parsed = parseObject(res.stdout.toString());
+      if (Array.isArray(parsed.leases)) {
+        for (const rawLease of parsed.leases) {
+          const l = object(rawLease);
+          const nid = string(l.node_id);
+          const owner = string(l.owner_task);
+          if (nid && owner && l.state === 'active') leaseOwners.set(nid, owner);
+        }
+      }
+    }
+  }
+
+  const snapshots: BridgeNodeSnapshot[] = await Promise.all(entries.map(async (host) => {
+    const summary = hostSummary(host);
+    const tsOnline = tailscaleOnline(host, peers);
+    let lanOnline = false;
+    const lanAddr = string(host.route.lan_host);
+    const rawPort = host.route.lan_probe_port ?? object(host.route.power_control).lan_probe_port;
+    const probePort = typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 22;
+    if (!host.isLocal && lanAddr) {
+      lanOnline = await tcpProbe(lanAddr, probePort, 750);
+    }
+    const online = host.isLocal || lanOnline || tsOnline === true;
+    const channel = host.isLocal ? 'local' : lanOnline ? 'lan' : tsOnline === true ? 'tailscale_or_ssh' : null;
+    liveProbesMap[host.id] = {
+      online,
+      channel,
+      tailscale_online: tsOnline,
+      probed_at: nowIso,
+    };
+    const leaseOwner = leaseOwners.get(host.id) ?? null;
+    const wakeCapable = !host.isLocal && (host.powerKind === 'wol' || host.powerKind === 'gcp_instance');
+    const liveState: BridgeNodeSnapshot['live_state'] = leaseOwner
+      ? 'leased'
+      : host.isLocal || lanOnline
+        ? 'ready_lan'
+        : tsOnline === true
+          ? 'ready_tailscale'
+          : wakeCapable
+            ? 'sleeping_wakeable'
+            : 'offline';
+    return {
+      node_id: host.id,
+      display_name: summary.display_name,
+      site: summary.site,
+      network_tier: summary.network_tier,
+      live_state: liveState,
+      hardware_summary: summary.labels.join(' · ') || null,
+      labels: summary.labels,
+      active_lease_owner: leaseOwner,
+      wake_capable: wakeCapable,
+      sleep_capable: summary.sleep_configured,
+      is_local: host.isLocal,
+      priority: summary.priority ?? 500,
+    };
+  }));
+
+  const { stateRoot: explicitFleetState } = fleetPaths();
+  const resolvedFleetState = explicitFleetState || path.join(home(), '.local/state/opl-flow/fleet');
+  const liveProbesFile = entries.some((h) => h.source !== 'companion_config')
+    ? path.join(resolvedFleetState, 'live_probes.json')
+    : undefined;
+  writeFleetNodesToBridgeSnapshot(snapshots, liveProbesFile, liveProbesMap, stateRoot);
+  matrixBus.updateBridgeNodes(
+    snapshots.map((n) => ({
+      node_id: n.node_id,
+      display_name: n.display_name,
+      live_state: n.live_state,
+      site: n.site,
+      network_tier: n.network_tier,
+      hardware_summary: n.hardware_summary,
+      active_lease_owner: n.active_lease_owner,
+    })),
+  );
+  return snapshots;
+}
+
+/**
+ * Background reaper for started remote jobs (`remote_job_start` / `remote_repo_run(mode="job")`).
+ * Zero network traffic when no in-flight jobs exist.
+ */
+export async function reapInflightRemoteJobsOnce(stateRoot?: string): Promise<number> {
+  const jobs = readInflightRemoteJobs(stateRoot);
+  if (!jobs.length) return 0;
+  const { hosts } = loadRegistry();
+  let reaped = 0;
+  const nowMs = Date.now();
+  for (const item of jobs) {
+    if (item.kind === 'exec' || item.kind === 'repo_sync') {
+      if (nowMs - Date.parse(item.started_at) > 12 * 60_000) {
+        unregisterInflightRemoteJob(item.job_id, stateRoot);
+      }
+      continue;
+    }
+    const host = hosts.get(item.host_id);
+    if (!host) {
+      unregisterInflightRemoteJob(item.job_id, stateRoot);
+      continue;
+    }
+    try {
+      const raw = await workerJson(host, 'status', { id: item.job_id, tail: 1024 }, 12_000);
+      const finalized = await finalizeJobTerminalResponse(host, item.job_id, raw);
+      if (finalized.status !== 'running') {
+        reaped += 1;
+      }
+    } catch {
+      // Transient network hiccup; keep tracking until host responds or TTL expires.
+    }
+  }
+  return reaped;
+}
+
+/**
+ * Silent Full Disk Access check via `TCC.db` only (never touches Safari/Messages/Mail
+ * or third-party app containers, preventing `kTCCServiceSystemPolicyAppDataDetailed` alerts).
+ */
+export function hasLocalFullDiskAccess(userHome = home()): boolean {
+  if (process.platform !== 'darwin') return false;
+  const candidates = [
+    '/Library/Application Support/com.apple.TCC/TCC.db',
+    path.join(userHome, 'Library/Application Support/com.apple.TCC/TCC.db'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const fd = fs.openSync(candidate, fs.constants.O_RDONLY);
+      fs.closeSync(fd);
+      return true;
+    } catch {
+      // keep trying remaining candidates without throwing
+    }
+  }
+  return false;
+}
+
+export function mergeFuelQuotaEntries(
+  freshEntries: Fields[],
+  prevEntries: unknown,
+  preservePrevWithinTTL: boolean,
+): Fields[] {
+  if (!preservePrevWithinTTL || !Array.isArray(prevEntries)) {
+    return freshEntries;
+  }
+  const prevHealthy = new Map<string, Fields>();
+  for (const item of prevEntries) {
+    const obj = object(item);
+    const prov = string(obj.provider);
+    if (prov && !obj.error) prevHealthy.set(prov, obj);
+  }
+  if (prevHealthy.size === 0) return freshEntries;
+
+  const seenProviders = new Set<string>();
+  const merged = freshEntries.map((obj) => {
+    const prov = string(obj.provider);
+    if (prov) seenProviders.add(prov);
+    if (prov && obj.error && prevHealthy.has(prov)) {
+      return prevHealthy.get(prov)!;
+    }
+    return obj;
+  });
+
+  // Preserve any still-fresh healthy entry (such as `gemini` when `--provider gemini` timed out or returned empty)
+  for (const [prov, obj] of prevHealthy.entries()) {
+    if (!seenProviders.has(prov)) {
+      merged.push(obj);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Fail-open background sync for `~/.local/state/opl-fleet/fuel-plugins/.codexbar-cli-cache.json`.
+ * Queries explicit non-TCC providers (`codex`, `antigravity`, and `gemini` only when FDA is granted)
+ * instead of bare `codexbar usage`, preventing macOS cross-app AppData prompts.
+ */
+export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
+  const userHome = home();
+  const candidates = [
+    '/opt/homebrew/bin/codexbar',
+    '/usr/local/bin/codexbar',
+    path.join(userHome, '.local/bin/codexbar'),
+    '/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI',
+  ];
+  let codexbarBin: string | undefined;
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) {
+        codexbarBin = candidate;
+        break;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  if (!codexbarBin) return false;
+
+  const fdaGranted = hasLocalFullDiskAccess(userHome);
+  const providers = fdaGranted ? ['codex', 'antigravity', 'gemini'] : ['codex', 'antigravity'];
+  const freshEntries: Fields[] = [];
+
+  for (const provider of providers) {
+    const timeoutMs = provider === 'gemini' ? 22_000 : 12_000;
+    const res = await run(
+      codexbarBin,
+      ['usage', '--format', 'json', '--provider', provider],
+      timeoutMs,
+      2 * 1024 * 1024,
+      undefined,
+      { ...commandEnv(), HOME: userHome, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+      userHome,
+    ).catch(() => null);
+    if (!res || res.stdoutTruncated || !res.stdout.length) continue;
+
+    try {
+      const parsed = JSON.parse(res.stdout.toString('utf8'));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const obj = object(item);
+          if (Object.keys(obj).length) freshEntries.push(obj);
+        }
+      } else {
+        const obj = object(parsed);
+        if (Object.keys(obj).length) freshEntries.push(obj);
+      }
+    } catch {
+      // ignore invalid provider JSON output
+    }
+  }
+  if (freshEntries.length === 0) return false;
+
+  const cacheDir = path.join(userHome, '.local/state/opl-fleet/fuel-plugins');
+  const cachePath = path.join(cacheDir, '.codexbar-cli-cache.json');
+  let mergedEntries = freshEntries;
+  try {
+    const st = fs.statSync(cachePath);
+    const withinTTL = Date.now() - st.mtimeMs < 45 * 60 * 1000;
+    if (withinTTL) {
+      const prev = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+      mergedEntries = mergeFuelQuotaEntries(freshEntries, prev, true);
+    }
+  } catch {
+    // ignore missing or unreadable prior cache
+  }
+
+  try {
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const tmpPath = path.join(cacheDir, `.codexbar-cli-cache.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
+    fs.writeFileSync(tmpPath, JSON.stringify(mergedEntries), { mode: 0o600 });
+    fs.renameSync(tmpPath, cachePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const CANONICAL_NODE_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/;
+
+function renameKeyPreservingOrder(source: Fields, oldKey: string, newKey: string, nextValue?: unknown): Fields {
+  const out: Fields = {};
+  for (const [key, val] of Object.entries(source)) {
+    if (key === oldKey) {
+      out[newKey] = nextValue === undefined ? val : nextValue;
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function atomicWriteJsonFormatted(targetPath: string, data: unknown, defaultMode: number): void {
+  let mode = defaultMode;
+  try {
+    mode = fs.statSync(targetPath).mode & 0o777;
+  } catch {
+    // use defaultMode for newly created file
+  }
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', { mode });
+  try {
+    fs.chmodSync(tmpPath, mode);
+  } catch {
+    // ignore chmod failures on restricted filesystems
+  }
+  fs.renameSync(tmpPath, targetPath);
+}
+
+export interface UpdateFleetNodeIdentityResult {
+  node_id: string;
+  previous_node_id: string;
+  display_name: string;
+  renamed_id: boolean;
+  updated_files: string[];
+}
+
+/**
+ * Tailscale-style atomic node identity editor (`display_name` + canonical `node_id`).
+ * Synchronizes local Fleet SSOT (`nodes.json`, `fleet.json`, `development-environment.json`,
+ * `workspace-profiles.json`), local SSH routing (`routes.json`), `config.json` overrides,
+ * and `inventory.json`, then refreshes the Bridge snapshot immediately.
+ */
+export async function updateFleetNodeIdentity(
+  rawArgs: unknown,
+  stateRoot?: string,
+): Promise<UpdateFleetNodeIdentityResult> {
+  const args = object(rawArgs);
+  const oldId = string(args.node_id)?.trim() ?? '';
+  if (!oldId || !HOST_ID.test(oldId) || isIP(oldId)) {
+    throw new Error('原节点 ID 无效。');
+  }
+  const requestedIdRaw = string(args.new_node_id)?.trim();
+  const newId = requestedIdRaw ? requestedIdRaw.toLowerCase() : oldId;
+  if (!CANONICAL_NODE_ID.test(newId) || isIP(newId)) {
+    throw new Error('新节点 ID 需以小写字母或数字开头，仅含 a-z、0-9、.、_、-（最长 63 位且非 IP）。');
+  }
+
+  let cleanDisplayName: string | undefined;
+  if (args.display_name !== undefined) {
+    const rawName = string(args.display_name)?.replace(/[\u0000-\u001F\u007F]/g, '').trim() ?? '';
+    if (!rawName || rawName.length > 64) {
+      throw new Error('显示名称不能为空，且长度不能超过 64 个字符。');
+    }
+    cleanDisplayName = rawName;
+  }
+
+  const { pointer, routes: routesPath, stateRoot: explicitFleetState } = fleetPaths();
+  const instanceRaw = string(readObject(pointer).path);
+  const instanceDir = instanceRaw ? expandHome(instanceRaw) : undefined;
+  const nodesPath = instanceDir ? path.join(instanceDir, 'fleet', 'nodes.json') : undefined;
+  const configPath = getCompanionConfigPath();
+
+  const nodesDoc = nodesPath && fs.existsSync(nodesPath) ? readObject(nodesPath) : null;
+  const nodesMap = nodesDoc ? object(nodesDoc.nodes) : {};
+  const routesDoc = fs.existsSync(routesPath) ? readObject(routesPath) : null;
+  const routesMap = routesDoc ? object(routesDoc.routes) : {};
+  const configDoc = fs.existsSync(configPath) ? readObject(configPath) : null;
+  const remoteHostsMap = configDoc ? object(configDoc.remote_hosts) : {};
+
+  const inNodes = Object.hasOwn(nodesMap, oldId);
+  const inConfig = Object.hasOwn(remoteHostsMap, oldId);
+  if (!inNodes && !inConfig) {
+    throw new Error(`未找到节点 ${oldId}。`);
+  }
+
+  const renamedId = newId !== oldId;
+  if (renamedId) {
+    if (Object.hasOwn(nodesMap, newId) || Object.hasOwn(routesMap, newId) || Object.hasOwn(remoteHostsMap, newId)) {
+      throw new Error(`目标节点 ID "${newId}" 已存在，请避免重名冲突。`);
+    }
+    const executable = fleetExecutable();
+    if (executable && inNodes) {
+      const leaseRes = await run(executable, [...fleetBaseArgs(), 'lease', 'show'], 4000, 65_536, undefined, {
+        ...commandEnv(),
+        PYTHONDONTWRITEBYTECODE: '1',
+      }).catch(() => null);
+      if (leaseRes && leaseRes.code === 0) {
+        const parsed = parseObject(leaseRes.stdout.toString());
+        const hasActiveLease = Array.isArray(parsed.leases) && parsed.leases.some((item) => {
+          const l = object(item);
+          return string(l.node_id) === oldId && l.state === 'active';
+        });
+        if (hasActiveLease) {
+          throw new Error('该节点当前存在活动租约，请等待任务释放后再修改节点 ID。');
+        }
+      }
+    }
+  }
+
+  const currentDisplay =
+    string(object(nodesMap[oldId]).display_name) ||
+    string(object(remoteHostsMap[oldId]).display_name) ||
+    oldId;
+  const finalDisplayName = cleanDisplayName ?? currentDisplay;
+  const updatedFiles: string[] = [];
+
+  // 1. Update ${instance}/fleet/nodes.json
+  if (nodesPath && nodesDoc && inNodes) {
+    const nextNodeEntry: Fields = {
+      ...object(nodesMap[oldId]),
+      display_name: finalDisplayName,
+    };
+    const nextDoc: Fields = {
+      ...nodesDoc,
+      nodes: renameKeyPreservingOrder(nodesMap, oldId, newId, nextNodeEntry),
+    };
+    if (renamedId) {
+      if (nextDoc.flagship_node_id === oldId) {
+        nextDoc.flagship_node_id = newId;
+      }
+      if (Array.isArray(nextDoc.desired_unregistered)) {
+        nextDoc.desired_unregistered = nextDoc.desired_unregistered.map((id) => (id === oldId ? newId : id));
+      }
+      if (nextDoc.runner_roles && typeof nextDoc.runner_roles === 'object' && !Array.isArray(nextDoc.runner_roles)) {
+        const nextRoles: Fields = {};
+        for (const [role, arr] of Object.entries(object(nextDoc.runner_roles))) {
+          nextRoles[role] = Array.isArray(arr) ? arr.map((id) => (id === oldId ? newId : id)) : arr;
+        }
+        nextDoc.runner_roles = nextRoles;
+      }
+      if (nextDoc.runner_bindings && typeof nextDoc.runner_bindings === 'object' && !Array.isArray(nextDoc.runner_bindings)) {
+        const nextBindings: Fields = {};
+        for (const [role, rawBinding] of Object.entries(object(nextDoc.runner_bindings))) {
+          const binding = object(rawBinding);
+          nextBindings[role] = binding.node_id === oldId ? { ...binding, node_id: newId } : rawBinding;
+        }
+        nextDoc.runner_bindings = nextBindings;
+      }
+    }
+    atomicWriteJsonFormatted(nodesPath, nextDoc, 0o644);
+    updatedFiles.push(nodesPath);
+  }
+
+  // 2. Update sibling Fleet SSOT contracts when node_id changes
+  if (renamedId && instanceDir) {
+    const fleetJsonPath = path.join(instanceDir, 'fleet', 'fleet.json');
+    if (fs.existsSync(fleetJsonPath)) {
+      const fleetDoc = readObject(fleetJsonPath);
+      const wp = object(fleetDoc.workflow_projection);
+      if (wp.flagship_node_id === oldId) {
+        fleetDoc.workflow_projection = { ...wp, flagship_node_id: newId };
+        atomicWriteJsonFormatted(fleetJsonPath, fleetDoc, 0o644);
+        updatedFiles.push(fleetJsonPath);
+      }
+    }
+
+    const devEnvPath = path.join(instanceDir, 'fleet', 'development-environment.json');
+    if (fs.existsSync(devEnvPath)) {
+      const devDoc = readObject(devEnvPath);
+      const macos = object(devDoc.macos);
+      const hb = object(macos.homebrew_profiles);
+      const profiles = object(hb.profiles);
+      let changed = false;
+      const nextProfiles: Fields = {};
+      for (const [profKey, rawProf] of Object.entries(profiles)) {
+        const prof = object(rawProf);
+        if (Array.isArray(prof.node_ids) && prof.node_ids.includes(oldId)) {
+          changed = true;
+          nextProfiles[profKey] = {
+            ...prof,
+            node_ids: prof.node_ids.map((id) => (id === oldId ? newId : id)),
+          };
+        } else {
+          nextProfiles[profKey] = rawProf;
+        }
+      }
+      if (changed) {
+        devDoc.macos = {
+          ...macos,
+          homebrew_profiles: { ...hb, profiles: nextProfiles },
+        };
+        atomicWriteJsonFormatted(devEnvPath, devDoc, 0o644);
+        updatedFiles.push(devEnvPath);
+      }
+    }
+
+    const wsProfilesPath = path.join(instanceDir, 'fleet', 'workspace-profiles.json');
+    if (fs.existsSync(wsProfilesPath)) {
+      const wsDoc = readObject(wsProfilesPath);
+      const profiles = object(wsDoc.profiles);
+      let changed = false;
+      const nextProfiles: Fields = {};
+      for (const [profKey, rawProf] of Object.entries(profiles)) {
+        const prof = object(rawProf);
+        if (Array.isArray(prof.node_ids) && prof.node_ids.includes(oldId)) {
+          changed = true;
+          nextProfiles[profKey] = {
+            ...prof,
+            node_ids: prof.node_ids.map((id) => (id === oldId ? newId : id)),
+          };
+        } else {
+          nextProfiles[profKey] = rawProf;
+        }
+      }
+      if (changed) {
+        wsDoc.profiles = nextProfiles;
+        atomicWriteJsonFormatted(wsProfilesPath, wsDoc, 0o644);
+        updatedFiles.push(wsProfilesPath);
+      }
+    }
+  }
+
+  // 3. Update ~/.config/opl-flow/fleet/routes.json
+  if (renamedId && routesDoc && Object.hasOwn(routesMap, oldId)) {
+    const nextRoutesDoc: Fields = {
+      ...routesDoc,
+      routes: renameKeyPreservingOrder(routesMap, oldId, newId),
+    };
+    atomicWriteJsonFormatted(routesPath, nextRoutesDoc, 0o600);
+    updatedFiles.push(routesPath);
+  }
+
+  // 4. Update ~/.config/opl-gemini-companion/config.json if host override exists
+  if (configDoc && inConfig) {
+    const prevOverride = object(remoteHostsMap[oldId]);
+    const nextOverride: Fields = { ...prevOverride };
+    if (!inNodes || Object.hasOwn(prevOverride, 'display_name')) {
+      nextOverride.display_name = finalDisplayName;
+    }
+    const nextConfigDoc: Fields = {
+      ...configDoc,
+      remote_hosts: renameKeyPreservingOrder(remoteHostsMap, oldId, newId, nextOverride),
+    };
+    atomicWriteJsonFormatted(configPath, nextConfigDoc, 0o600);
+    updatedFiles.push(configPath);
+  }
+
+  // 5. Update local self-inventory node_id if renaming local host
+  if (renamedId) {
+    const resolvedFleetState = explicitFleetState || path.join(home(), '.local/state/opl-flow/fleet');
+    const inventoryPath = path.join(resolvedFleetState, 'inventory.json');
+    if (fs.existsSync(inventoryPath)) {
+      const invDoc = readObject(inventoryPath);
+      if (invDoc.node_id === oldId) {
+        invDoc.node_id = newId;
+        atomicWriteJsonFormatted(inventoryPath, invDoc, 0o600);
+        updatedFiles.push(inventoryPath);
+      }
+    }
+  }
+
+  if (process.env.OPL_SKIP_BRIDGE_PROBE_ON_IDENTITY_UPDATE !== '1') {
+    await probeFleetNodesForBridge(stateRoot).catch(() => {});
+  }
+
+  return {
+    node_id: newId,
+    previous_node_id: oldId,
+    display_name: finalDisplayName,
+    renamed_id: renamedId,
+    updated_files: updatedFiles,
+  };
+}

@@ -1,0 +1,38 @@
+{
+  "repository": "https://github.com/liguobao/ds-harness-remote",
+  "revision": "f214c5abb39434d0e8358956bfca8d4529981fee",
+  "license": "MIT",
+  "composition": "Public Host classes only; no HostPluginRuntime, Codex domain, ACP runtime or generic loopback proxy is instantiated.",
+  "rtc_bundle": {
+    "entry": "rtc-entry.mjs",
+    "runtime": "official_loadNodeRtcFactory_with_native_optional_and_bundled_werift_fallback",
+    "dependencies": {
+      "werift": "0.26.0"
+    },
+    "optional_external": [
+      "@roamhq/wrtc"
+    ],
+    "builder": "esbuild@0.25.12",
+    "upstream_sources_modified": false
+  },
+  "source_distribution": "opl-studio/vendor/dsh-remote",
+  "source_provenance_sha256": "d60808c91602641ac65fafa047f651fe0814f67b7eb62a67530e8a7619626884",
+  "files": {
+    "LICENSE": {
+      "source": "LICENSE",
+      "sha256": "6e41a78bbbe0c3ed54d085b661eb5af5a7836f4d40460d54f1469f43b386285d"
+    },
+    "host.mjs": {
+      "source": "packages/plugin/dist/index.js",
+      "sha256": "1228fd885bce1b14973bbf4849d37bcc1b90926d03a435865727f6abfe887469"
+    },
+    "loopback.mjs": {
+      "generated_from": "loopback.ts",
+      "sha256": "8519ace8a7d429d4b1c7a9fb8fe4193c24144401499588175139630811cc3f70"
+    },
+    "rtc.mjs": {
+      "generated_from": "rtc-entry.mjs",
+      "sha256": "b4b176e64c018bc33745dca67c633f82e4db0b9ab7c74bfbe6672205dd9498f6"
+    }
+  }
+}

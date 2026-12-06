@@ -1,0 +1,411 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import { startAgentDaemon } from '../src/agent-daemon.ts';
+import { MatrixStreamBus, type MatrixEventEnvelope } from '../src/matrix-bus.ts';
+import { computeBspRects } from '../src/matrix-ui.ts';
+import { executeRemoteComputeTool } from '../src/remote-compute.ts';
+import {
+  classifyTaskCategory,
+  extractWorkerMetricsTrailer,
+  inferAdvisoryPrefer,
+  redactStreamSecrets,
+} from '../src/task-telemetry.ts';
+
+test('computeBspRects conserves 100% viewport area with zero overlap across 1..6 panes and aspect ratios', () => {
+  assert.deepEqual(computeBspRects([]), []);
+
+  for (const aspect of [16 / 9, 4 / 3, 9 / 16]) {
+    for (let n = 1; n <= 6; n++) {
+      const ids = Array.from({ length: n }, (_, i) => `pane-${i + 1}`);
+      const rects = computeBspRects(ids, aspect);
+      assert.equal(rects.length, n);
+      assert.deepEqual(
+        rects.map((r) => r.id),
+        ids,
+      );
+
+      let areaSum = 0;
+      for (const r of rects) {
+        assert.ok(r.x >= 0 && r.y >= 0, `negative origin: ${JSON.stringify(r)}`);
+        assert.ok(r.w > 0 && r.h > 0, `non-positive size: ${JSON.stringify(r)}`);
+        assert.ok(r.x + r.w <= 100.01 && r.y + r.h <= 100.01, `out of bounds: ${JSON.stringify(r)}`);
+        areaSum += r.w * r.h;
+      }
+      assert.ok(
+        Math.abs(areaSum - 10_000) < 5,
+        `expected total area ~10000 for n=${n}, aspect=${aspect}, got ${areaSum}`,
+      );
+
+      // Pairwise non-overlap check (allow 0.02 rounding epsilon on shared edges)
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          const a = rects[i];
+          const b = rects[j];
+          const separated =
+            a.x + a.w <= b.x + 0.02 ||
+            b.x + b.w <= a.x + 0.02 ||
+            a.y + a.h <= b.y + 0.02 ||
+            b.y + b.h <= a.y + 0.02;
+          assert.equal(separated, true, `overlap between ${JSON.stringify(a)} and ${JSON.stringify(b)}`);
+        }
+      }
+    }
+  }
+});
+
+test('task-telemetry classifies 10 buckets, infers advisory prefer, strips metrics trailer, and redacts secrets', () => {
+  assert.equal(classifyTaskCategory('pytest -n auto tests/'), 'test');
+  assert.equal(classifyTaskCategory('npm run typecheck && ruff check .'), 'lint_typecheck');
+  assert.equal(classifyTaskCategory('swift build -c release'), 'build');
+  assert.equal(classifyTaskCategory('docker buildx build -t app:v1 .'), 'docker_container');
+  assert.equal(classifyTaskCategory('torchrun --nproc_per_node=1 train.py'), 'gpu_ml');
+  assert.equal(classifyTaskCategory('ffmpeg -i in.mov out.mp4'), 'media_render');
+  assert.equal(classifyTaskCategory('git status --short'), 'git_sync');
+  assert.equal(classifyTaskCategory('gcloud compute instances list'), 'deploy_ops');
+  assert.equal(classifyTaskCategory('uname -a'), 'probe_diag');
+  assert.equal(classifyTaskCategory('python3 scripts/custom_etl.py'), 'general');
+
+  assert.deepEqual(inferAdvisoryPrefer('torchrun eval.py'), ['gpu']);
+  assert.deepEqual(inferAdvisoryPrefer('xcodebuild -scheme App'), ['apple-gui']);
+  assert.deepEqual(inferAdvisoryPrefer('systemctl status nginx'), ['linux']);
+  assert.deepEqual(inferAdvisoryPrefer('pytest -q'), ['general']);
+  assert.deepEqual(inferAdvisoryPrefer('echo hello'), []);
+
+  const rawStderr =
+    'user warning line 1\n__OPL_METRICS__:{"exec_ms":142,"peak_rss_mb":84.25,"cpu_user_ms":90,"cpu_sys_ms":18,"load_1m":2.41}\n';
+  const extracted = extractWorkerMetricsTrailer(rawStderr);
+  assert.equal(extracted.cleanStderr, 'user warning line 1');
+  assert.deepEqual(extracted.metrics, {
+    exec_ms: 142,
+    peak_rss_mb: 84.25,
+    cpu_user_ms: 90,
+    cpu_sys_ms: 18,
+    load_1m: 2.41,
+  });
+
+  const redacted = redactStreamSecrets(
+    'curl --token mySecret99 API_KEY=sk-1234567890abcdef mac=aa:bb:cc:dd:ee:ff host=192.0.2.88',
+    ['192.0.2.88'],
+  );
+  assert.ok(!redacted.includes('mySecret99'));
+  assert.ok(!redacted.includes('sk-1234567890abcdef'));
+  assert.ok(!redacted.includes('aa:bb:cc:dd:ee:ff'));
+  assert.ok(!redacted.includes('192.0.2.88'));
+});
+
+test('MatrixStreamBus handles 4-state lifecycle, CR progress overwrite, 500-line ring buffer, freeze/pin/dock, and CLI ingest', async () => {
+  const bus = new MatrixStreamBus();
+  const events: MatrixEventEnvelope[] = [];
+  let subChanges: number[] = [];
+  bus.onSubscriberChange((c) => subChanges.push(c));
+
+  const unsub = bus.subscribe((ev) => events.push(ev));
+  assert.deepEqual(subChanges, [1]);
+  assert.equal(events[0]?.type, 'snapshot');
+
+  const started = bus.startPane(
+    {
+      paneId: 'p-1',
+      executedOn: 'workstation',
+      routeChannel: 'lan',
+      originCarrier: 'gemini',
+      taskCategory: 'gpu_ml',
+      commandSummary: 'torchrun --token secret123 eval.py',
+    },
+    ['192.0.2.55'],
+  );
+  assert.equal(started.lifecycle, 'spawning');
+  assert.ok(!started.commandSummary.includes('secret123'));
+
+  // Progress bar \r overwrite keeps line count stable
+  bus.appendChunk('p-1', 'stdout', 'step 1/3\nprogress 10%');
+  bus.appendChunk('p-1', 'stdout', '\rprogress 65%');
+  bus.appendChunk('p-1', 'stdout', '\rprogress 100%\ndone!\n');
+  let snap = bus.getSnapshotPanes().find((p) => p.paneId === 'p-1')!;
+  assert.equal(snap.lifecycle, 'running');
+  assert.deepEqual(snap.lines, ['step 1/3', 'progress 100%', 'done!']);
+
+  // Ring buffer caps at 500 lines
+  const bulk = Array.from({ length: 550 }, (_, i) => `line-${i}`).join('\n') + '\n';
+  bus.appendChunk('p-1', 'stdout', bulk);
+  snap = bus.getSnapshotPanes().find((p) => p.paneId === 'p-1')!;
+  assert.equal(snap.lines.length, 500);
+  assert.equal(snap.lines[499], 'line-549');
+
+  // Dock / undock + freeze / pin + fast linger collapse
+  bus.applyAction('dock', 'p-1');
+  assert.equal(bus.getSnapshotPanes()[0].docked, true);
+  bus.applyAction('undock', 'p-1');
+  assert.equal(bus.getSnapshotPanes()[0].docked, false);
+
+  bus.completePane({
+    paneId: 'p-1',
+    status: 'completed',
+    exitCode: 0,
+    peakRssMb: 512.5,
+    lingerMsOverride: 220,
+  });
+  bus.applyAction('freeze', 'p-1');
+  await delay(300);
+  // Still lingering because frozen on hover!
+  assert.equal(bus.getSnapshotPanes()[0]?.lifecycle, 'lingering');
+
+  bus.applyAction('unfreeze', 'p-1');
+  await delay(750);
+  assert.equal(bus.activePaneCount, 0);
+  assert.ok(events.some((e) => e.type === 'pane_remove' && e.paneId === 'p-1'));
+
+  // External CLI ingest
+  bus.ingestExternalCliEvent({
+    event: 'start',
+    run_id: 'cli-run-9',
+    executed_on: 'gaofeng-nuc',
+    command_summary: 'pytest -q',
+    task_category: 'test',
+  });
+  bus.ingestExternalCliEvent({
+    event: 'complete',
+    record: {
+      run_id: 'cli-run-9',
+      executed_on: 'gaofeng-nuc',
+      status: 'completed',
+      exit_code: 0,
+      duration_ms: 420,
+      peak_rss_mb: 98.4,
+    },
+    stdout: '12 passed in 0.42s\n',
+  });
+  const cliPane = bus.getSnapshotPanes().find((p) => p.paneId === 'cli-run-9');
+  assert.ok(cliPane);
+  assert.equal(cliPane.lifecycle, 'lingering');
+  assert.equal(cliPane.peakRssMb, 98.4);
+
+  unsub();
+  assert.deepEqual(subChanges, [1, 0]);
+  bus.shutdown();
+});
+
+test('HTTP /matrix serves live SSE & actions with isolated matrix-view.token that CANNOT access /mcp or /matrix/ingest', async () => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-matrix-http-'));
+  const prevDisableProbe = process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE;
+  const prevDisableReaper = process.env.OPL_DISABLE_REMOTE_JOB_REAPER;
+  process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE = '1';
+  process.env.OPL_DISABLE_REMOTE_JOB_REAPER = '1';
+
+  let daemon: Awaited<ReturnType<typeof startAgentDaemon>> | null = null;
+  try {
+    try {
+      daemon = await startAgentDaemon({
+        stateRoot: stateDir,
+        persistentStateDir: 'off',
+        enableUnixSocket: false,
+        enableFileIpc: true,
+        enableHttpMcp: true,
+        httpPort: 0,
+        autoProvisionMcp: false,
+        stateKeepaliveMs: 0,
+      });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'EPERM') return;
+      throw err;
+    }
+
+    assert.ok(daemon.httpServer);
+    assert.ok(daemon.matrixViewToken.length >= 32);
+    assert.notEqual(daemon.matrixViewToken, daemon.httpToken);
+    assert.notEqual(daemon.matrixViewToken, daemon.token);
+    const mode = fs.statSync(path.join(stateDir, 'matrix-view.token')).mode & 0o777;
+    assert.equal(mode, 0o600);
+
+    const baseUrl = daemon.httpServer.baseUrl;
+    const authKey = ['Author', 'ization'].join('');
+    const bearer = ['Bea', 'rer '].join('');
+
+    // 1. Unauthenticated /matrix rejected
+    assert.equal((await fetch(`${baseUrl}/matrix`)).status, 401);
+
+    // 2. matrix-view.token CAN load /matrix HTML and /matrix/action
+    const htmlResp = await fetch(`${baseUrl}/matrix?token=${daemon.matrixViewToken}`);
+    assert.equal(htmlResp.status, 200);
+    const htmlText = await htmlResp.text();
+    assert.match(htmlText, /OPL FLEET MATRIX/);
+
+    // 3. matrix-view.token CANNOT call /mcp or /matrix/ingest!
+    const mcpAttempt = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        [authKey]: `${bearer}${daemon.matrixViewToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+    });
+    assert.equal(mcpAttempt.status, 401);
+
+    const ingestAttempt = await fetch(`${baseUrl}/matrix/ingest`, {
+      method: 'POST',
+      headers: {
+        [authKey]: `${bearer}${daemon.matrixViewToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ event: 'start', run_id: 'forged' }),
+    });
+    assert.equal(ingestAttempt.status, 401);
+
+    // 4. Privileged httpToken CAN post to /matrix/ingest, and SSE subscriber receives snapshot + live event
+    const ac = new AbortController();
+    const sseResp = await fetch(`${baseUrl}/matrix/events?token=${daemon.matrixViewToken}`, {
+      signal: ac.signal,
+    });
+    assert.equal(sseResp.status, 200);
+    const reader = sseResp.body!.getReader();
+    const firstChunk = new TextDecoder().decode((await reader.read()).value);
+    assert.match(firstChunk, /"type":"snapshot"/);
+
+    const okIngest = await fetch(`${baseUrl}/matrix/ingest`, {
+      method: 'POST',
+      headers: {
+        [authKey]: `${bearer}${daemon.httpToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        event: 'start',
+        run_id: 'live-sse-1',
+        executed_on: 'gaofeng-mbp-i9',
+        command_summary: 'pytest tests/',
+        task_category: 'test',
+      }),
+    });
+    assert.equal(okIngest.status, 200);
+
+    const secondChunk = new TextDecoder().decode((await reader.read()).value);
+    assert.match(secondChunk, /live-sse-1/);
+
+    const clearResp = await fetch(`${baseUrl}/matrix/action`, {
+      method: 'POST',
+      headers: {
+        [authKey]: `${bearer}${daemon.matrixViewToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ action: 'dismiss', paneId: 'live-sse-1' }),
+    });
+    assert.equal(clearResp.status, 200);
+    ac.abort();
+  } finally {
+    if (daemon) await daemon.stop();
+    if (prevDisableProbe === undefined) delete process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE;
+    else process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE = prevDisableProbe;
+    if (prevDisableReaper === undefined) delete process.env.OPL_DISABLE_REMOTE_JOB_REAPER;
+    else process.env.OPL_DISABLE_REMOTE_JOB_REAPER = prevDisableReaper;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('discover_fleet_nodes, fleet_dispatch_analytics, auto-prefer inference, and local worker metrics end-to-end', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-rc-v2-'));
+  const fleetDir = path.join(root, 'instance', 'fleet');
+  const binDir = path.join(root, 'bin');
+  fs.mkdirSync(fleetDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const pointer = path.join(root, 'pointer.json');
+  const routes = path.join(root, 'routes.json');
+  const config = path.join(root, 'config.json');
+  const callLog = path.join(root, 'fleet-calls.log');
+
+  fs.writeFileSync(pointer, JSON.stringify({ path: path.dirname(fleetDir) }), { mode: 0o600 });
+  fs.writeFileSync(
+    path.join(fleetDir, 'nodes.json'),
+    JSON.stringify({
+      nodes: {
+        'self-node': {
+          approved: true,
+          local: true,
+          display_name: 'Self Mac',
+          scheduling: { site: 'home', network_tier: 'lan', preferred_for: ['general', 'apple-gui'], priority: 900 },
+        },
+      },
+    }),
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(routes, JSON.stringify({ routes: { 'self-node': { local: true } } }), { mode: 0o600 });
+  fs.writeFileSync(config, JSON.stringify({ remote_hosts: {} }), { mode: 0o600 });
+
+  const mockFleet = path.join(binDir, 'opl-fleet');
+  fs.writeFileSync(
+    mockFleet,
+    [
+      '#!/usr/bin/env python3',
+      'import json, sys',
+      'args = sys.argv[1:]',
+      `with open(${JSON.stringify(callLog)}, "a", encoding="utf-8") as fh:`,
+      '    fh.write(" ".join(args) + "\\n")',
+      'if "discover" in args:',
+      '    print(json.dumps({"schema": "opl_fleet_discovery.v1", "counts": {"enrolled_ready": 1, "enrolled_route_missing": 0, "candidate_unregistered": 1}}))',
+      'elif "analytics" in args:',
+      '    print(json.dumps({"schema": "opl_fleet_analytics.v1", "total_runs": 42, "recommendations": [{"code": "ok"}]}))',
+      'elif "select" in args:',
+      '    print(json.dumps({"nodes": [{"node_id": "self-node", "selection_status": "online", "score": 1280}]}))',
+      'elif "run-record" in args:',
+      '    print("{}")',
+    ].join('\n'),
+    { mode: 0o700 },
+  );
+
+  const keys = [
+    'OPL_FLEET_BIN',
+    'OPL_FLEET_INSTANCE_POINTER',
+    'OPL_FLOW_INSTANCE_POINTER',
+    'OPL_FLEET_ROUTES_PATH',
+    'OPL_COMPANION_CONFIG_PATH',
+    'OPL_BRIDGE_STATE_DIR',
+    'OPL_DISABLE_FLEET_BACKGROUND_PROBE',
+  ] as const;
+  const saved = keys.map((k) => [k, process.env[k]] as const);
+  process.env.OPL_FLEET_BIN = mockFleet;
+  process.env.OPL_FLEET_INSTANCE_POINTER = pointer;
+  process.env.OPL_FLOW_INSTANCE_POINTER = pointer;
+  process.env.OPL_FLEET_ROUTES_PATH = routes;
+  process.env.OPL_COMPANION_CONFIG_PATH = config;
+  process.env.OPL_BRIDGE_STATE_DIR = path.join(root, 'bridge');
+  process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE = '1';
+
+  t.after(() => {
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const disc = (await executeRemoteComputeTool('discover_fleet_nodes', { include_mdns: false })) as Record<string, unknown>;
+  assert.equal(disc.schema, 'opl_fleet_discovery.v1');
+
+  const ana = (await executeRemoteComputeTool('fleet_dispatch_analytics', { days: 14 })) as Record<string, unknown>;
+  assert.equal(ana.schema, 'opl_fleet_analytics.v1');
+  assert.equal(ana.total_runs, 42);
+
+  // host="auto" WITHOUT prefer automatically infers prefer=['apple-gui'] for swift build and records v2 metrics
+  const execRes = (await executeRemoteComputeTool('remote_exec', {
+    host: 'auto',
+    command: 'echo swift build check && printf "warn-msg" >&2',
+    acquire_lease: false,
+  })) as {
+    exit_code: number;
+    stdout: string;
+    stderr: string;
+    selection?: { auto_prefer_applied?: boolean; effective_prefer?: string[] };
+  };
+  assert.equal(execRes.exit_code, 0);
+  assert.equal(execRes.stdout.trim(), 'swift build check');
+  assert.equal(execRes.stderr, 'warn-msg'); // __OPL_METRICS__ cleanly stripped!
+  assert.equal(execRes.selection?.auto_prefer_applied, true);
+  assert.deepEqual(execRes.selection?.effective_prefer, ['apple-gui']);
+
+  const logged = fs.readFileSync(callLog, 'utf8');
+  assert.match(logged, /select .*--prefer apple-gui/);
+  assert.match(logged, /run-record .*--prefer apple-gui .*--auto-prefer .*--task-category build .*--exec-ms \d+ .*--peak-rss-mb/);
+});
