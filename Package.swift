@@ -42,7 +42,7 @@ let package = Package(
         .testTarget(name: "OPLFleetAgentCoreTests", dependencies: ["OPLFleetAgentCore"], path: "modules/pulse-fuel/Tests/OPLFleetAgentCoreTests"),
         .testTarget(name: "OPLFleetAgentAppTests", dependencies: ["OPLFleetAgent", "OPLFleetAgentCore"], path: "modules/pulse-fuel/Tests/OPLFleetAgentAppTests"),
         .testTarget(name: "OPLFleetLinkMenuBarTests", dependencies: ["OPLFleetLinkMenuBar"], path: "modules/fleet-link/Tests/OPLFleetLinkMenuBarTests"),
-        .testTarget(name: "GeminiCompanionTests", dependencies: ["GeminiCompanion"], path: "modules/fleet-host/Tests/GeminiCompanionTests"),
+        .testTarget(name: "GeminiCompanionTests", dependencies: ["GeminiCompanion", bridge], path: "modules/fleet-host/Tests/GeminiCompanionTests"),
         .testTarget(name: "CodexModelManagerTests", dependencies: ["CodexModelManager", "CodexModelCore"], path: "modules/gateway/Tests/CodexModelManagerTests"),
     ],
     swiftLanguageModes: [.v5]

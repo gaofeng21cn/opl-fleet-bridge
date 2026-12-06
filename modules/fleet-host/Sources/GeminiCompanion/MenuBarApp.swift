@@ -721,8 +721,6 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                     return (true, false, "")
                 }
 
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: nodeResolved.path)
                 let inlineScript = """
                 import { updateFleetNodeIdentity } from './src/remote-compute.ts';
                 const args = {
@@ -737,8 +735,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                   process.exit(1);
                 }
                 """
-                proc.arguments = nodeResolved.tsFlags + ["--input-type=module", "-e", inlineScript]
-                proc.currentDirectoryURL = URL(fileURLWithPath: runtimeDir)
+                let args = nodeResolved.tsFlags + ["--input-type=module", "-e", inlineScript]
 
                 var env = ProcessInfo.processInfo.environment
                 env["HOME"] = home
@@ -750,19 +747,17 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                     env["OPL_TARGET_DISPLAY_NAME"] = displayName
                 }
                 env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
-                proc.environment = env
 
-                let errPipe = Pipe()
-                proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = errPipe
-
-                let launched = (try? proc.run()) != nil
-                if launched {
-                    proc.waitUntilExit()
+                guard let result = EmbeddedLifecycle.captureProcessOutput(
+                    URL(fileURLWithPath: nodeResolved.path),
+                    arguments: args,
+                    environment: env,
+                    currentDirectoryURL: URL(fileURLWithPath: runtimeDir)
+                ) else {
+                    return (false, false, "")
                 }
-                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                return (false, launched && proc.terminationStatus == 0, errText)
+                let errText = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (false, result.terminationStatus == 0, errText)
             }.value
 
             guard let self else { return }
@@ -808,21 +803,11 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     // MARK: - Daemon Supervision & Snapshot Collection
 
     nonisolated private static func probeNodeVersion(_ path: String) -> (major: Int, minor: Int)? {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: path)
-        proc.arguments = ["-p", "process.versions.node"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = Pipe()
-        do {
-            try proc.run()
-        } catch {
-            return nil
-        }
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0 else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let result = EmbeddedLifecycle.captureProcessOutput(
+            URL(fileURLWithPath: path),
+            arguments: ["-p", "process.versions.node"]
+        ), result.terminationStatus == 0 else { return nil }
+        let raw = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let parts = raw.split(separator: ".")
         guard parts.count >= 2, let major = Int(parts[0]), let minor = Int(parts[1]) else {
             return nil
@@ -920,8 +905,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
         task.arguments = ["bootout", "gui/\(uid)/\(launchAgentLabel)"]
-        task.standardOutput = Pipe()
-        task.standardError = Pipe()
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
         try? task.run()
         task.waitUntilExit()
     }

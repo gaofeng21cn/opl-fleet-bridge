@@ -89,6 +89,8 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
               args.prefix(2).contains(where: { $0.hasPrefix("/Applications/OPL Fleet Link.app/Contents/") })
         else { return true }
         let process = makeProcess(URL(fileURLWithPath: "/bin/launchctl"), ["bootout", "gui/\(getuid())", plist.path], embedded: false)
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
             process.waitUntilExit()
@@ -415,15 +417,11 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func cleanupResidualHelpers() {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/ps")
-        process.arguments = ["-axo", "pid=,ppid=,command="]
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return }
-        process.waitUntilExit()
-        let text = String(data: output.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        guard let result = EmbeddedLifecycle.captureProcessOutput(
+            URL(fileURLWithPath: "/bin/ps"),
+            arguments: ["-axo", "pid=,ppid=,command="]
+        ) else { return }
+        let text = result.stdout
         let helperNames: Set<String> = ["OPLPulseFuelPlugin", "OPLFleetLinkPlugin", "OPLFleetHostPlugin"]
         let activeSlotPIDs = Set(bus.readActiveSlots().values.map(\.pid))
         for line in text.split(whereSeparator: \.isNewline) {

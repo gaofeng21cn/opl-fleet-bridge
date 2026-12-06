@@ -1,3 +1,4 @@
+import BridgePanels
 import Foundation
 import XCTest
 
@@ -250,5 +251,16 @@ final class GeminiAutoApproverTests: XCTestCase {
                 hasGuiSession: true
             )
         )
+    }
+
+    func testCaptureProcessOutputDrainsLargeStdoutWithoutDeadlocking() {
+        let result = BridgePanels.EmbeddedLifecycle.captureProcessOutput(
+            URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "python3 - <<'PY'\nimport sys\nsys.stdout.write('X' * 160000)\nsys.stderr.write('E' * 80000)\nPY"]
+        )
+        XCTAssertNotNil(result)
+        XCTAssertEqual(result?.terminationStatus, 0)
+        XCTAssertEqual(result?.stdout.count, 160_000)
+        XCTAssertEqual(result?.stderr.count, 80_000)
     }
 }
