@@ -10,8 +10,12 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import {
   executeRemoteComputeTool,
+  extractAntigravityQuotaSidecar,
+  extractCodexOAuthQuotaSidecar,
   mergeFuelQuotaEntries,
+  parseSafariBinaryCookiesForDomains,
   reapInflightRemoteJobsOnce,
+  refreshFuelQuotaCacheOnce,
   remoteTools,
   remoteToolTimeout,
   resetWakeGuardForTests,
@@ -1718,5 +1722,151 @@ test('P0+P1+P2: accurate exit-124 vs worker timeout, SIGTERM grace, category def
   const vanishedRec = snap.recent_dispatches.find((d) => d.run_id === `rc-job-${missingJobId}`);
   assert.equal(vanishedRec?.status, 'unknown');
   assert.match(vanishedRec?.failure_excerpt || '', /清理/);
+});
+
+test('native quota extractors, Safari cookie parser, and refreshFuelQuotaCacheOnce work without codexbar', async (t) => {
+  // 1. extractAntigravityQuotaSidecar handles both RetrieveUserQuotaSummary & `agy usage --json`
+  const fromHub = extractAntigravityQuotaSidecar(
+    {
+      response: {
+        groups: [
+          {
+            displayName: 'Gemini Models',
+            buckets: [
+              { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.72, resetTime: '2026-12-13T00:07:41Z' },
+              { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.84, resetTime: '2026-12-07T11:07:41Z' },
+            ],
+          },
+        ],
+      },
+    },
+    '2026-12-07T08:00:00Z',
+  );
+  assert.ok(fromHub);
+  assert.equal(fromHub.provider, 'antigravity');
+  assert.ok(Math.abs((fromHub.primary as { usedPercent: number }).usedPercent - 16) < 0.01);
+  assert.ok(Math.abs((fromHub.secondary as { usedPercent: number }).usedPercent - 28) < 0.01);
+
+  const fromAgyCli = extractAntigravityQuotaSidecar(
+    {
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.65, reset_time: '2026-12-13T00:07:41Z' },
+                { id: 'gemini-5h', window: '5h', remaining_fraction: 0.9, reset_time: '2026-12-07T11:07:41Z' },
+              ],
+            },
+          ],
+        },
+      },
+    },
+    '2026-12-07T08:00:00Z',
+  );
+  assert.ok(fromAgyCli);
+  assert.ok(Math.abs((fromAgyCli.primary as { usedPercent: number }).usedPercent - 10) < 0.01);
+  assert.ok(Math.abs((fromAgyCli.secondary as { usedPercent: number }).usedPercent - 35) < 0.01);
+
+  // 2. extractCodexOAuthQuotaSidecar converts wham/usage payload cleanly
+  const fromCodex = extractCodexOAuthQuotaSidecar(
+    {
+      plan_type: 'plus',
+      rate_limit: {
+        primary_window: { used_percent: 12, limit_window_seconds: 18000, reset_at: 1796650724 },
+        secondary_window: { used_percent: 34, limit_window_seconds: 604800, reset_after_seconds: 3600 },
+      },
+    },
+    '2026-12-07T08:00:00Z',
+  );
+  assert.ok(fromCodex);
+  assert.equal(fromCodex.provider, 'codex');
+  assert.equal(fromCodex.planType, 'plus');
+  assert.equal((fromCodex.primary as { windowMinutes: number }).windowMinutes, 300);
+  assert.equal((fromCodex.primary as { usedPercent: number }).usedPercent, 12);
+  assert.equal((fromCodex.secondary as { windowMinutes: number }).windowMinutes, 10_080);
+  assert.equal((fromCodex.secondary as { usedPercent: number }).usedPercent, 34);
+
+  // 3. parseSafariBinaryCookiesForDomains filters target domains & requires session cookies
+  const buildCookieRecord = (domain: string, name: string, value: string): Buffer => {
+    const header = Buffer.alloc(56);
+    header.writeUInt32LE(0, 8);
+    const domainBuf = Buffer.from(`${domain}\0`, 'utf8');
+    const nameBuf = Buffer.from(`${name}\0`, 'utf8');
+    const pathBuf = Buffer.from('/\0', 'utf8');
+    const valueBuf = Buffer.from(`${value}\0`, 'utf8');
+    const urlOff = 56;
+    const nameOff = urlOff + domainBuf.length;
+    const pathOff = nameOff + nameBuf.length;
+    const valOff = pathOff + pathBuf.length;
+    const totalSize = valOff + valueBuf.length;
+    header.writeUInt32LE(totalSize, 0);
+    header.writeUInt32LE(urlOff, 16);
+    header.writeUInt32LE(nameOff, 20);
+    header.writeUInt32LE(pathOff, 24);
+    header.writeUInt32LE(valOff, 28);
+    return Buffer.concat([header, domainBuf, nameBuf, pathBuf, valueBuf]);
+  };
+  const buildPage = (records: Buffer[]): Buffer => {
+    const hdr = Buffer.alloc(8 + records.length * 4);
+    hdr.writeUInt32BE(0x00000100, 0);
+    hdr.writeUInt32LE(records.length, 4);
+    let offset = hdr.length;
+    for (let i = 0; i < records.length; i += 1) {
+      hdr.writeUInt32LE(offset, 8 + i * 4);
+      offset += records[i].length;
+    }
+    return Buffer.concat([hdr, ...records, Buffer.alloc(4)]);
+  };
+  const page = buildPage([
+    buildCookieRecord('.google.com', 'SID', 'sid-val'),
+    buildCookieRecord('gemini.google.com', '__Secure-1PSID', 'psid-val'),
+    buildCookieRecord('.example.com', 'TRACKING', 'nope'),
+  ]);
+  const binaryCookies = Buffer.concat([
+    Buffer.from('cook', 'ascii'),
+    (() => {
+      const meta = Buffer.alloc(8);
+      meta.writeUInt32BE(1, 0);
+      meta.writeUInt32BE(page.length, 4);
+      return meta;
+    })(),
+    page,
+  ]);
+  assert.equal(
+    parseSafariBinaryCookiesForDomains(binaryCookies, ['google.com', 'gemini.google.com']),
+    'SID=sid-val; __Secure-1PSID=psid-val',
+  );
+  assert.equal(parseSafariBinaryCookiesForDomains(binaryCookies, ['unmatched.org']), null);
+
+  // 4. refreshFuelQuotaCacheOnce succeeds without `codexbar` using `~/.local/bin/agy` mock
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-fuel-native-'));
+  t.after(() => fs.rmSync(tmpHome, { recursive: true, force: true }));
+  const localBin = path.join(tmpHome, '.local/bin');
+  fs.mkdirSync(localBin, { recursive: true });
+  const mockAgy = path.join(localBin, 'agy');
+  fs.writeFileSync(
+    mockAgy,
+    `#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ]; then
+  printf '%s' '{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-07T11:07:41Z"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.7,"reset_time":"2026-12-13T00:07:41Z"}]}]}}}'
+  exit 0
+fi
+exit 1
+`,
+    { mode: 0o755 },
+  );
+
+  const ok = await refreshFuelQuotaCacheOnce(tmpHome);
+  assert.equal(ok, true);
+  const sidecarPath = path.join(tmpHome, '.local/state/opl-fleet/fuel-plugins/antigravity.json');
+  assert.equal(fs.existsSync(sidecarPath), true);
+  assert.equal(fs.statSync(sidecarPath).mode & 0o777, 0o600);
+  const written = JSON.parse(fs.readFileSync(sidecarPath, 'utf8'));
+  assert.equal(written.provider, 'antigravity');
+  assert.ok(Math.abs(written.primary.usedPercent - 20) < 0.01);
+  assert.ok(Math.abs(written.secondary.usedPercent - 30) < 0.01);
 });
 

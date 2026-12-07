@@ -662,4 +662,206 @@ final class DualTrackFuelCollectorTests: XCTestCase {
     XCTAssertEqual(multi.breakdown(for: .antigravity)?.snapshot.oneMinute.totalTokens, 1_800)
     XCTAssertEqual(multi.breakdown(for: .antigravity)?.snapshot.activeSessions, 2)
   }
+
+  func testDiscoversLiveAntigravityDaemonHubCandidatesAndParsesAgyUsageJSON() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("dual-track-agy-hub-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let now = Date(timeIntervalSince1970: 1_796_632_000)
+    let daemonDir = root.appendingPathComponent(".gemini/antigravity/daemon", isDirectory: true)
+    try FileManager.default.createDirectory(at: daemonDir, withIntermediateDirectories: true)
+
+    let deadHub = daemonDir.appendingPathComponent("hub_1111.json")
+    try Data(#"{"pid":1111,"httpsPort":11110,"httpPort":11111,"csrfToken":"dead-csrf"}"#.utf8)
+      .write(to: deadHub)
+
+    let olderHub = daemonDir.appendingPathComponent("hub_2222.json")
+    try Data(#"{"pid":2222,"httpsPort":22220,"httpPort":22221,"csrfToken":"old-csrf"}"#.utf8)
+      .write(to: olderHub)
+    try FileManager.default.setAttributes(
+      [.modificationDate: now.addingTimeInterval(-120)],
+      ofItemAtPath: olderHub.path
+    )
+
+    let newestHub = daemonDir.appendingPathComponent("hub_3333.json")
+    try Data(#"{"pid":3333,"httpsPort":33330,"httpPort":33331,"csrfToken":"new-csrf"}"#.utf8)
+      .write(to: newestHub)
+    try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: newestHub.path)
+
+    let candidates = AntigravityLocalServerQuotaPlugin.discoverDaemonHubCandidates(
+      homeDirectory: root,
+      pidChecker: { $0 == 2222 || $0 == 3333 }
+    )
+    XCTAssertEqual(candidates.count, 2)
+    XCTAssertEqual(candidates[0].pid, 3333)
+    XCTAssertEqual(candidates[0].ports, [33330, 33331])
+    XCTAssertEqual(candidates[0].csrfToken, "new-csrf")
+    XCTAssertEqual(candidates[0].extensionServerPort, 33331)
+
+    let iso = ISO8601DateFormatter()
+    let reset5hISO = iso.string(from: now.addingTimeInterval(2 * 3600 + 30 * 60))
+    let reset7dISO = iso.string(from: now.addingTimeInterval(5 * 86_400))
+    let agyCLIJSON = """
+      {
+        "status": "SUCCESS",
+        "command": {
+          "name": "usage",
+          "data": {
+            "groups": [
+              {
+                "name": "Gemini Models",
+                "buckets": [
+                  { "id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.675, "reset_time": "\(reset7dISO)" },
+                  { "id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.835, "reset_time": "\(reset5hISO)" }
+                ]
+              }
+            ]
+          }
+        }
+      }
+      """
+    let agyPlugin = AntigravityLocalServerQuotaPlugin(
+      homeDirectory: root,
+      enableLiveProcessProbe: false,
+      customAgyCLIRunner: { Data(agyCLIJSON.utf8) }
+    )
+    let collector = DualTrackFuelCollector(homeDirectory: root, plugins: [agyPlugin])
+    let statuses = collector.collect(now: now)
+    let agy = try XCTUnwrap(statuses.first { $0.providerID == FuelProviderID.antigravity })
+    XCTAssertEqual(agy.sourcePluginID, "agy-cli")
+    XCTAssertEqual(try XCTUnwrap(agy.primaryWindow?.remainingPercent), 83.5, accuracy: 0.01)
+    XCTAssertEqual(try XCTUnwrap(agy.secondaryWindow?.remainingPercent), 67.5, accuracy: 0.01)
+
+    // Verify sentinel 1970-01-01T00:00:00Z renders as idle rather than "已重置"
+    let idleCLIJSON = """
+      {
+        "command": {
+          "name": "usage",
+          "data": {
+            "groups": [
+              {
+                "name": "Gemini Models",
+                "buckets": [
+                  { "id": "gemini-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z" }
+                ]
+              }
+            ]
+          }
+        }
+      }
+      """
+    let idleSnap = try XCTUnwrap(
+      AntigravityLocalServerQuotaPlugin.parseQuotaResponseData(Data(idleCLIJSON.utf8), now: now)
+    )
+    XCTAssertNil(idleSnap.primaryWindow?.resetsAt)
+    XCTAssertEqual(idleSnap.primaryWindow?.resetHint, "未消耗 · 按需起算")
+  }
+
+  func testCodexOAuthPluginCacheInvalidationSessionFallbackAndSidecarNullError() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("dual-track-codex-oauth-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let now = Date(timeIntervalSince1970: 1_796_632_000)
+    let codexHome = root.appendingPathComponent(".codex", isDirectory: true)
+    let sessionsDir = codexHome.appendingPathComponent("sessions/2026/12/07", isDirectory: true)
+    try FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
+
+    let authURL = codexHome.appendingPathComponent("auth.json")
+    try Data(#"{"tokens":{"access_token":"tok-1","account_id":"acct-1"}}"#.utf8).write(to: authURL)
+    try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: authURL.path)
+
+    let reset5hEpoch = Int(now.addingTimeInterval(3 * 3600).timeIntervalSince1970)
+    let reset7dEpoch = Int(now.addingTimeInterval(6 * 86_400).timeIntervalSince1970)
+    let whamJSON = """
+      {
+        "plan_type": "plus",
+        "rate_limit": {
+          "primary_window": { "used_percent": 15, "limit_window_seconds": 18000, "reset_after_seconds": 10800, "reset_at": \(reset5hEpoch) },
+          "secondary_window": { "used_percent": 22, "limit_window_seconds": 604800, "reset_after_seconds": 518400, "reset_at": \(reset7dEpoch) }
+        }
+      }
+      """
+
+    final class FetchRecorder: @unchecked Sendable {
+      var tokens: [(String, String?)] = []
+    }
+    let recorder = FetchRecorder()
+    let oauthPlugin = CodexOAuthQuotaPlugin(
+      codexHome: codexHome,
+      refreshInterval: 180,
+      enableLiveNetworkProbe: false,
+      customFetcher: { token, acct in
+        recorder.tokens.append((token, acct))
+        return Data(whamJSON.utf8)
+      }
+    )
+
+    let snap1 = try XCTUnwrap(oauthPlugin.fetchQuota(for: FuelProviderID.codex, now: now))
+    XCTAssertEqual(recorder.tokens.count, 1)
+    XCTAssertEqual(recorder.tokens[0].0, "tok-1")
+    XCTAssertEqual(recorder.tokens[0].1, "acct-1")
+    XCTAssertEqual(snap1.primaryWindow?.label, "5h 会话窗口")
+    XCTAssertEqual(try XCTUnwrap(snap1.primaryWindow?.remainingPercent), 85.0, accuracy: 0.01)
+    XCTAssertEqual(snap1.secondaryWindow?.label, "7d 周限额")
+    XCTAssertEqual(try XCTUnwrap(snap1.secondaryWindow?.remainingPercent), 78.0, accuracy: 0.01)
+
+    // Warm cache hit within refreshInterval
+    _ = oauthPlugin.fetchQuota(for: FuelProviderID.codex, now: now.addingTimeInterval(10))
+    XCTAssertEqual(recorder.tokens.count, 1)
+
+    // Rotating auth.json mtime invalidates memo cache immediately
+    try Data(#"{"tokens":{"access_token":"tok-2","account_id":"acct-1"}}"#.utf8).write(to: authURL)
+    try FileManager.default.setAttributes(
+      [.modificationDate: now.addingTimeInterval(11)],
+      ofItemAtPath: authURL.path
+    )
+    _ = oauthPlugin.fetchQuota(for: FuelProviderID.codex, now: now.addingTimeInterval(12))
+    XCTAssertEqual(recorder.tokens.count, 2)
+    XCTAssertEqual(recorder.tokens[1].0, "tok-2")
+
+    // CodexSessionQuotaPlugin skips newer gateway rollout with null limits and reads older rollout
+    let nullGatewayLog = sessionsDir.appendingPathComponent("rollout-null.jsonl")
+    try Data(
+      #"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":null,"secondary":null}}}"#
+        .utf8
+    ).write(to: nullGatewayLog)
+    try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: nullGatewayLog.path)
+
+    let validOAuthLog = sessionsDir.appendingPathComponent("rollout-valid.jsonl")
+    try Data(
+      #"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":42.0,"window_minutes":300,"resets_at":\#(reset5hEpoch)}}}}"#
+        .utf8
+    ).write(to: validOAuthLog)
+    try FileManager.default.setAttributes(
+      [.modificationDate: now.addingTimeInterval(-30)],
+      ofItemAtPath: validOAuthLog.path
+    )
+    let sessionSnap = try XCTUnwrap(
+      CodexSessionQuotaPlugin(codexHome: codexHome).fetchQuota(for: FuelProviderID.codex, now: now)
+    )
+    XCTAssertEqual(try XCTUnwrap(sessionSnap.primaryWindow?.remainingPercent), 58.0, accuracy: 0.01)
+
+    // SidecarDirectoryQuotaPlugin tolerates explicit `"error": null`
+    let sidecarDir = root.appendingPathComponent("fuel-plugins", isDirectory: true)
+    try FileManager.default.createDirectory(at: sidecarDir, withIntermediateDirectories: true)
+    let nowISO = ISO8601DateFormatter().string(from: now)
+    let r5hISO = ISO8601DateFormatter().string(from: now.addingTimeInterval(3600))
+    let sidecarWithNullError = """
+      {
+        "error": null,
+        "updatedAt": "\(nowISO)",
+        "primary": { "windowMinutes": 300, "usedPercent": 19.0, "resetsAt": "\(r5hISO)" }
+      }
+      """
+    try Data(sidecarWithNullError.utf8).write(to: sidecarDir.appendingPathComponent("gemini_app.json"))
+    let sidecarSnap = try XCTUnwrap(
+      SidecarDirectoryQuotaPlugin(directoryURL: sidecarDir).fetchQuota(
+        for: FuelProviderID.geminiApp,
+        now: now
+      )
+    )
+    XCTAssertEqual(try XCTUnwrap(sidecarSnap.primaryWindow?.remainingPercent), 81.0, accuracy: 0.01)
+  }
 }
