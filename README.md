@@ -2,17 +2,21 @@
 
 # OPL Fleet Bridge
 
-OPL Fleet Bridge v1.0.0 is the single cross-platform home for the One Person Lab fleet companion. It brings local activity and fuel, OPL Link remote control, model gateway configuration, and fleet compute into one product. The repository provides a native macOS menu bar app, a Windows system tray host, and a headless Linux host.
+OPL Fleet Bridge is the single cross-platform home for the One Person Lab fleet companion. It brings local activity and fuel, OPL Link remote control, model gateway configuration, and fleet compute into one product. The repository provides a native macOS menu bar app, a Windows system tray host, and a headless Linux host.
 
 ## Install and update
 
-Download the signed macOS DMG from the [v1.0.0 release](https://github.com/gaofeng21cn/opl-fleet-bridge/releases/tag/v1.0.0). The official One Person Lab Stable macOS arm64 shell installer also provisions Bridge alongside the workbench for OPL Link. It downloads the pinned Bridge DMG, verifies the digest and Developer ID signatures, and delegates to the bundled installer. The installer places Bridge in `/Applications`, launches it, and keeps an equal or newer installed build. [One Person Lab installer](https://github.com/gaofeng21cn/one-person-lab-app/blob/main/install.sh) · [Bridge installer](scripts/install-from-opl-app.sh)
+Use the signed, self-contained macOS DMG for a standalone install. For a managed first install, the OPL App installer can verify the pinned archive digest, extract `OPL-Fleet-Bridge-Embedded.tar.zst`, and pass the extracted app to `Contents/Resources/install-from-opl-app.sh`. The script verifies the Developer ID signature, bundle identifier, and Team ID `SVVC4TA784`, installs into `/Applications`, and launches Bridge in the background. It keeps an equal or newer installed build. The embedded app uses shared Node.js 24+ from the OPL runtime or a local installation. [macOS releases](https://github.com/gaofeng21cn/opl-fleet-bridge/releases) · [Managed installer entry point](scripts/install-from-opl-app.sh)
 
-The product version comes from [product-version.json](product-version.json). On macOS the Bridge owns the menu bar item, displays one version, and uses one Sparkle 2 feed. **Check for Updates** replaces the signed app as a unit, including its bundled plugins. The v1.0.0 release publishes a macOS DMG and appcast. The Windows and Linux entry points below are for source builds.
+The macOS menu bar app displays the version from `product-version.json` and uses one Sparkle 2 feed. **Check for Updates** replaces the signed app and its bundled plugins together. The Windows and Linux entry points below are for source builds. [Product version](product-version.json)
 
 ## Built-in plugins
 
 The Stats-style Plugin Center on macOS lets you enable plugins, check their health, and see permission guidance. The popover shows the tabs for enabled capabilities and omits the tab selector when only one tab applies. A disabled plugin's helper is stopped by the Bridge supervisor. Windows and Linux use the shared module supervisor and a JSON configuration with the same plugin IDs. [Windows configuration example](windows/modules.json) · [Module supervisor](scripts/supervise-modules.mjs)
+
+On first launch without saved settings, Bridge enables Pulse & Fuel, Fleet Link, and Gateway. It also enables Fleet Host when it detects an existing Fleet state directory, a Host daemon record, a local Fleet node inventory, or `OPL_FLEET_BRIDGE_ENABLE_HOST=1`. On a fresh single machine, enable Fleet Host in Plugin Center when you need fleet compute or desktop control. Bridge uses saved macOS plugin choices and explicit Windows/Linux module switches on subsequent reads. The Windows JSON example explicitly sets `fleet-host` to `false`. Leave the file absent to use adaptive defaults. [Windows configuration example](windows/modules.json)
+
+On macOS, `opl-fleet-bridge://link`, `opl-fleet-bridge://fleet`, and `opl-fleet-bridge://fuel` open the corresponding menu bar tab. The legacy `opllink-menubar://show` URL opens Fleet Link. A URL for a disabled tab opens Plugin Center.
 
 | Plugin | Responsibility |
 | --- | --- |
@@ -42,7 +46,7 @@ Run the commands from the repository root. [Package.swift](Package.swift) define
 
 ### macOS
 
-Use macOS 14+, a Swift 6 toolchain, and Node.js 24+. The last command builds the app and DMG with a Developer ID identity. Set `OPL_CODESIGN_IDENTITY` for the signing identity and `OPL_NOTARY_PROFILE` to submit and staple notarization.
+Use macOS 14+, a Swift 6 toolchain, Node.js 24+, and `zstd`. The build signs the self-contained DMG and the embedded app with Developer ID and writes the archive and its SHA-256 manifest to `dist/`. Set `OPL_CODESIGN_IDENTITY` to select the signing identity and `OPL_NOTARY_PROFILE` to submit and staple notarization.
 
 ```bash
 swift build --build-system native

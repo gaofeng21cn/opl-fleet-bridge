@@ -38,6 +38,21 @@ const plugins = {
     : [node, [join(root, "modules", "fleet-host", "src", "agent-daemon.ts")], "host"],
 };
 
+function defaultModules() {
+  const markers = [
+    join(home, ".local", "state", "opl-flow", "fleet"),
+    join(home, ".local", "state", "opl-fleet", "host", "daemon.json"),
+    join(home, "workspace", "opl-instance-gaofeng", "fleet", "nodes.json"),
+  ];
+  if (!win) markers.push("/tmp/opl-gemini-companion/daemon.json");
+  return {
+    "pulse-fuel": true,
+    "fleet-link": true,
+    gateway: true,
+    "fleet-host": process.env.OPL_FLEET_BRIDGE_ENABLE_HOST === "1" || markers.some(path => existsSync(path)),
+  };
+}
+
 function readModules(fallback) {
   try {
     const value = JSON.parse(readFileSync(config, "utf8"));
@@ -46,11 +61,11 @@ function readModules(fallback) {
   } catch (error) {
     if (error.code !== "ENOENT" && !readModules.reported) console.error(`${config}: ${error.message}`);
     readModules.reported = error.code !== "ENOENT";
-    return error.code === "ENOENT" ? Object.fromEntries(Object.keys(plugins).map(id => [id, true])) : fallback;
+    return error.code === "ENOENT" ? defaultModules() : fallback;
   }
 }
 
-let enabled = readModules(Object.fromEntries(Object.keys(plugins).map(id => [id, true])));
+let enabled = readModules(defaultModules());
 const version = JSON.parse(readFileSync(join(root, "product-version.json"), "utf8")).version;
 if (process.argv.includes("--version")) {
   console.log(`OPL Fleet Bridge v${version}`);

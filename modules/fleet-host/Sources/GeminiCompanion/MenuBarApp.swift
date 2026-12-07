@@ -825,11 +825,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     nonisolated private static func resolveNodeBinary() -> (path: String, tsFlags: [String])? {
         let fm = FileManager.default
         let env = ProcessInfo.processInfo.environment
-        if let bundled = env["OPL_FLEET_BRIDGE_NODE_BIN"], fm.isExecutableFile(atPath: bundled) {
-            return (bundled, [])
-        }
         let home = NSHomeDirectory()
-        var candidates: [String] = []
+        var candidates = [env["OPL_FLEET_BRIDGE_NODE_BIN"]].compactMap { $0 }
         if let explicit = env["NODE_BIN"], !explicit.isEmpty {
             candidates.append(explicit)
         }

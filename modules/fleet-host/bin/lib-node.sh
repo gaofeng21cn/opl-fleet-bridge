@@ -37,6 +37,10 @@ opl_resolve_node() {
   _cmd_node="$(command -v node 2>/dev/null || true)"
 
   for cand in \
+    "${REPO_DIR:+$REPO_DIR/../../Helpers/node}" \
+    "${OPL_FLEET_BRIDGE_NODE_BIN:-}" \
+    "${_home:+$_home/Library/Application Support/OPL/runtime/current/node/bin/node}" \
+    "${_home:+$_home/Library/Application Support/opl-studio/runtime/current/node/bin/node}" \
     "${NODE_BIN:-}" \
     "/opt/homebrew/bin/node" \
     "/usr/local/bin/node" \

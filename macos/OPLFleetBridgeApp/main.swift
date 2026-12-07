@@ -16,6 +16,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
+    private var pendingURLTab: FleetBridgeTab?
     private var timer: Timer?
     private var signalSource: DispatchSourceSignal?
     private var directoryWatcher: FleetBridgeDirectoryWatcher?
@@ -31,7 +32,30 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     private let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
     private var resources: URL { contents.appendingPathComponent("Resources") }
     private var companion: URL { resources.appendingPathComponent("companion") }
-    private var bundledNode: URL { contents.appendingPathComponent("Helpers/node") }
+    private var bundledNode: URL? {
+        let fm = FileManager.default
+        let bundled = contents.appendingPathComponent("Helpers/node")
+        if fm.isExecutableFile(atPath: bundled.path) { return bundled }
+
+        let home = fm.homeDirectoryForCurrentUser
+        let managedPaths = [
+            "Library/Application Support/OPL/runtime/current/node/bin/node",
+            "Library/Application Support/opl-studio/runtime/current/node/bin/node",
+        ].map { home.appendingPathComponent($0).path }
+        let preferredPaths = [ProcessInfo.processInfo.environment["OPL_FLEET_BRIDGE_NODE_BIN"]]
+            .compactMap { $0 } + managedPaths
+        if let preferred = preferredPaths.first(where: { fm.isExecutableFile(atPath: $0) }) {
+            return URL(fileURLWithPath: preferred)
+        }
+
+        let toolchain = home.appendingPathComponent(".opl/toolchain", isDirectory: true)
+        let versions = (try? fm.contentsOfDirectory(atPath: toolchain.path)) ?? []
+        let installedPaths = versions.filter { $0.hasPrefix("node-v") }
+            .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+            .map { toolchain.appendingPathComponent($0).appendingPathComponent("bin/node").path }
+        let candidates = installedPaths + ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
+        return candidates.first(where: { fm.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
+    }
     private var gatewayExecutable: URL {
         contents.appendingPathComponent("Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager")
     }
@@ -40,7 +64,6 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         NSApp.setActivationPolicy(.accessory)
         ProcessInfo.processInfo.disableAutomaticTermination("OPL Fleet Bridge")
         signalSource = EmbeddedLifecycle.terminateApplicationOnSignal()
-        NSLog("Fleet Bridge TCC.db readable: %@", hasFullDiskAccess() ? "true" : "false")
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
@@ -61,8 +84,29 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
         retireLegacyPanels()
         tick()
+        if let pendingURLTab {
+            openTab(pendingURLTab)
+            self.pendingURLTab = nil
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            let tab: FleetBridgeTab?
+            switch (url.scheme?.lowercased(), url.host?.lowercased()) {
+            case ("opl-fleet-bridge", let host): tab = host.flatMap(FleetBridgeTab.init(rawValue:))
+            case ("opllink-menubar", "show"): tab = .link
+            default: tab = nil
+            }
+            guard let tab else { continue }
+            if statusItem == nil {
+                pendingURLTab = tab
+            } else {
+                openTab(tab)
+            }
         }
     }
 
@@ -228,9 +272,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             env["OPL_FLEET_BRIDGE_EMBEDDED"] = "1"
             env["OPL_FLEET_BRIDGE_PARENT_PID"] = "\(getpid())"
             env["OPL_LINK_HOST_CLI"] = resources.appendingPathComponent("link-host/dist/cli.js").path
-            env["OPL_LINK_NODE_BIN"] = bundledNode.path
             env["OPL_BRIDGE_REPO_DIR"] = companion.path
-            env["OPL_FLEET_BRIDGE_NODE_BIN"] = bundledNode.path
+            let nodePath = bundledNode?.path
+            env["OPL_LINK_NODE_BIN"] = nodePath
+            env["OPL_FLEET_BRIDGE_NODE_BIN"] = nodePath
         }
         process.environment = env
         return process
@@ -312,8 +357,11 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     func send(_ command: FleetBridgeActionCommand) {
         actionError = nil
         if command.action == "open_bridge_popover" {
-            if let raw = command.arguments["tab"], let tab = FleetBridgeTab(rawValue: raw) { selectedTab = tab }
-            openPopover()
+            if let raw = command.arguments["tab"], let tab = FleetBridgeTab(rawValue: raw) {
+                openTab(tab)
+            } else {
+                openPopover()
+            }
             return
         }
         if command.targetSlot == .host {
@@ -380,7 +428,11 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                   FleetBridgeNodeItem.isValidNodeId(new),
                   let name = command.arguments["display_name"], !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return }
-            identityWrite = runHostCommand(bundledNode, [
+            guard let node = bundledNode else {
+                actionError = "找不到 Node.js，请安装 OPL 受管 Node"
+                return
+            }
+            identityWrite = runHostCommand(node, [
                 companion.appendingPathComponent("bin/bridge-node-identity.ts").path, old, new, name, stateDir,
             ])
         default:
@@ -470,7 +522,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func scheduleImmediateBridgeProbe(delays: [Double]) {
-        let nodeExe = bundledNode
+        guard let nodeExe = bundledNode else { return }
         let companionDir = companion
         let bridgeStateDir = stateDir
         Task { @MainActor [weak self] in
@@ -560,6 +612,14 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         NotificationCenter.default.post(name: .fleetBridgeOpenPluginCenter, object: nil)
     }
 
+    private func openTab(_ tab: FleetBridgeTab) {
+        selectedTab = tab
+        openPopover()
+        let event: Notification.Name = state.availableTabs.contains(tab)
+            ? .fleetBridgeOpenTab : .fleetBridgeOpenPluginCenter
+        NotificationCenter.default.post(name: event, object: nil)
+    }
+
     private func openPopover() {
         guard !popover.isShown, let button = statusItem?.button else { return }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -619,13 +679,16 @@ struct BridgeView: View {
                     Button("重启宿主守护服务") {
                         app.send(FleetBridgeActionCommand(targetSlot: .host, action: "restart_daemon"))
                     }
-                    HStack(spacing: 6) {
-                        Text("完全磁盘访问权限")
-                        Text(app.hasFullDiskAccess() ? "已授权" : "未授权")
-                            .foregroundStyle(app.hasFullDiskAccess() ? Color.teal : Color.orange)
-                        if !app.hasFullDiskAccess() {
-                            Button("前往设置") {
-                                app.send(FleetBridgeActionCommand(targetSlot: .host, action: "open_fda_settings"))
+                    if app.state.enabledPlugins.contains(.fleetHost) {
+                        let hasAccess = app.hasFullDiskAccess()
+                        HStack(spacing: 6) {
+                            Text("完全磁盘访问权限")
+                            Text(hasAccess ? "已授权" : "未授权")
+                                .foregroundStyle(hasAccess ? Color.teal : Color.orange)
+                            if !hasAccess {
+                                Button("前往设置") {
+                                    app.send(FleetBridgeActionCommand(targetSlot: .host, action: "open_fda_settings"))
+                                }
                             }
                         }
                     }

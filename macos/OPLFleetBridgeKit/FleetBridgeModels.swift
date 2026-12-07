@@ -140,6 +140,24 @@ public struct FleetBridgePreferences: Codable, Equatable, Sendable {
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 
+    public static func defaultEnabledPlugins(
+        homeDirectory: URL,
+        environment: [String: String],
+        fileManager: FileManager
+    ) -> Set<FleetBridgePluginID> {
+        let markers = [
+            ".local/state/opl-flow/fleet",
+            ".local/state/opl-fleet/host/daemon.json",
+            "workspace/opl-instance-gaofeng/fleet/nodes.json",
+        ].map { homeDirectory.appendingPathComponent($0).path } + ["/tmp/opl-gemini-companion/daemon.json"]
+        var enabled: Set<FleetBridgePluginID> = [.pulseFuel, .fleetLink, .gateway]
+        if environment["OPL_FLEET_BRIDGE_ENABLE_HOST"] == "1"
+            || markers.contains(where: { fileManager.fileExists(atPath: $0) }) {
+            enabled.insert(.fleetHost)
+        }
+        return enabled
+    }
+
     public func isPluginEnabled(_ plugin: FleetBridgePluginID) -> Bool {
         enabledPlugins.contains(plugin)
     }

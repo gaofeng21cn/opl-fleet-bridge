@@ -37,20 +37,14 @@ internal sealed class BridgeTray : ApplicationContext
     {
         root = Environment.GetEnvironmentVariable("OPL_FLEET_BRIDGE_ROOT")
             ?? FindRoot(AppContext.BaseDirectory);
-        config = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "OPLFleetBridge", "modules.json");
+        config = Environment.GetEnvironmentVariable("OPL_FLEET_BRIDGE_MODULES")
+            ?? Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                "OPLFleetBridge", "modules.json");
+        config = Path.GetFullPath(config, root);
         Directory.CreateDirectory(Path.GetDirectoryName(config)!);
-        if (!File.Exists(config)) File.Copy(Path.Combine(root, "windows", "modules.json"), config);
 
-        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("OPL_BRIDGE_NODE") ?? "node")
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardInput = true,
-            WorkingDirectory = root,
-        };
-        start.ArgumentList.Add(Path.Combine(root, "scripts", "supervise-modules.mjs"));
-        start.ArgumentList.Add("--parent-stdin");
+        var start = SupervisorStartInfo("--parent-stdin");
+        start.RedirectStandardInput = true;
         supervisor = Process.Start(start) ?? throw new InvalidOperationException("无法启动 Fleet Bridge 服务");
 
         using var versionFile = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "product-version.json")));
@@ -84,7 +78,31 @@ internal sealed class BridgeTray : ApplicationContext
         throw new DirectoryNotFoundException("找不到 OPL Fleet Bridge 安装目录");
     }
 
-    private JsonObject ReadConfig() => JsonNode.Parse(File.ReadAllText(config))?.AsObject() ?? new JsonObject();
+    private ProcessStartInfo SupervisorStartInfo(string argument)
+    {
+        var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("OPL_BRIDGE_NODE") ?? "node")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = root,
+        };
+        start.Environment["OPL_FLEET_BRIDGE_MODULES"] = config;
+        start.ArgumentList.Add(Path.Combine(root, "scripts", "supervise-modules.mjs"));
+        start.ArgumentList.Add(argument);
+        return start;
+    }
+
+    private JsonObject ReadConfig()
+    {
+        if (File.Exists(config)) return JsonNode.Parse(File.ReadAllText(config))?.AsObject() ?? new JsonObject();
+
+        var start = SupervisorStartInfo("--status");
+        start.RedirectStandardOutput = true;
+        using var status = Process.Start(start) ?? throw new InvalidOperationException("无法读取 Fleet Bridge 插件默认值");
+        var json = JsonNode.Parse(status.StandardOutput.ReadToEnd());
+        if (json?["enabled"] is JsonObject enabled) return enabled;
+        throw new InvalidOperationException("无法读取 Fleet Bridge 插件默认值");
+    }
 
     private void ReadToggles()
     {

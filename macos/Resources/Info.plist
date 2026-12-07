@@ -18,6 +18,20 @@
 	<string>1.0.3</string>
 	<key>CFBundleVersion</key>
 	<string>1000300</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>io.github.gaofeng21cn.opl-fleet-bridge</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>opl-fleet-bridge</string>
+				<string>opllink-menubar</string>
+			</array>
+		</dict>
+	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>

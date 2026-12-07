@@ -2,5 +2,5 @@
   "pulse-fuel": true,
   "fleet-link": true,
   "gateway": true,
-  "fleet-host": true
+  "fleet-host": false
 }

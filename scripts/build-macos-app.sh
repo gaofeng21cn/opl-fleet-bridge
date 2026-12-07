@@ -73,18 +73,64 @@ cp macos/Resources/GatewayInfo.plist "$gateway/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$gateway/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleVersion -string "$build" "$gateway/Contents/Info.plist"
 
-framework="$contents/Frameworks/Sparkle.framework"
-sign "$framework/Versions/B/Autoupdate"
-sign "$framework/Versions/B/Updater.app"
-while IFS= read -r -d '' item; do sign "$item"; done < <(find "$framework" -name '*.xpc' -type d -print0)
-sign "$framework"
-while IFS= read -r -d '' item; do sign "$item"; done < <(find "$resources/link-host" -name '*.node' -type f -print0)
-sign --entitlements macos/Resources/node-entitlements.plist "$helpers/node"
-for product in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin; do sign "$helpers/$product"; done
-sign "$gateway/Contents/MacOS/CodexModelSync"
-sign "$gateway"
-sign "$app"
-/usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
+# Sign nested code from the inside out so each app has its own resource seal.
+sign_app() {
+    local bundle="$1" bundle_contents="$1/Contents"
+    local framework="$bundle_contents/Frameworks/Sparkle.framework"
+    local bundle_helpers="$bundle_contents/Helpers"
+    local bundle_gateway="$bundle_helpers/OPL Gateway Companion.app"
+    local item product
+    sign "$framework/Versions/B/Autoupdate"
+    sign "$framework/Versions/B/Updater.app"
+    while IFS= read -r -d '' item; do sign "$item"; done < <(find "$framework" -name '*.xpc' -type d -print0)
+    sign "$framework"
+    while IFS= read -r -d '' item; do sign "$item"; done < <(find "$bundle_contents/Resources/link-host" -name '*.node' -type f -print0)
+    if [[ -f "$bundle_helpers/node" ]]; then
+        sign --entitlements macos/Resources/node-entitlements.plist "$bundle_helpers/node"
+    fi
+    for product in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin; do sign "$bundle_helpers/$product"; done
+    sign "$bundle_gateway/Contents/MacOS/CodexModelSync"
+    sign "$bundle_gateway"
+    sign "$bundle"
+    /usr/bin/codesign --verify --deep --strict --verbose=2 "$bundle"
+}
+
+sign_app "$app"
+
+embedded_dir="$staging/embedded"
+embedded_app="$embedded_dir/OPL Fleet Bridge.app"
+embedded_archive="OPL-Fleet-Bridge-Embedded.tar.zst"
+embedded_manifest="OPL-Fleet-Bridge-Embedded.manifest.json"
+mkdir "$embedded_dir"
+/usr/bin/ditto "$app" "$embedded_app"
+unlink "$embedded_app/Contents/Helpers/node"
+embedded_modules="$embedded_app/Contents/Resources/link-host/node_modules"
+find "$embedded_modules" -type d \
+    \( -name test -o -name tests -o -name docs \) -prune -exec /bin/rm -r {} +
+find "$embedded_modules" -type f \( -name '*.map' -o -name '*.d.ts' \) -delete
+sign_app "$embedded_app"
+if [[ -n "${OPL_NOTARY_PROFILE:-}" ]]; then
+    /usr/bin/ditto -c -k --keepParent "$embedded_app" "$staging/embedded.zip"
+    xcrun notarytool submit "$staging/embedded.zip" --keychain-profile "$OPL_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$embedded_app"
+fi
+tar -cf - -C "$embedded_dir" "OPL Fleet Bridge.app" | zstd -q -T0 -19 -o "$staging/$embedded_archive"
+node --input-type=module - "$staging/$embedded_archive" "$embedded_archive" "$version" "$build" > "$staging/$embedded_manifest" <<'JS'
+import { createHash } from "node:crypto";
+import { createReadStream, statSync } from "node:fs";
+
+const [archivePath, archiveName, version, build] = process.argv.slice(2);
+const hash = createHash("sha256");
+for await (const chunk of createReadStream(archivePath)) hash.update(chunk);
+console.log(JSON.stringify({
+  schema: "opl_fleet_bridge_embedded_bundle.v1",
+  version,
+  build,
+  archive_name: archiveName,
+  sha256: hash.digest("hex"),
+  size_bytes: statSync(archivePath).size,
+}, null, 2));
+JS
 
 /usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge.zip"
 if [[ -n "${OPL_NOTARY_PROFILE:-}" ]]; then
@@ -121,4 +167,7 @@ mv -f "$staging/bridge.zip" "$dist/OPL-Fleet-Bridge-v$version.zip"
 if [[ -f "$staging/bridge.zip.signature" ]]; then
     mv -f "$staging/bridge.zip.signature" "$dist/OPL-Fleet-Bridge-v$version.zip.signature"
 fi
-printf '%s\n' "$dist/OPL Fleet Bridge.app" "$dist/OPL-Fleet-Bridge.dmg" "$dist/OPL-Fleet-Bridge-v$version.zip"
+mv -f "$staging/$embedded_archive" "$dist/$embedded_archive"
+mv -f "$staging/$embedded_manifest" "$dist/$embedded_manifest"
+printf '%s\n' "$dist/OPL Fleet Bridge.app" "$dist/OPL-Fleet-Bridge.dmg" "$dist/OPL-Fleet-Bridge-v$version.zip" \
+    "$dist/$embedded_archive" "$dist/$embedded_manifest"

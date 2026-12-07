@@ -2,17 +2,21 @@
 
 # OPL Fleet Bridge
 
-OPL Fleet Bridge v1.0.0 是 One Person Lab 舰队伴侣唯一的跨平台主仓。它将本机活动与燃料、OPL Link 远控、模型网关配置和舰队算力集成到同一个产品。本仓提供 macOS 原生菜单栏应用、Windows 系统托盘宿主和 Linux 无头宿主。
+OPL Fleet Bridge 是 One Person Lab 舰队伴侣唯一的跨平台主仓。它将本机活动与燃料、OPL Link 远控、模型网关配置和舰队算力集成到同一个产品。本仓提供 macOS 原生菜单栏应用、Windows 系统托盘宿主和 Linux 无头宿主。
 
 ## 安装与更新
 
-从 [v1.0.0 Release](https://github.com/gaofeng21cn/opl-fleet-bridge/releases/tag/v1.0.0) 下载已签名的 macOS DMG。One Person Lab 官方 Stable macOS arm64 命令行安装器也会随工作台安装舰桥，供 OPL Link 使用。它下载固定版本的舰桥 DMG，校验摘要和 Developer ID 签名，再调用包内安装脚本。该脚本将舰桥安装到 `/Applications` 并启动，已有同等或更高构建号时沿用已安装版本。[One Person Lab 安装脚本](https://github.com/gaofeng21cn/one-person-lab-app/blob/main/install.sh) · [舰桥安装脚本](scripts/install-from-opl-app.sh)
+独立安装使用已签名、自带 Node 的 macOS DMG。受管首装时，OPL App 安装器可验证固定版本归档的摘要，解开 `OPL-Fleet-Bridge-Embedded.tar.zst`，再将解出的应用交给包内 `Contents/Resources/install-from-opl-app.sh`。脚本校验 Developer ID 签名、Bundle ID 与 Team ID `SVVC4TA784`，将应用安装到 `/Applications` 并在后台启动。已有同等或更高构建号时沿用已安装应用。轻量随附版复用 OPL 受管运行时或本机安装的 Node.js 24+。[macOS 下载](https://github.com/gaofeng21cn/opl-fleet-bridge/releases) · [受管首装入口](scripts/install-from-opl-app.sh)
 
-产品版本由 [product-version.json](product-version.json) 定义。macOS 由舰桥持有唯一菜单栏图标，显示一个版本号并使用单一 Sparkle 2 更新源。点击**检查更新**会整体替换已签名的应用及其内置插件。v1.0.0 Release 提供 macOS DMG 和 appcast。Windows 和 Linux 可通过下文入口从源码构建。
+macOS 由舰桥持有唯一菜单栏图标，显示 `product-version.json` 中的版本号，并使用单一 Sparkle 2 更新源。点击**检查更新**会整体替换已签名的应用及其内置插件。Windows 和 Linux 可通过下文入口从源码构建。[产品版本](product-version.json)
 
 ## 内置插件
 
 macOS 的 Stats 风格插件管理中心可按需开关插件、查看运行健康状态和权限指引。弹窗按启用能力显示标签页，只有一页时收起标签栏。关闭插件后，由舰桥停止它管理的对应辅助进程。Windows 和 Linux 使用共用的模块监督程序，并在 JSON 配置中使用相同的插件 ID。[Windows 配置示例](windows/modules.json) · [模块监督程序](scripts/supervise-modules.mjs)
+
+首次启动且尚无保存设置时，舰桥默认开启「脉搏与燃料」「手机远控」和「模型网关」。检测到既有 Fleet 状态目录、Host 守护进程记录、本机舰队节点清单或 `OPL_FLEET_BRIDGE_ENABLE_HOST=1` 时，也会开启「算力与桌面宿主」。普通单机可等到需要舰队算力或桌面控制时，再到插件管理中心开启。舰桥后续按 macOS 已保存的插件选项及 Windows/Linux 显式设置的模块开关运行。Windows 示例配置显式关闭 `fleet-host`，希望使用自适应默认值时可省略配置文件。[Windows 配置示例](windows/modules.json)
+
+在 macOS 中，`opl-fleet-bridge://link`、`opl-fleet-bridge://fleet` 和 `opl-fleet-bridge://fuel` 可打开菜单栏弹窗中的对应标签页，旧链接 `opllink-menubar://show` 也可打开「手机远控」。目标标签页对应插件已关闭时，链接会打开插件管理中心。
 
 | 插件 | 职责 |
 | --- | --- |
@@ -42,7 +46,7 @@ macOS 原位继承已有状态，手机免重新扫码，网关免重新登录�
 
 ### macOS
 
-使用 macOS 14+、Swift 6 工具链和 Node.js 24+。最后一条命令使用 Developer ID 构建应用和 DMG。通过 `OPL_CODESIGN_IDENTITY` 指定签名身份，通过 `OPL_NOTARY_PROFILE` 提交公证并附加公证票据。
+使用 macOS 14+、Swift 6 工具链、Node.js 24+ 和 `zstd`。构建使用 Developer ID 签名独立 DMG 和轻量随附应用，并将归档及 SHA-256 清单写入 `dist/`。通过 `OPL_CODESIGN_IDENTITY` 指定签名身份，通过 `OPL_NOTARY_PROFILE` 提交公证并附加公证票据。
 
 ```bash
 swift build --build-system native

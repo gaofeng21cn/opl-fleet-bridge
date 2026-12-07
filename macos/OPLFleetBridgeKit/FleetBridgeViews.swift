@@ -5,6 +5,7 @@ import OPLMacMenuBarKit
 import SwiftUI
 
 public extension Notification.Name {
+    static let fleetBridgeOpenTab = Notification.Name("OPLFleetBridgeOpenTab")
     static let fleetBridgeOpenPluginCenter = Notification.Name("OPLFleetBridgeOpenPluginCenter")
 }
 
@@ -198,6 +199,9 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         .oplMenuBarSurface(width: 408, accentTint: effectiveTab.accentTint(for: colorScheme))
         .onReceive(NotificationCenter.default.publisher(for: .fleetBridgeOpenPluginCenter)) { _ in
             showsPlugins = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .fleetBridgeOpenTab)) { _ in
+            showsPlugins = false
         }
     }
 

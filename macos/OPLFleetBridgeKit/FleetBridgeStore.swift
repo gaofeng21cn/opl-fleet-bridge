@@ -109,14 +109,23 @@ public struct FleetBridgeBus: Sendable {
         try? FileManager.default.removeItem(at: targetURL)
     }
 
-    public func readPreferences() -> FleetBridgePreferences {
+    public func readPreferences(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> FleetBridgePreferences {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let data = try? Data(contentsOf: preferencesFileURL),
-              let prefs = try? decoder.decode(FleetBridgePreferences.self, from: data) else {
+        do {
+            let data = try Data(contentsOf: preferencesFileURL)
+            return try decoder.decode(FleetBridgePreferences.self, from: data)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            let home = URL(fileURLWithPath: environment["HOME"] ?? NSHomeDirectory(), isDirectory: true)
+            return FleetBridgePreferences(enabledPlugins: FleetBridgePreferences.defaultEnabledPlugins(
+                homeDirectory: home, environment: environment, fileManager: fileManager
+            ))
+        } catch {
             return FleetBridgePreferences()
         }
-        return prefs
     }
 
     public func writePreferences(_ prefs: FleetBridgePreferences) throws {
