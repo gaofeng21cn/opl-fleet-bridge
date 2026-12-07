@@ -315,6 +315,29 @@ public struct AmbientOpsSignedPushRequest: Sendable {
     )
   }
 
+  public func matrixEventsRequest(
+    body: Data,
+    now: Date = Date(),
+    nonce: String = AmbientOpsDeviceKey.nonce()
+  ) throws -> URLRequest {
+    let url =
+      endpoint
+      .appendingPathComponent("api")
+      .appendingPathComponent("v1")
+      .appendingPathComponent("agents")
+      .appendingPathComponent(identity.machineID)
+      .appendingPathComponent("matrix")
+    return try signedRequest(
+      url: url,
+      method: "POST",
+      contentType: "application/json",
+      body: body,
+      timeout: 8,
+      now: now,
+      nonce: nonce
+    )
+  }
+
   private func signedRequest(
     url: URL,
     method: String,

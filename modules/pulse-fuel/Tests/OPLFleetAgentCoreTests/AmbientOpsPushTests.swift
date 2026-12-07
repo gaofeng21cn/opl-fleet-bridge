@@ -545,6 +545,49 @@ final class AmbientOpsPushTests: XCTestCase {
     XCTAssertEqual(count, 1)
   }
 
+  func testBuildsBearerAndSignedMatrixEventsRequests() throws {
+    let identity = try AmbientOpsMachineIdentity(
+      machineID: "mini-m5",
+      machineName: "Mini M5",
+      platform: "macOS"
+    )
+    let endpoint = try XCTUnwrap(URL(string: "http://192.168.1.10:8787"))
+    let body = Data(#"{"events":[{"type":"pane_upsert"}]}"#.utf8)
+
+    let bearerReq = try AmbientOpsPushRequest(
+      endpoint: endpoint,
+      token: "test-bearer",
+      identity: identity
+    ).matrixEventsRequest(body: body)
+    XCTAssertEqual(bearerReq.httpMethod, "POST")
+    XCTAssertEqual(bearerReq.url?.path, "/api/v1/agents/mini-m5/matrix")
+    XCTAssertEqual(bearerReq.value(forHTTPHeaderField: "Authorization"), "Bearer test-bearer")
+    XCTAssertEqual(bearerReq.value(forHTTPHeaderField: "Content-Type"), "application/json")
+    XCTAssertEqual(bearerReq.httpBody, body)
+
+    let deviceKey = AmbientOpsDeviceKey()
+    let now = Date(timeIntervalSince1970: 1_760_000_000)
+    let signedReq = try AmbientOpsSignedPushRequest(
+      endpoint: endpoint,
+      deviceKey: deviceKey,
+      identity: identity
+    ).matrixEventsRequest(body: body, now: now, nonce: "matrix-nonce-123456")
+    XCTAssertEqual(signedReq.httpMethod, "POST")
+    XCTAssertEqual(signedReq.url?.path, "/api/v1/agents/mini-m5/matrix")
+    XCTAssertEqual(signedReq.value(forHTTPHeaderField: "Authorization"), "AmbientKey mini-m5")
+    XCTAssertEqual(signedReq.value(forHTTPHeaderField: "X-Ambient-Timestamp"), "1760000000")
+    XCTAssertEqual(signedReq.value(forHTTPHeaderField: "X-Ambient-Nonce"), "matrix-nonce-123456")
+
+    let sigBase64 = try XCTUnwrap(signedReq.value(forHTTPHeaderField: "X-Ambient-Signature"))
+    let sigBytes = try XCTUnwrap(Data(base64Encoded: sigBase64))
+    let signature = try P256.Signing.ECDSASignature(derRepresentation: sigBytes)
+    let pubDer = try XCTUnwrap(Data(base64Encoded: try deviceKey.publicKey))
+    let pubKey = try P256.Signing.PublicKey(derRepresentation: pubDer)
+    let bodyHex = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+    let canonical = Data("POST\n/api/v1/agents/mini-m5/matrix\n1760000000\nmatrix-nonce-123456\n\(bodyHex)".utf8)
+    XCTAssertTrue(pubKey.isValidSignature(signature, for: canonical))
+  }
+
   private func webP(payload: Data) -> Data {
     var data = Data("RIFF".utf8)
     var size = UInt32(payload.count + 4).littleEndian

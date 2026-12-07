@@ -5,6 +5,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { startAgentDaemon } from '../src/agent-daemon.ts';
+import { startCockpitMatrixRelay } from '../src/cockpit-matrix-relay.ts';
 import { MatrixStreamBus, type MatrixEventEnvelope } from '../src/matrix-bus.ts';
 import { computeBspRects } from '../src/matrix-ui.ts';
 import { executeRemoteComputeTool } from '../src/remote-compute.ts';
@@ -440,4 +441,62 @@ test('discover_fleet_nodes, fleet_dispatch_analytics, auto-prefer inference, and
   const logged = fs.readFileSync(callLog, 'utf8');
   assert.match(logged, /select .*--prefer apple-gui/);
   assert.match(logged, /run-record .*--prefer apple-gui .*--auto-prefer .*--task-category build .*--exec-ms \d+ .*--peak-rss-mb/);
+});
+
+test('cockpit-matrix-relay batches redacted MatrixStreamBus events and sends Bearer auth', async (t) => {
+  const { default: http } = await import('node:http');
+  const { matrixBus } = await import('../src/matrix-bus.ts');
+
+  const received: Array<{ path: string; auth: string | undefined; events: Array<{ type: string; [k: string]: unknown }> }> = [];
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.once('end', () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+        events?: Array<{ type: string; [k: string]: unknown }>;
+      };
+      received.push({
+        path: req.url || '',
+        auth: req.headers.authorization,
+        events: parsed.events || [],
+      });
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ accepted: true }));
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const addr = server.address() as { port: number };
+  const relay = startCockpitMatrixRelay({
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    token: 'relay-bearer-123',
+    machineId: 'test-node',
+    batchMs: 60,
+  });
+  assert.ok(relay);
+
+  t.after(async () => {
+    relay?.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const paneId = `relay-test-${Date.now()}`;
+  matrixBus.startPane({
+    paneId,
+    executedOn: 'workstation',
+    originCarrier: 'codex',
+    commandSummary: 'pytest --token secret999',
+  });
+  matrixBus.appendChunk(paneId, 'stdout', 'API_KEY=sk-1234567890abcdef passed 10/10\n');
+  matrixBus.completePane({ paneId, status: 'completed', exitCode: 0, lingerMsOverride: 100 });
+
+  await delay(260);
+  assert.ok(received.length >= 1);
+  assert.equal(received[0]?.path, '/api/v1/agents/test-node/matrix');
+  assert.equal(received[0]?.auth, 'Bearer relay-bearer-123');
+  const allEvents = received.flatMap((r) => r.events);
+  const serialized = JSON.stringify(allEvents);
+  assert.ok(serialized.includes(paneId));
+  assert.ok(!serialized.includes('secret999'));
+  assert.ok(!serialized.includes('sk-1234567890abcdef'));
 });
