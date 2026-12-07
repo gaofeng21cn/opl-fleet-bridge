@@ -7,6 +7,9 @@ identity="${OPL_CODESIGN_IDENTITY:-Developer ID Application: FENG GAO (SVVC4TA78
 version="$(/usr/bin/plutil -extract version raw product-version.json)"
 # Leave room for rebuilds of the same marketing version.
 build="$(awk -F. '{ print $1 * 1000000 + $2 * 10000 + $3 * 100 }' <<< "$version")"
+if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
+    : "${OPL_NOTARY_PROFILE:?Set OPL_NOTARY_PROFILE for a formal release}"
+fi
 arch="$(uname -m)"
 node_arch="$arch"
 [[ "$arch" != arm64 ]] || node_arch=arm64
@@ -22,7 +25,9 @@ trap 'python3 -c '\''import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors
 products="$(/usr/bin/swift build --build-system native -c release --show-bin-path)"
 sparkle="$(find "$root/.build/artifacts" -path '*/macos-arm64_x86_64/Sparkle.framework' -print -quit)"
 test -d "$sparkle"
-sparkle_signer="${OPL_SPARKLE_SIGN_UPDATE:-$root/.build/artifacts/sparkle/Sparkle/bin/sign_update}"
+sparkle_tools="$root/.build/artifacts/sparkle/Sparkle/bin"
+sparkle_signer="${OPL_SPARKLE_SIGN_UPDATE:-$sparkle_tools/sign_update}"
+sparkle_account="${OPL_BRIDGE_SPARKLE_ACCOUNT:-opl-fleet-bridge}"
 
 npm ci --prefix "$link"
 npm run build --prefix "$link"
@@ -109,10 +114,20 @@ find "$embedded_modules" -type d \
     \( -name test -o -name tests -o -name docs \) -prune -exec /bin/rm -r {} +
 find "$embedded_modules" -type f \( -name '*.map' -o -name '*.d.ts' \) -delete
 sign_app "$embedded_app"
+notarize() {
+    local submission="$1" staple_target="$2"
+    xcrun notarytool submit "$submission" --keychain-profile "$OPL_NOTARY_PROFILE" --wait --output-format json |
+        node -e 'const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+          console.log(JSON.stringify(result));
+          if (result.status !== "Accepted") process.exit(1);'
+    xcrun stapler staple "$staple_target"
+    xcrun stapler validate "$staple_target"
+}
+
 if [[ -n "${OPL_NOTARY_PROFILE:-}" ]]; then
     /usr/bin/ditto -c -k --keepParent "$embedded_app" "$staging/embedded.zip"
-    xcrun notarytool submit "$staging/embedded.zip" --keychain-profile "$OPL_NOTARY_PROFILE" --wait
-    xcrun stapler staple "$embedded_app"
+    notarize "$staging/embedded.zip" "$embedded_app"
+    /usr/sbin/spctl -a -vvv --type execute "$embedded_app"
 fi
 tar -cf - -C "$embedded_dir" "OPL Fleet Bridge.app" | zstd -q -T0 -19 -o "$staging/$embedded_archive"
 node --input-type=module - "$staging/$embedded_archive" "$embedded_archive" "$version" "$build" > "$staging/$embedded_manifest" <<'JS'
@@ -134,17 +149,10 @@ JS
 
 /usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge.zip"
 if [[ -n "${OPL_NOTARY_PROFILE:-}" ]]; then
-    xcrun notarytool submit "$staging/bridge.zip" --keychain-profile "$OPL_NOTARY_PROFILE" --wait
-    xcrun stapler staple "$app"
+    notarize "$staging/bridge.zip" "$app"
+    /usr/sbin/spctl -a -vvv --type execute "$app"
     python3 -c 'from pathlib import Path; Path(__import__("sys").argv[1]).unlink(missing_ok=True)' "$staging/bridge.zip"
     /usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge.zip"
-fi
-
-if "$sparkle_signer" -p "$staging/bridge.zip" > "$staging/bridge.zip.signature" 2> "$staging/sparkle-signing.log"; then
-    :
-else
-    python3 -c 'from pathlib import Path; Path(__import__("sys").argv[1]).unlink(missing_ok=True)' \
-        "$staging/bridge.zip.signature"
 fi
 
 stage_dmg="$staging/dmg"
@@ -155,19 +163,53 @@ hdiutil create -quiet -format UDZO -volname "OPL Fleet Bridge" -srcfolder "$stag
 /usr/bin/codesign --force --timestamp --sign "$identity" "$staging/OPL-Fleet-Bridge.dmg"
 /usr/bin/codesign --verify --strict "$staging/OPL-Fleet-Bridge.dmg"
 if [[ -n "${OPL_NOTARY_PROFILE:-}" ]]; then
-    xcrun notarytool submit "$staging/OPL-Fleet-Bridge.dmg" --keychain-profile "$OPL_NOTARY_PROFILE" --wait
-    xcrun stapler staple "$staging/OPL-Fleet-Bridge.dmg"
+    notarize "$staging/OPL-Fleet-Bridge.dmg" "$staging/OPL-Fleet-Bridge.dmg"
+    /usr/sbin/spctl -a -vvv --type open --context context:primary-signature "$staging/OPL-Fleet-Bridge.dmg"
 fi
+zip="OPL-Fleet-Bridge-v$version.zip"
+mv "$staging/bridge.zip" "$staging/$zip"
+if "$sparkle_signer" --account "$sparkle_account" -p "$staging/$zip" > "$staging/$zip.signature"; then
+    mv "$staging/$zip.signature" "$staging/zip.signature"
+fi
+
+if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
+    expected_key="$(/usr/bin/plutil -extract SUPublicEDKey raw "$contents/Info.plist")"
+    actual_key="$("$sparkle_tools/generate_keys" --account "$sparkle_account" -p)"
+    if [[ "$actual_key" != "$expected_key" ]]; then
+        echo "Sparkle Keychain account $sparkle_account does not match SUPublicEDKey." >&2
+        exit 1
+    fi
+    feed_dir="$staging/feed"
+    mkdir "$feed_dir"
+    ln "$staging/OPL-Fleet-Bridge.dmg" "$feed_dir/OPL-Fleet-Bridge.dmg"
+    releases="https://github.com/gaofeng21cn/opl-fleet-bridge/releases"
+    "$sparkle_tools/generate_appcast" --account "$sparkle_account" --maximum-deltas 0 \
+        --download-url-prefix "$releases/download/v$version/" \
+        --full-release-notes-url "$releases/tag/v$version" "$feed_dir"
+    "$sparkle_signer" --account "$sparkle_account" "$feed_dir/appcast.xml"
+    "$sparkle_signer" --account "$sparkle_account" --verify "$feed_dir/appcast.xml"
+    mv "$feed_dir/appcast.xml" "$staging/appcast.xml"
+    (cd "$staging" && for asset in OPL-Fleet-Bridge.dmg "$zip" "$embedded_archive" "$embedded_manifest"; do
+        shasum -a 256 "$asset" > "$asset.sha256"
+    done)
+fi
+
 if [[ -d "$dist/OPL Fleet Bridge.app" ]]; then
     mv "$dist/OPL Fleet Bridge.app" "$staging/previous.app"
 fi
 mv "$app" "$dist/OPL Fleet Bridge.app"
-mv -f "$staging/OPL-Fleet-Bridge.dmg" "$dist/OPL-Fleet-Bridge.dmg"
-mv -f "$staging/bridge.zip" "$dist/OPL-Fleet-Bridge-v$version.zip"
-if [[ -f "$staging/bridge.zip.signature" ]]; then
-    mv -f "$staging/bridge.zip.signature" "$dist/OPL-Fleet-Bridge-v$version.zip.signature"
+for asset in OPL-Fleet-Bridge.dmg "$zip" "$embedded_archive" "$embedded_manifest"; do
+    mv -f "$staging/$asset" "$dist/$asset"
+    if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
+        mv -f "$staging/$asset.sha256" "$dist/$asset.sha256"
+    fi
+    printf '%s\n' "$dist/$asset"
+done
+if [[ -f "$staging/zip.signature" ]]; then
+    mv -f "$staging/zip.signature" "$dist/$zip.signature"
 fi
-mv -f "$staging/$embedded_archive" "$dist/$embedded_archive"
-mv -f "$staging/$embedded_manifest" "$dist/$embedded_manifest"
-printf '%s\n' "$dist/OPL Fleet Bridge.app" "$dist/OPL-Fleet-Bridge.dmg" "$dist/OPL-Fleet-Bridge-v$version.zip" \
-    "$dist/$embedded_archive" "$dist/$embedded_manifest"
+if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
+    mv -f "$staging/appcast.xml" "$dist/appcast.xml"
+    printf '%s\n' "$dist/appcast.xml"
+fi
+printf '%s\n' "$dist/OPL Fleet Bridge.app"

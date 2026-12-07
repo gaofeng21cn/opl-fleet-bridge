@@ -9,7 +9,7 @@
   "delivery_paths": ["Package.swift", "Package.resolved", "product-version.json", "macos", "modules", "windows", "linux", "scripts"],
   "version_files": [{"path": "product-version.json", "kind": "json"}],
   "lanes": [{
-    "lane": "stable", "workflow": "release.yml", "primary": true, "match": "tag",
+    "lane": "stable", "workflow": "release.yml", "primary": true, "match": "tag", "event": "release",
     "channel": {"kind": "github_release", "asset_pattern": "OPL-Fleet-Bridge\\.dmg"}
   }]
 }
