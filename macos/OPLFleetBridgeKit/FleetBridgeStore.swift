@@ -184,6 +184,22 @@ public struct FleetBridgeBus: Sendable {
             )
         }
 
+        if result[.host] == nil,
+           baseDirectoryURL.standardizedFileURL.path == Self.defaultBaseDirectoryURL().standardizedFileURL.path,
+           let fallbackHost = Self.readFallbackHostPayload(pidChecker: pidChecker)
+        {
+            result[.host] = FleetBridgeSlotEnvelope(
+                slotId: .host,
+                pid: 0,
+                priority: FleetBridgeSlotID.host.defaultPriority,
+                canLead: false,
+                appName: "OPL Fleet Host",
+                bundlePath: nil,
+                updatedAt: now,
+                host: fallbackHost
+            )
+        }
+
         return result
     }
 
@@ -237,6 +253,151 @@ public struct FleetBridgeBus: Sendable {
             return item
         }
         return copy
+    }
+
+    private struct LocalHostDaemonMetaFile: Decodable {
+        let pid: Int32?
+        let version: String?
+    }
+
+    private struct LocalHostBridgeNodeFile: Decodable {
+        let node_id: String
+        let display_name: String
+        let site: String?
+        let network_tier: String?
+        let live_state: String
+        let hardware_summary: String?
+        let labels: [String]?
+        let cpu_cores: Int?
+        let memory_gb: Int?
+        let gpu_summary: String?
+        let cpu_model: String?
+        let active_lease_owner: String?
+        let wake_capable: Bool?
+        let sleep_capable: Bool?
+        let is_local: Bool?
+        let priority: Int?
+    }
+
+    private struct LocalHostBridgeDispatchFile: Decodable {
+        let run_id: String
+        let origin_node: String?
+        let origin_carrier: String?
+        let origin_context: String?
+        let executed_on: String
+        let route_channel: String?
+        let command_summary: String
+        let status: String
+        let started_at: String
+        let finished_at: String?
+        let duration_ms: Int?
+        let exit_code: Int?
+        let woken: Bool?
+        let fallback: Bool?
+    }
+
+    private struct LocalHostFlowAttentionFile: Decodable {
+        let needs_action_count: Int?
+        let blocked_count: Int?
+    }
+
+    private struct LocalHostBridgeDTOFile: Decodable {
+        let remote_running_jobs: Int?
+        let nodes: [LocalHostBridgeNodeFile]?
+        let recent_dispatches: [LocalHostBridgeDispatchFile]?
+        let flow_attention: LocalHostFlowAttentionFile?
+    }
+
+    /// Pre-warms `.host` directly from local daemon state (`daemon.json` + `fleet-bridge-host.json`)
+    /// when the daemon PID is already alive, eliminating cold-start waiting spinners on Tab 3.
+    public static func readFallbackHostPayload(
+        stateDir: String? = nil,
+        pidChecker: (Int32) -> Bool = FleetBridgeBus.isProcessAlive
+    ) -> FleetHostSlotPayload? {
+        let env = ProcessInfo.processInfo.environment
+        let home = env["HOME"] ?? NSHomeDirectory()
+        let candidates: [String]
+        if let stateDir, !stateDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            candidates = [stateDir]
+        } else {
+            let primary = env["OPL_BRIDGE_STATE_DIR"] ?? "/tmp/opl-gemini-companion"
+            let persistent = URL(fileURLWithPath: home, isDirectory: true)
+                .appendingPathComponent(".local/state/opl-fleet/host")
+                .path
+            candidates = primary == persistent ? [primary] : [primary, persistent]
+        }
+
+        for dir in candidates {
+            let daemonURL = URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent("daemon.json")
+            guard let daemonData = try? Data(contentsOf: daemonURL),
+                  let meta = try? JSONDecoder().decode(LocalHostDaemonMetaFile.self, from: daemonData),
+                  let daemonPid = meta.pid,
+                  daemonPid > 0,
+                  pidChecker(daemonPid)
+            else {
+                continue
+            }
+
+            let dtoURL = URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent("fleet-bridge-host.json")
+            let dto = (try? Data(contentsOf: dtoURL))
+                .flatMap { try? JSONDecoder().decode(LocalHostBridgeDTOFile.self, from: $0) }
+
+            let nodes: [FleetBridgeNodeItem] = (dto?.nodes ?? []).map { item in
+                FleetBridgeNodeItem(
+                    nodeId: item.node_id,
+                    displayName: item.display_name,
+                    site: item.site,
+                    networkTier: item.network_tier,
+                    liveState: FleetNodeLiveState(rawValue: item.live_state) ?? .offline,
+                    hardwareSummary: item.hardware_summary,
+                    labels: item.labels ?? [],
+                    cpuCores: item.cpu_cores,
+                    memoryGb: item.memory_gb,
+                    gpuSummary: item.gpu_summary,
+                    cpuModel: item.cpu_model,
+                    activeLeaseOwner: item.active_lease_owner,
+                    wakeCapable: item.wake_capable ?? false,
+                    sleepCapable: item.sleep_capable ?? false,
+                    isLocal: item.is_local ?? false,
+                    priority: item.priority ?? 500
+                )
+            }
+
+            let dispatches: [FleetBridgeDispatchItem] = (dto?.recent_dispatches ?? []).map { d in
+                FleetBridgeDispatchItem(
+                    runId: d.run_id,
+                    originNode: d.origin_node,
+                    originCarrier: d.origin_carrier,
+                    originContext: d.origin_context,
+                    executedOn: d.executed_on,
+                    routeChannel: d.route_channel,
+                    commandSummary: d.command_summary,
+                    status: FleetDispatchStatus(rawValue: d.status) ?? .unknown,
+                    startedAt: d.started_at,
+                    finishedAt: d.finished_at,
+                    durationMs: d.duration_ms,
+                    exitCode: d.exit_code,
+                    woken: d.woken ?? false,
+                    fallback: d.fallback ?? false
+                )
+            }
+
+            let basePayload = FleetHostSlotPayload(
+                daemonAlive: true,
+                daemonVersion: meta.version,
+                fdaGranted: true,
+                localRunningJobs: 0,
+                remoteRunningJobs: dto?.remote_running_jobs ?? 0,
+                nodes: nodes,
+                recentDispatches: dispatches,
+                flowNeedsActionCount: dto?.flow_attention?.needs_action_count ?? 0,
+                flowBlockedCount: dto?.flow_attention?.blocked_count ?? 0,
+                lastError: nil
+            )
+            return enrichHostPayloadFromLocalCache(basePayload)
+        }
+
+        return nil
     }
 
     /// Reads sanitized `gateway-state.json` directly from disk when `OPL Gateway Companion` is not running,
@@ -447,6 +608,25 @@ public struct FleetBridgeState: Equatable, Sendable {
 public enum FleetBridgeElection {
     public static let cooperationDefaultsKey = "OPLFleetBridgeSingleIconCooperation"
     public static let stripModeDefaultsKey = "OPLFleetBridgeStripMode"
+
+    /// Only yield the embedded host helper when a standalone legacy host app is active
+    /// or a distinct external live host process already owns `.host`. Never yield to our
+    /// own managed helper child or to a synthetic disk fallback slot (`pid == 0`).
+    public static func shouldYieldHostPlugin(
+        legacyHostRunning: Bool,
+        activeHostSlot: FleetBridgeSlotEnvelope?,
+        managedHostPid: Int32?,
+        pidChecker: (Int32) -> Bool = FleetBridgeBus.isProcessAlive
+    ) -> Bool {
+        if legacyHostRunning { return true }
+        guard let slot = activeHostSlot,
+              slot.host?.daemonAlive == true,
+              slot.pid > 0,
+              slot.pid != managedHostPid else {
+            return false
+        }
+        return pidChecker(slot.pid)
+    }
 
     public static func compactThroughputText(_ tps: Double?) -> String {
         guard let tps else { return "-- t/s" }

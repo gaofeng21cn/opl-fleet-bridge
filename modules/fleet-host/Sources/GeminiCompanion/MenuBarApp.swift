@@ -364,7 +364,14 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             autoApprover.start()
             refreshAutoApproverState()
             ensureHostedDaemonRunning()
+            stateDirWatcher = HostStateDirectoryWatcher(stateDir: stateDir) { [weak self] in
+                self?.refreshStatusAsync(checkFdaPrompt: false)
+            }
             refreshStatusAsync(checkFdaPrompt: false)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                self?.refreshStatusAsync(checkFdaPrompt: false)
+            }
             timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.autoApprover.reloadPolicyFromDisk()

@@ -263,4 +263,130 @@ final class GeminiAutoApproverTests: XCTestCase {
         XCTAssertEqual(result?.stdout.count, 160_000)
         XCTAssertEqual(result?.stderr.count, 80_000)
     }
+
+    func testShouldYieldHostPluginNeverKillsManagedChildOrFallbackSlot() {
+        let managedPid: Int32 = 42_420
+        let managedEnvelope = FleetBridgeSlotEnvelope(
+            slotId: .host,
+            pid: managedPid,
+            canLead: true,
+            appName: "OPL Fleet Host",
+            host: FleetHostSlotPayload(daemonAlive: true)
+        )
+        XCTAssertFalse(
+            FleetBridgeElection.shouldYieldHostPlugin(
+                legacyHostRunning: false,
+                activeHostSlot: managedEnvelope,
+                managedHostPid: managedPid,
+                pidChecker: { _ in true }
+            )
+        )
+
+        let fallbackEnvelope = FleetBridgeSlotEnvelope(
+            slotId: .host,
+            pid: 0,
+            canLead: false,
+            appName: "OPL Fleet Host",
+            host: FleetHostSlotPayload(daemonAlive: true)
+        )
+        XCTAssertFalse(
+            FleetBridgeElection.shouldYieldHostPlugin(
+                legacyHostRunning: false,
+                activeHostSlot: fallbackEnvelope,
+                managedHostPid: nil,
+                pidChecker: { _ in true }
+            )
+        )
+
+        let externalEnvelope = FleetBridgeSlotEnvelope(
+            slotId: .host,
+            pid: 55_555,
+            canLead: true,
+            appName: "OPL Fleet Host",
+            host: FleetHostSlotPayload(daemonAlive: true)
+        )
+        XCTAssertTrue(
+            FleetBridgeElection.shouldYieldHostPlugin(
+                legacyHostRunning: false,
+                activeHostSlot: externalEnvelope,
+                managedHostPid: managedPid,
+                pidChecker: { $0 == 55_555 }
+            )
+        )
+        XCTAssertTrue(
+            FleetBridgeElection.shouldYieldHostPlugin(
+                legacyHostRunning: true,
+                activeHostSlot: managedEnvelope,
+                managedHostPid: managedPid,
+                pidChecker: { _ in true }
+            )
+        )
+    }
+
+    func testReadFallbackHostPayloadHydratesLiveDaemonAndNodesFromDisk() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opl-host-fallback-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let daemonJson = """
+        {"pid": \(getpid()), "version": "0.3.7"}
+        """
+        try daemonJson.write(to: tmpDir.appendingPathComponent("daemon.json"), atomically: true, encoding: .utf8)
+
+        let bridgeHostJson = """
+        {
+          "remote_running_jobs": 2,
+          "nodes": [
+            {
+              "node_id": "node-local",
+              "display_name": "Local Mac",
+              "site": "home",
+              "live_state": "ready_lan",
+              "wake_capable": false,
+              "sleep_capable": false,
+              "is_local": true,
+              "priority": 500
+            },
+            {
+              "node_id": "node-gpu",
+              "display_name": "GPU Box",
+              "site": "home",
+              "live_state": "sleeping_wakeable",
+              "wake_capable": true,
+              "sleep_capable": true,
+              "is_local": false,
+              "priority": 700
+            }
+          ],
+          "recent_dispatches": [
+            {
+              "run_id": "run-1",
+              "executed_on": "node-gpu",
+              "command_summary": "pytest -q",
+              "status": "completed",
+              "started_at": "2026-12-07T00:00:00Z"
+            }
+          ]
+        }
+        """
+        try bridgeHostJson.write(to: tmpDir.appendingPathComponent("fleet-bridge-host.json"), atomically: true, encoding: .utf8)
+
+        let livePayload = FleetBridgeBus.readFallbackHostPayload(
+            stateDir: tmpDir.path,
+            pidChecker: { $0 == getpid() }
+        )
+        XCTAssertNotNil(livePayload)
+        XCTAssertEqual(livePayload?.daemonAlive, true)
+        XCTAssertEqual(livePayload?.daemonVersion, "0.3.7")
+        XCTAssertEqual(livePayload?.remoteRunningJobs, 2)
+        XCTAssertEqual(livePayload?.nodes.count, 2)
+        XCTAssertEqual(livePayload?.recentDispatches.count, 1)
+
+        let deadPayload = FleetBridgeBus.readFallbackHostPayload(
+            stateDir: tmpDir.path,
+            pidChecker: { _ in false }
+        )
+        XCTAssertNil(deadPayload)
+    }
 }
