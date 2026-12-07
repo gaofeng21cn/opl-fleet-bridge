@@ -1734,7 +1734,9 @@ public struct SidecarDirectoryQuotaPlugin: FuelQuotaPlugin {
 
     for pool in pools {
       let poolType =
-        ((pool["budgetPoolType"] as? String)
+        ((pool["poolType"] as? String)
+          ?? (pool["pool_type"] as? String)
+          ?? (pool["budgetPoolType"] as? String)
           ?? (pool["budget_pool_type"] as? String)
           ?? (pool["type"] as? String)
           ?? "").uppercased()

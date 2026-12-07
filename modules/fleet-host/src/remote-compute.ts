@@ -3859,6 +3859,121 @@ async function syncCodexOAuthNativeSidecar(userHome: string, cacheDir: string): 
   }
 }
 
+export type GeminiWebGraphQLParseResult =
+  | { status: 'ok'; payload: Fields }
+  | { status: 'retry_next_account' }
+  | { status: 'signed_out' }
+  | { status: 'invalid' };
+
+export function parseGeminiWebGraphQLResponse(
+  bodyText: string,
+  nowISO = new Date().toISOString(),
+): GeminiWebGraphQLParseResult {
+  let parsed: unknown;
+  try {
+    const cleaned = bodyText.trim().replace(/^\)\]\}'\s*/, '');
+    if (!cleaned) return { status: 'invalid' };
+    parsed = JSON.parse(cleaned);
+  } catch {
+    return { status: 'invalid' };
+  }
+
+  let entry: Fields | undefined;
+  if (Array.isArray(parsed)) {
+    entry = parsed.map(object).find((item) => Object.hasOwn(object(item.data), 'viewer'));
+  } else {
+    const rootObj = object(parsed);
+    if (Object.hasOwn(object(rootObj.data), 'viewer')) {
+      entry = rootObj;
+    }
+  }
+  if (!entry) return { status: 'invalid' };
+
+  const viewer = object(entry.data).viewer;
+  if (viewer === null) return { status: 'signed_out' };
+  if (typeof viewer !== 'object' || Array.isArray(viewer)) return { status: 'invalid' };
+
+  const rawUsage = object(object(viewer).rpcs).getUsageInfo;
+  if (rawUsage === null) {
+    const errors = Array.isArray(entry.errors) ? entry.errors.map(object) : [];
+    const usageErrors = errors.filter(
+      (err) => JSON.stringify(err.path) === '["viewer","rpcs","getUsageInfo"]',
+    );
+    if (
+      usageErrors.length > 0 &&
+      usageErrors.every((err) => {
+        const code = object(object(err.extensions).status).code;
+        return code === 7 || code === 16;
+      })
+    ) {
+      return { status: 'retry_next_account' };
+    }
+    return { status: 'invalid' };
+  }
+  if (typeof rawUsage !== 'object' || Array.isArray(rawUsage)) return { status: 'invalid' };
+
+  const usage = object(rawUsage);
+  if (!Array.isArray(usage.pools) || usage.pools.length === 0) {
+    return { status: 'invalid' };
+  }
+
+  const convertPoolWindow = (targetPoolType: string, windowMinutes: number): Fields | undefined => {
+    const matched = usage.pools
+      .map(object)
+      .find((pool) => {
+        const rawType = (
+          string(pool.poolType) ||
+          string(pool.pool_type) ||
+          string(pool.budgetPoolType) ||
+          string(pool.budget_pool_type) ||
+          string(pool.type) ||
+          ''
+        ).toUpperCase();
+        return rawType === targetPoolType || rawType.includes(targetPoolType);
+      });
+    if (!matched) return undefined;
+
+    let usedPercent: number | undefined;
+    const directPct = matched.usedPercent ?? matched.used_percent;
+    const fracOrPct = matched.percentageUsed ?? matched.pct_used;
+    if (typeof directPct === 'number' && Number.isFinite(directPct) && directPct >= 0) {
+      usedPercent = Math.min(100, Math.max(0, directPct));
+    } else if (typeof fracOrPct === 'number' && Number.isFinite(fracOrPct) && fracOrPct >= 0) {
+      const scaled = fracOrPct <= 1.0 ? fracOrPct * 100 : fracOrPct;
+      usedPercent = Math.min(100, Math.max(0, scaled));
+    }
+    if (usedPercent === undefined) return undefined;
+
+    const gxu = object(matched.gxu);
+    const resetsAt = parseIsoOrEpochToIso(
+      gxu.windowRefreshesAt ??
+        gxu.window_refreshes_at ??
+        matched.windowRefreshesAt ??
+        matched.window_refreshes_at ??
+        matched.resetsAt,
+    );
+    return {
+      windowMinutes,
+      usedPercent,
+      ...(resetsAt ? { resetsAt } : {}),
+    };
+  };
+
+  const primary = convertPoolWindow('GXU_FIVE_HOURLY', 300);
+  const secondary = convertPoolWindow('GXU_WEEKLY', 10_080);
+  if (!primary && !secondary) return { status: 'invalid' };
+
+  const payload: Fields = {
+    schema: 'opl.fleet.fuel.sidecar.v1',
+    provider: 'gemini_app',
+    updatedAt: nowISO,
+    pools: usage.pools,
+  };
+  if (primary) payload.primary = primary;
+  if (secondary) payload.secondary = secondary;
+  return { status: 'ok', payload };
+}
+
 async function syncGeminiAppNativeSidecar(
   userHome: string,
   cacheDir: string,
@@ -3901,61 +4016,77 @@ async function syncGeminiAppNativeSidecar(
   }
   if (!cookieHeader) return false;
 
-  const queryId = '2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g=';
+  const signature = '2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g=';
   const variables = JSON.stringify({
     g1Request: { entrypoints: ['GEMINI_USAGE_SETTINGS_UPGRADE_BANNER'] },
     workspaceRequest: { recommendationsForSurfaceRequests: [] },
   });
-  const url = `https://gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?${new URLSearchParams({
-    queryId,
+  const queryString = new URLSearchParams({
+    query_signature: signature,
     variables,
-  }).toString()}`;
+  }).toString();
 
-  try {
-    const resp = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Cookie: cookieHeader,
-        Accept: 'application/json',
-        Referer: 'https://gemini.google.com/usage',
-        Origin: 'https://gemini.google.com',
-        'X-Same-Domain': '1',
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15',
-      },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!resp.ok) {
-      console.error(`[fuel-sync] gemini_app: http_${resp.status}`);
+  for (const prefix of ['', '/u/1', '/u/2', '/u/3']) {
+    const url = `https://gemini.google.com${prefix}/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?${queryString}`;
+    try {
+      const resp = await fetch(url, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          Cookie: cookieHeader,
+          Accept: 'application/json',
+          Referer: 'https://gemini.google.com/usage',
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15',
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get('location') || '';
+        if (/^https:\/\/(?:www\.)?google\.com\/sorry(?:\/|[?#]|$)/i.test(location)) {
+          console.error('[fuel-sync] gemini_app: verification_required');
+          return false;
+        }
+        if (/^https:\/\/accounts\.google\.com(?:\/|$)/i.test(location)) {
+          console.error('[fuel-sync] gemini_app: signed_out_redirect');
+          return false;
+        }
+        console.error(`[fuel-sync] gemini_app: http_${resp.status}`);
+        return false;
+      }
+
+      if (resp.status === 401 || resp.status === 403 || resp.status !== 200) {
+        console.error(`[fuel-sync] gemini_app: http_${resp.status}`);
+        return false;
+      }
+
+      const body = await resp.text();
+      if (body.trimStart().startsWith('<')) {
+        console.error('[fuel-sync] gemini_app: html_login_page');
+        return false;
+      }
+
+      const result = parseGeminiWebGraphQLResponse(body);
+      if (result.status === 'ok') {
+        return writeFuelSidecarAtomically(cacheDir, 'gemini_app.json', result.payload);
+      }
+      if (result.status === 'retry_next_account') {
+        continue;
+      }
+      if (result.status === 'signed_out') {
+        console.error('[fuel-sync] gemini_app: viewer_null');
+        return false;
+      }
+      console.error('[fuel-sync] gemini_app: no_pools');
+      return false;
+    } catch (err) {
+      console.error(`[fuel-sync] gemini_app: fetch_${(err as Error)?.name || 'error'}`);
       return false;
     }
-    const body = await resp.text();
-    for (const rawLine of body.split(/\r?\n/)) {
-      let trimmed = rawLine.trim();
-      if (trimmed.startsWith(")]}'")) {
-        trimmed = trimmed.slice(4).trim();
-      }
-      if (!trimmed.startsWith('{')) continue;
-      try {
-        const parsed = object(JSON.parse(trimmed));
-        const pools = object(object(object(object(parsed.data).viewer).rpcs).getUsageInfo).pools;
-        if (Array.isArray(pools) && pools.length > 0) {
-          return writeFuelSidecarAtomically(cacheDir, 'gemini_app.json', {
-            schema: 'opl.fleet.fuel.sidecar.v1',
-            provider: 'gemini_app',
-            updatedAt: new Date().toISOString(),
-            pools,
-          });
-        }
-      } catch {
-        // inspect next JSON line
-      }
-    }
-    console.error('[fuel-sync] gemini_app: no_pools');
-    return false;
-  } catch (err) {
-    console.error(`[fuel-sync] gemini_app: fetch_${(err as Error)?.name || 'error'}`);
-    return false;
   }
+
+  console.error('[fuel-sync] gemini_app: retry_exhausted');
+  return false;
 }
 
 /**

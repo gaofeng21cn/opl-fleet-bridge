@@ -863,5 +863,25 @@ final class DualTrackFuelCollectorTests: XCTestCase {
       )
     )
     XCTAssertEqual(try XCTUnwrap(sidecarSnap.primaryWindow?.remainingPercent), 81.0, accuracy: 0.01)
+
+    // SidecarDirectoryQuotaPlugin also parses raw GEMINI_WEB_GRAPHQL `poolType` entries
+    let poolTypePayload = """
+      {
+        "updatedAt": "\(nowISO)",
+        "pools": [
+          { "poolType": "GXU_FIVE_HOURLY", "percentageUsed": 0.24, "gxu": { "windowRefreshesAt": "\(r5hISO)" } },
+          { "poolType": "GXU_WEEKLY", "percentageUsed": 0.45, "gxu": { "windowRefreshesAt": "\(r5hISO)" } }
+        ]
+      }
+      """
+    try Data(poolTypePayload.utf8).write(to: sidecarDir.appendingPathComponent("gemini_app.json"))
+    let poolTypeSnap = try XCTUnwrap(
+      SidecarDirectoryQuotaPlugin(directoryURL: sidecarDir).fetchQuota(
+        for: FuelProviderID.geminiApp,
+        now: now
+      )
+    )
+    XCTAssertEqual(try XCTUnwrap(poolTypeSnap.primaryWindow?.remainingPercent), 76.0, accuracy: 0.01)
+    XCTAssertEqual(try XCTUnwrap(poolTypeSnap.secondaryWindow?.remainingPercent), 55.0, accuracy: 0.01)
   }
 }
