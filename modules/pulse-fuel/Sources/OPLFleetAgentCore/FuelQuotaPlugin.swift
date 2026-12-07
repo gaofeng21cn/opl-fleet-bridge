@@ -1610,6 +1610,544 @@ private final class CodexOAuthMemoCache: @unchecked Sendable {
   }
 }
 
+// MARK: - 3C. Native Gemini App Web Quota Plugin (Safari / Optional Header -> GEMINI_WEB_GRAPHQL)
+
+public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
+  public enum GraphQLParseOutcome: Equatable, Sendable {
+    case ok(FuelQuotaPluginSnapshot)
+    case retryNextAccount
+    case signedOut
+    case invalid
+  }
+
+  public let pluginID = "gemini-web"
+  public let supportedProviderIDs: Set<String> = [FuelProviderID.geminiApp]
+
+  public let homeDirectory: URL
+  public let refreshInterval: TimeInterval
+  public let enableLiveNetworkProbe: Bool
+  private let customFetcher:
+    (@Sendable (_ prefix: String, _ cookieHeader: String) -> (
+      statusCode: Int, location: String?, body: Data
+    )?)?
+
+  public init(
+    homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+    refreshInterval: TimeInterval = 180,
+    enableLiveNetworkProbe: Bool? = nil,
+    customFetcher: (
+      @Sendable (_ prefix: String, _ cookieHeader: String) -> (
+        statusCode: Int, location: String?, body: Data
+      )?
+    )? = nil
+  ) {
+    self.homeDirectory = homeDirectory
+    self.refreshInterval = max(30, refreshInterval)
+    let isDefaultHome =
+      homeDirectory.standardizedFileURL
+      == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+    self.enableLiveNetworkProbe = enableLiveNetworkProbe ?? isDefaultHome
+    self.customFetcher = customFetcher
+  }
+
+  public func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    guard providerID == FuelProviderID.geminiApp else { return nil }
+    guard customFetcher != nil || enableLiveNetworkProbe else { return nil }
+
+    let cacheKey = homeDirectory.standardizedFileURL.path
+    if let cached = GeminiWebMemoCache.shared.lookup(key: cacheKey, now: now) {
+      return cached.snapshot
+    }
+
+    guard let cookieHeader = resolveCookieHeader() else {
+      return nil
+    }
+
+    var resolved: FuelQuotaPluginSnapshot?
+    for prefix in ["", "/u/1", "/u/2", "/u/3"] {
+      let response: (statusCode: Int, location: String?, body: Data)?
+      if let customFetcher {
+        response = customFetcher(prefix, cookieHeader)
+      } else {
+        response = Self.fetchUsageGraphQL(prefix: prefix, cookieHeader: cookieHeader)
+      }
+      guard let response else { break }
+
+      if (300...399).contains(response.statusCode) {
+        let loc = (response.location ?? "").lowercased()
+        if loc.contains("google.com/sorry") {
+          NSLog("[fuel-sync] gemini_app: %@", "verification_required")
+        } else if loc.contains("accounts.google.com") {
+          NSLog("[fuel-sync] gemini_app: %@", "signed_out_redirect")
+        } else {
+          NSLog("[fuel-sync] gemini_app: http_%ld", response.statusCode)
+        }
+        break
+      }
+
+      guard response.statusCode == 200 else {
+        NSLog("[fuel-sync] gemini_app: http_%ld", response.statusCode)
+        break
+      }
+
+      if let text = String(data: response.body, encoding: .utf8),
+        text.drop(while: \.isWhitespace).first == "<"
+      {
+        NSLog("[fuel-sync] gemini_app: %@", "html_login_page")
+        break
+      }
+
+      switch Self.parseGraphQLResponseData(response.body, pluginID: pluginID, now: now) {
+      case .ok(let snap):
+        resolved = snap
+      case .retryNextAccount:
+        continue
+      case .signedOut:
+        NSLog("[fuel-sync] gemini_app: %@", "viewer_null")
+      case .invalid:
+        NSLog("[fuel-sync] gemini_app: %@", "no_pools")
+      }
+      break
+    }
+
+    GeminiWebMemoCache.shared.store(
+      key: cacheKey,
+      snapshot: resolved,
+      ttl: (resolved?.hasWindows == true) ? refreshInterval : 60,
+      now: now
+    )
+    return resolved
+  }
+
+  private func resolveCookieHeader() -> String? {
+    let envHeader = ProcessInfo.processInfo.environment["OPL_GEMINI_APP_HEADER_FILE"]?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let headerURL: URL
+    if let envHeader, !envHeader.isEmpty {
+      headerURL = URL(fileURLWithPath: NSString(string: envHeader).expandingTildeInPath)
+    } else {
+      headerURL = homeDirectory.appendingPathComponent(".config/opl-fleet/gemini-app-header.txt")
+    }
+    if FileManager.default.fileExists(atPath: headerURL.path),
+      let text = (try? String(contentsOf: headerURL, encoding: .utf8))?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+      !text.isEmpty
+    {
+      return text
+    }
+
+    guard Self.hasSilentFullDiskAccess(homeDirectory: homeDirectory) else {
+      return nil
+    }
+    let safariCookiesURL = homeDirectory.appendingPathComponent(
+      "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"
+    )
+    guard FileManager.default.fileExists(atPath: safariCookiesURL.path),
+      let vals = try? safariCookiesURL.resourceValues(forKeys: [.fileSizeKey]),
+      (vals.fileSize ?? 0) <= 16 * 1024 * 1024,
+      let cookieData = try? Data(contentsOf: safariCookiesURL, options: [.mappedIfSafe])
+    else {
+      return nil
+    }
+    let extracted = Self.parseSafariBinaryCookies(cookieData)
+    if extracted == nil {
+      NSLog("[fuel-sync] gemini_app: %@", "no_safari_google_session")
+    }
+    return extracted
+  }
+
+  public static func hasSilentFullDiskAccess(
+    homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+  ) -> Bool {
+    #if os(macOS)
+      let candidates = [
+        "/Library/Application Support/com.apple.TCC/TCC.db",
+        homeDirectory.appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db")
+          .path,
+      ]
+      for path in candidates {
+        let fd = open(path, O_RDONLY)
+        if fd >= 0 {
+          close(fd)
+          return true
+        }
+      }
+      return false
+    #else
+      return false
+    #endif
+  }
+
+  public static func parseSafariBinaryCookies(
+    _ data: Data,
+    domainSuffixes: [String] = ["google.com", "gemini.google.com"],
+    now: Date = Date()
+  ) -> String? {
+    let bytes = [UInt8](data)
+    guard bytes.count >= 8,
+      bytes[0] == 0x63, bytes[1] == 0x6F, bytes[2] == 0x6F, bytes[3] == 0x6B  // "cook"
+    else {
+      return nil
+    }
+
+    @inline(__always)
+    func u32BE(_ off: Int) -> Int? {
+      guard off >= 0, off + 4 <= bytes.count else { return nil }
+      let v =
+        (UInt32(bytes[off]) << 24)
+        | (UInt32(bytes[off + 1]) << 16)
+        | (UInt32(bytes[off + 2]) << 8)
+        | UInt32(bytes[off + 3])
+      return Int(exactly: v)
+    }
+
+    @inline(__always)
+    func u32LE(_ off: Int) -> Int? {
+      guard off >= 0, off + 4 <= bytes.count else { return nil }
+      let v =
+        UInt32(bytes[off])
+        | (UInt32(bytes[off + 1]) << 8)
+        | (UInt32(bytes[off + 2]) << 16)
+        | (UInt32(bytes[off + 3]) << 24)
+      return Int(exactly: v)
+    }
+
+    @inline(__always)
+    func f64LE(_ off: Int) -> Double? {
+      guard off >= 0, off + 8 <= bytes.count else { return nil }
+      var raw: UInt64 = 0
+      for i in 0..<8 {
+        raw |= UInt64(bytes[off + i]) << (8 * i)
+      }
+      return Double(bitPattern: raw)
+    }
+
+    @inline(__always)
+    func cString(_ start: Int, limit: Int) -> String? {
+      guard start >= 0, start < limit, limit <= bytes.count else { return nil }
+      var end = start
+      while end < limit && bytes[end] != 0 {
+        end += 1
+      }
+      return String(bytes: bytes[start..<end], encoding: .utf8)
+    }
+
+    guard let numPages = u32BE(4),
+      numPages > 0, numPages <= 4096,
+      8 + numPages * 4 <= bytes.count
+    else {
+      return nil
+    }
+
+    let suffixes: [String] = domainSuffixes.compactMap { raw in
+      var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      while trimmed.hasPrefix(".") { trimmed.removeFirst() }
+      return trimmed.isEmpty ? nil : trimmed
+    }
+    guard !suffixes.isEmpty else { return nil }
+
+    func domainMatchScore(_ rawDomain: String) -> Int? {
+      var norm = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      while norm.hasPrefix(".") { norm.removeFirst() }
+      guard !norm.isEmpty else { return nil }
+      var best: Int?
+      for suffix in suffixes {
+        if norm == suffix || norm.hasSuffix(".\(suffix)") {
+          best = max(best ?? 0, norm.count)
+        }
+      }
+      return best
+    }
+
+    let macEpochOffsetSec = 978_307_200.0
+    let nowUnix = now.timeIntervalSince1970
+    var order: [String] = []
+    var selected: [String: (score: Int, createdMac: Double, value: String)] = [:]
+    var cursor = 8 + numPages * 4
+
+    for p in 0..<numPages {
+      guard let pageSize = u32BE(8 + p * 4) else { return nil }
+      let pageStart = cursor
+      let pageEnd = pageStart + pageSize
+      cursor = pageEnd
+      guard pageSize >= 8, pageEnd <= bytes.count else { return nil }
+      guard let numCookies = u32LE(pageStart + 4),
+        numCookies <= 8192,
+        8 + numCookies * 4 <= pageSize
+      else {
+        continue
+      }
+
+      for c in 0..<numCookies {
+        guard let relOffset = u32LE(pageStart + 8 + c * 4) else { continue }
+        let co = pageStart + relOffset
+        guard co >= pageStart, co + 56 <= pageEnd else { continue }
+
+        let cookieSize = u32LE(co) ?? 0
+        let cookieEnd = (cookieSize >= 56 && co + cookieSize <= pageEnd) ? co + cookieSize : pageEnd
+
+        if let expMac = f64LE(co + 40),
+          expMac.isFinite, expMac > 0, expMac + macEpochOffsetSec < nowUnix
+        {
+          continue
+        }
+        let createdMac: Double
+        if let rawCre = f64LE(co + 48), rawCre.isFinite, rawCre > 0 {
+          createdMac = rawCre
+        } else {
+          createdMac = 0
+        }
+
+        guard let relURL = u32LE(co + 16),
+          let relName = u32LE(co + 20),
+          let relPath = u32LE(co + 24),
+          let relVal = u32LE(co + 28),
+          let domain = cString(co + relURL, limit: cookieEnd),
+          let score = domainMatchScore(domain)
+        else {
+          continue
+        }
+
+        let cookiePath: String
+        if relPath >= 56, co + relPath < cookieEnd {
+          cookiePath = (cString(co + relPath, limit: cookieEnd) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+          cookiePath = ""
+        }
+        if !cookiePath.isEmpty,
+          cookiePath != "/",
+          !cookiePath.hasPrefix("/_"),
+          !cookiePath.hasPrefix("/usage")
+        {
+          continue
+        }
+
+        guard let rawName = cString(co + relName, limit: cookieEnd),
+          let value = cString(co + relVal, limit: cookieEnd)
+        else {
+          continue
+        }
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty,
+          !name.contains(where: { $0 == "\r" || $0 == "\n" || $0 == ";" || $0 == "=" }),
+          !value.contains(where: { $0 == "\r" || $0 == "\n" || $0 == ";" })
+        else {
+          continue
+        }
+
+        if let prev = selected[name] {
+          if score > prev.score || (score == prev.score && createdMac >= prev.createdMac) {
+            selected[name] = (score, createdMac, value)
+          }
+        } else {
+          order.append(name)
+          selected[name] = (score, createdMac, value)
+        }
+      }
+    }
+
+    guard selected["__Secure-1PSID"] != nil || selected["SID"] != nil else {
+      return nil
+    }
+    return order.compactMap { name in
+      selected[name].map { "\(name)=\($0.value)" }
+    }.joined(separator: "; ")
+  }
+
+  public static func parseGraphQLResponseData(
+    _ data: Data,
+    pluginID: String = "gemini-web",
+    now: Date = Date()
+  ) -> GraphQLParseOutcome {
+    guard var text = String(data: data, encoding: .utf8) else {
+      return .invalid
+    }
+    text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.hasPrefix(")]}'") {
+      text = String(text.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    guard !text.isEmpty,
+      let json = try? JSONSerialization.jsonObject(with: Data(text.utf8))
+    else {
+      return .invalid
+    }
+
+    let entry: [String: Any]?
+    if let arr = json as? [[String: Any]] {
+      entry = arr.first { ($0["data"] as? [String: Any])?.keys.contains("viewer") == true }
+    } else if let dict = json as? [String: Any],
+      (dict["data"] as? [String: Any])?.keys.contains("viewer") == true
+    {
+      entry = dict
+    } else {
+      entry = nil
+    }
+    guard let entry, let dataObj = entry["data"] as? [String: Any] else {
+      return .invalid
+    }
+
+    if dataObj["viewer"] is NSNull {
+      return .signedOut
+    }
+    guard let viewer = dataObj["viewer"] as? [String: Any] else {
+      return .invalid
+    }
+
+    let rpcs = viewer["rpcs"] as? [String: Any]
+    if rpcs?["getUsageInfo"] is NSNull {
+      let errors = (entry["errors"] as? [[String: Any]]) ?? []
+      let usageErrors = errors.filter { err in
+        (err["path"] as? [String]) == ["viewer", "rpcs", "getUsageInfo"]
+      }
+      if !usageErrors.isEmpty,
+        usageErrors.allSatisfy({ err in
+          let code =
+            ((err["extensions"] as? [String: Any])?["status"] as? [String: Any])?["code"]
+            as? NSNumber
+          return code?.intValue == 7 || code?.intValue == 16
+        })
+      {
+        return .retryNextAccount
+      }
+      return .invalid
+    }
+
+    guard
+      let snap = SidecarDirectoryQuotaPlugin.parseGeminiAppPools(
+        entry,
+        pluginID: pluginID,
+        observedAt: now,
+        now: now
+      )
+    else {
+      return .invalid
+    }
+    return .ok(snap)
+  }
+
+  private static func fetchUsageGraphQL(
+    prefix: String,
+    cookieHeader: String
+  ) -> (statusCode: Int, location: String?, body: Data)? {
+    #if os(macOS)
+      let signature = "2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g="
+      let variables =
+        #"{"g1Request":{"entrypoints":["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER"]},"workspaceRequest":{"recommendationsForSurfaceRequests":[]}}"#
+      var components = URLComponents()
+      components.scheme = "https"
+      components.host = "gemini.google.com"
+      components.path = "\(prefix)/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
+      components.queryItems = [
+        URLQueryItem(name: "query_signature", value: signature),
+        URLQueryItem(name: "variables", value: variables),
+      ]
+      guard let url = components.url else { return nil }
+
+      var request = URLRequest(url: url, timeoutInterval: 8.0)
+      request.httpMethod = "GET"
+      request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+      request.setValue("application/json", forHTTPHeaderField: "Accept")
+      request.setValue("https://gemini.google.com/usage", forHTTPHeaderField: "Referer")
+      request.setValue(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15",
+        forHTTPHeaderField: "User-Agent"
+      )
+
+      let config = URLSessionConfiguration.ephemeral
+      config.timeoutIntervalForRequest = 8.0
+      config.timeoutIntervalForResource = 9.0
+      config.waitsForConnectivity = false
+      let delegate = NoRedirectSessionDelegate()
+      let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+      defer { session.finishTasksAndInvalidate() }
+
+      let box = HTTPFetchResultBox()
+      let sema = DispatchSemaphore(value: 0)
+      let task = session.dataTask(with: request) { data, response, error in
+        if error == nil, let http = response as? HTTPURLResponse {
+          let payload = (data ?? Data())
+          if payload.count <= 2_097_152 {
+            box.store(
+              statusCode: http.statusCode,
+              location: http.value(forHTTPHeaderField: "Location"),
+              body: payload
+            )
+          }
+        }
+        sema.signal()
+      }
+      task.resume()
+      if sema.wait(timeout: .now() + 9.0) == .timedOut {
+        task.cancel()
+        return nil
+      }
+      return box.load()
+    #else
+      return nil
+    #endif
+  }
+}
+
+private final class HTTPFetchResultBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var result: (statusCode: Int, location: String?, body: Data)?
+
+  func store(statusCode: Int, location: String?, body: Data) {
+    lock.lock()
+    result = (statusCode, location, body)
+    lock.unlock()
+  }
+
+  func load() -> (statusCode: Int, location: String?, body: Data)? {
+    lock.lock()
+    defer { lock.unlock() }
+    return result
+  }
+}
+
+private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    completionHandler(nil)
+  }
+}
+
+private final class GeminiWebMemoCache: @unchecked Sendable {
+  static let shared = GeminiWebMemoCache()
+
+  private struct Entry {
+    let snapshot: FuelQuotaPluginSnapshot?
+    let expiresAt: Date
+  }
+
+  private let lock = NSLock()
+  private var entries: [String: Entry] = [:]
+
+  func lookup(key: String, now: Date) -> (snapshot: FuelQuotaPluginSnapshot?, hit: Bool)? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let entry = entries[key], now < entry.expiresAt else { return nil }
+    return (entry.snapshot, true)
+  }
+
+  func store(
+    key: String,
+    snapshot: FuelQuotaPluginSnapshot?,
+    ttl: TimeInterval,
+    now: Date
+  ) {
+    lock.lock()
+    entries[key] = Entry(snapshot: snapshot, expiresAt: now.addingTimeInterval(ttl))
+    lock.unlock()
+  }
+}
+
 // MARK: - 4. OPL Sidecar Fuel Plugin Directory (`~/.local/state/opl-fleet/fuel-plugins/*.json`)
 
 /// Reads optional per-provider sidecar quota files (including raw Gemini App `GXU_FIVE_HOURLY` / `GXU_WEEKLY` pools).

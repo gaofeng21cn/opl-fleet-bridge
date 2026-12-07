@@ -110,6 +110,10 @@ public struct DualTrackFuelCollector: Sendable {
           codexHome: resolvedCodexHome,
           enableLiveNetworkProbe: enableLiveAntigravityServerProbe && isDefaultUserHome
         ),
+        GeminiWebQuotaPlugin(
+          homeDirectory: homeDirectory,
+          enableLiveNetworkProbe: enableLiveAntigravityServerProbe && isDefaultUserHome
+        ),
         CodexBarQuotaPlugin(
           homeDirectory: homeDirectory,
           explicitCacheURL: codexBarCacheURL,

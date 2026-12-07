@@ -884,4 +884,190 @@ final class DualTrackFuelCollectorTests: XCTestCase {
     XCTAssertEqual(try XCTUnwrap(poolTypeSnap.primaryWindow?.remainingPercent), 76.0, accuracy: 0.01)
     XCTAssertEqual(try XCTUnwrap(poolTypeSnap.secondaryWindow?.remainingPercent), 55.0, accuracy: 0.01)
   }
+
+  func testGeminiWebQuotaPluginParsesSafariCookiesAndHandlesMultiAccountGraphQL() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("dual-track-gemini-web-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let now = Date(timeIntervalSince1970: 1_796_632_000)
+    let macEpochOffset = 978_307_200.0
+
+    func appendU32BE(_ v: UInt32, to buf: inout Data) {
+      var be = v.bigEndian
+      buf.append(Data(bytes: &be, count: 4))
+    }
+    func appendU32LE(_ v: UInt32, to buf: inout Data) {
+      var le = v.littleEndian
+      buf.append(Data(bytes: &le, count: 4))
+    }
+    func appendF64LE(_ v: Double, to buf: inout Data) {
+      var le = v.bitPattern.littleEndian
+      buf.append(Data(bytes: &le, count: 8))
+    }
+    func buildCookieRecord(
+      domain: String,
+      name: String,
+      value: String,
+      path: String = "/",
+      expUnix: TimeInterval? = nil,
+      createdUnix: TimeInterval? = nil
+    ) -> Data {
+      let domainData = Data((domain + "\0").utf8)
+      let nameData = Data((name + "\0").utf8)
+      let pathData = Data((path + "\0").utf8)
+      let valData = Data((value + "\0").utf8)
+      let urlOff: UInt32 = 56
+      let nameOff = urlOff + UInt32(domainData.count)
+      let pathOff = nameOff + UInt32(nameData.count)
+      let valOff = pathOff + UInt32(pathData.count)
+      let totalSize = valOff + UInt32(valData.count)
+
+      var rec = Data()
+      appendU32LE(totalSize, to: &rec)
+      appendU32LE(0, to: &rec)
+      appendU32LE(0, to: &rec)
+      appendU32LE(0, to: &rec)
+      appendU32LE(urlOff, to: &rec)
+      appendU32LE(nameOff, to: &rec)
+      appendU32LE(pathOff, to: &rec)
+      appendU32LE(valOff, to: &rec)
+      appendF64LE(0, to: &rec)  // 32..40
+      appendF64LE(expUnix.map { $0 - macEpochOffset } ?? 0, to: &rec)  // 40..48
+      appendF64LE(createdUnix.map { $0 - macEpochOffset } ?? 0, to: &rec)  // 48..56
+      rec.append(domainData)
+      rec.append(nameData)
+      rec.append(pathData)
+      rec.append(valData)
+      return rec
+    }
+
+    let records = [
+      buildCookieRecord(
+        domain: ".google.com",
+        name: "SID",
+        value: "sid-old",
+        expUnix: now.timeIntervalSince1970 + 3600,
+        createdUnix: now.timeIntervalSince1970 - 200
+      ),
+      buildCookieRecord(
+        domain: ".google.com",
+        name: "SID",
+        value: "sid-fresh",
+        expUnix: now.timeIntervalSince1970 + 3600,
+        createdUnix: now.timeIntervalSince1970 - 50
+      ),
+      buildCookieRecord(
+        domain: ".google.com",
+        name: "SID",
+        value: "sid-expired",
+        expUnix: now.timeIntervalSince1970 - 10,
+        createdUnix: now.timeIntervalSince1970 + 100
+      ),
+      buildCookieRecord(
+        domain: ".google.com",
+        name: "SID",
+        value: "sid-accounts",
+        path: "/accounts",
+        expUnix: now.timeIntervalSince1970 + 3600,
+        createdUnix: now.timeIntervalSince1970 + 200
+      ),
+      buildCookieRecord(
+        domain: "gemini.google.com",
+        name: "__Secure-1PSID",
+        value: "psid-ok",
+        path: "/usage"
+      ),
+      buildCookieRecord(domain: ".example.com", name: "OTHER", value: "skip"),
+    ]
+    var page = Data()
+    appendU32BE(0x0000_0100, to: &page)
+    appendU32LE(UInt32(records.count), to: &page)
+    var offset = 8 + records.count * 4
+    for r in records {
+      appendU32LE(UInt32(offset), to: &page)
+      offset += r.count
+    }
+    for r in records { page.append(r) }
+    appendU32LE(0, to: &page)
+
+    var binaryCookies = Data("cook".utf8)
+    appendU32BE(1, to: &binaryCookies)
+    appendU32BE(UInt32(page.count), to: &binaryCookies)
+    binaryCookies.append(page)
+
+    let cookieHeader = try XCTUnwrap(
+      GeminiWebQuotaPlugin.parseSafariBinaryCookies(binaryCookies, now: now)
+    )
+    XCTAssertEqual(cookieHeader, "SID=sid-fresh; __Secure-1PSID=psid-ok")
+
+    // Verify signed_out outcome
+    let signedOutData = Data(")]}'\n[{\"data\":{\"viewer\":null}}]".utf8)
+    XCTAssertEqual(
+      GeminiWebQuotaPlugin.parseGraphQLResponseData(signedOutData, now: now),
+      .signedOut
+    )
+
+    // Verify retry_next_account on gRPC status 7 then success on /u/1
+    let configDir = root.appendingPathComponent(".config/opl-fleet", isDirectory: true)
+    try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+    try Data(cookieHeader.utf8).write(to: configDir.appendingPathComponent("gemini-app-header.txt"))
+
+    let iso = ISO8601DateFormatter()
+    let r5hISO = iso.string(from: now.addingTimeInterval(2 * 3600))
+    let r7dISO = iso.string(from: now.addingTimeInterval(4 * 86_400))
+    let retryBody = Data(
+      """
+      )]}'
+      [{"data":{"viewer":{"rpcs":{"getUsageInfo":null}}},"errors":[{"path":["viewer","rpcs","getUsageInfo"],"extensions":{"status":{"code":7}}}]}]
+      """.utf8
+    )
+    let okBody = Data(
+      """
+      )]}'
+      [
+        {
+          "data": {
+            "viewer": {
+              "rpcs": {
+                "getUsageInfo": {
+                  "subscriptionTier": "TIER1",
+                  "pools": [
+                    { "poolType": "GXU_FIVE_HOURLY", "percentageUsed": 0.24, "gxu": { "windowRefreshesAt": "\(r5hISO)" } },
+                    { "poolType": "GXU_WEEKLY", "percentageUsed": 0.54, "gxu": { "windowRefreshesAt": "\(r7dISO)" } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+      """.utf8
+    )
+
+    final class AttemptRecorder: @unchecked Sendable {
+      var prefixes: [String] = []
+    }
+    let recorder = AttemptRecorder()
+    let plugin = GeminiWebQuotaPlugin(
+      homeDirectory: root,
+      enableLiveNetworkProbe: false,
+      customFetcher: { prefix, cookie in
+        recorder.prefixes.append(prefix)
+        XCTAssertEqual(cookie, "SID=sid-fresh; __Secure-1PSID=psid-ok")
+        if prefix.isEmpty {
+          return (200, nil, retryBody)
+        }
+        return (200, nil, okBody)
+      }
+    )
+
+    let collector = DualTrackFuelCollector(homeDirectory: root, plugins: [plugin])
+    let statuses = collector.collect(now: now)
+    XCTAssertEqual(recorder.prefixes, ["", "/u/1"])
+    let gemini = try XCTUnwrap(statuses.first { $0.providerID == FuelProviderID.geminiApp })
+    XCTAssertEqual(gemini.sourcePluginID, "gemini-web")
+    XCTAssertEqual(try XCTUnwrap(gemini.primaryWindow?.remainingPercent), 76.0, accuracy: 0.01)
+    XCTAssertEqual(try XCTUnwrap(gemini.secondaryWindow?.remainingPercent), 46.0, accuracy: 0.01)
+  }
 }
