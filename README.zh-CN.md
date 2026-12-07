@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-fleet-bridge-logo-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-fleet-bridge-logo.png" />
-    <img src="assets/branding/opl-fleet-bridge-logo.png" alt="OPL Fleet Bridge 标志" width="132" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-fleet-bridge-logo-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-fleet-bridge-logo.webp" />
+    <img src="assets/branding/opl-fleet-bridge-logo.webp" alt="OPL Fleet Bridge 标志" width="132" decoding="async" />
   </picture>
 </p>
 
@@ -16,9 +16,9 @@ OPL Fleet Bridge 是 One Person Lab 舰队伴侣唯一的跨平台主仓。它�
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-fleet-bridge-overview-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-fleet-bridge-overview.png" />
-    <img src="assets/branding/opl-fleet-bridge-overview.png" alt="OPL Fleet Bridge 架构总览" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-fleet-bridge-overview-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-fleet-bridge-overview.webp" />
+    <img src="assets/branding/opl-fleet-bridge-overview.webp" alt="OPL Fleet Bridge 架构总览" width="100%" decoding="async" loading="lazy" />
   </picture>
 </p>
 

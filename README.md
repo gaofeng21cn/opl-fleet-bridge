@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-fleet-bridge-logo-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-fleet-bridge-logo.png" />
-    <img src="assets/branding/opl-fleet-bridge-logo.png" alt="OPL Fleet Bridge logo" width="132" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-fleet-bridge-logo-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-fleet-bridge-logo.webp" />
+    <img src="assets/branding/opl-fleet-bridge-logo.webp" alt="OPL Fleet Bridge logo" width="132" decoding="async" />
   </picture>
 </p>
 
@@ -16,9 +16,9 @@ OPL Fleet Bridge is the single cross-platform home for the One Person Lab fleet 
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-fleet-bridge-overview-dark.png" />
-    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-fleet-bridge-overview.png" />
-    <img src="assets/branding/opl-fleet-bridge-overview.png" alt="OPL Fleet Bridge architecture overview" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-fleet-bridge-overview-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-fleet-bridge-overview.webp" />
+    <img src="assets/branding/opl-fleet-bridge-overview.webp" alt="OPL Fleet Bridge architecture overview" width="100%" decoding="async" loading="lazy" />
   </picture>
 </p>
 
