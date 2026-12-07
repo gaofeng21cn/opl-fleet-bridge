@@ -153,11 +153,16 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                 stop(plugin)
                 continue
             }
-            let activeEmbeddedHost = plugin == .fleetHost
-                && slots[.host]?.host?.daemonAlive == true
-                && slots[.host].map { FleetBridgeBus.isProcessAlive($0.pid) } == true
-            if plugin == .fleetHost, legacyHost || activeEmbeddedHost {
+            let managedHostPid = helpers[.fleetHost]?.processIdentifier
+            if plugin == .fleetHost,
+               FleetBridgeElection.shouldYieldHostPlugin(
+                   legacyHostRunning: legacyHost,
+                   activeHostSlot: slots[.host],
+                   managedHostPid: managedHostPid
+               )
+            {
                 stop(.fleetHost)
+                helperErrors[.fleetHost] = nil
                 if slots[.host]?.host?.daemonAlive == true {
                     summaries[plugin] = hasFullDiskAccess() ? "正在复用运行中的守护进程" : "沿用现有守护进程的完全磁盘访问权限"
                 } else {
@@ -167,8 +172,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             }
             if helpers[plugin] == nil,
                let activeSlot = slots[slot(for: plugin)],
+               activeSlot.pid > 0,
                FleetBridgeBus.isProcessAlive(activeSlot.pid)
             {
+                helperErrors[plugin] = nil
                 summaries[plugin] = plugin == .fleetLink && activeSlot.link?.lastError != nil
                     ? "远控连接待恢复"
                     : "运行中"
@@ -184,12 +191,13 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                 }
                 if plugin != .fleetLink || checkedLegacyLinkService { start(plugin) }
             }
-            if let issue = helperErrors[plugin] {
+            if let slot = slots[slot(for: plugin)], slot.pid == helpers[plugin]?.processIdentifier {
+                helperErrors[plugin] = nil
+                summaries[plugin] = plugin == .fleetLink && slot.link?.lastError != nil ? "远控连接待恢复" : "运行中"
+            } else if let issue = helperErrors[plugin] {
                 summaries[plugin] = issue
             } else if plugin == .fleetHost && daemonIsAlive() {
                 summaries[plugin] = "守护进程在线"
-            } else if let slot = slots[slot(for: plugin)], slot.pid == helpers[plugin]?.processIdentifier {
-                summaries[plugin] = plugin == .fleetLink && slot.link?.lastError != nil ? "远控连接待恢复" : "运行中"
             } else {
                 summaries[plugin] = "正在启动"
             }
