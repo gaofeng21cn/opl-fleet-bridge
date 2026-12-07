@@ -270,6 +270,7 @@ private struct AgentConfiguration {
       kSecClass: kSecClassGenericPassword,
       kSecAttrService: service,
       kSecAttrAccount: account,
+      kSecUseAuthenticationUI: kSecUseAuthenticationUIFail,
       kSecReturnData: true,
       kSecMatchLimit: kSecMatchLimitOne,
     ]

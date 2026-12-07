@@ -82,7 +82,10 @@ private struct AgentTargetSectionView: View {
         let report = gatewayStore.connectivityReports[targetID]
         let isBusy = gatewayStore.activeAgentOperations.contains(targetID)
         let isEnabled = gatewayStore.state.isAgentEnabled(targetID)
-        let models = diff?.modelWhitelist ?? []
+        let models = diff?.modelWhitelist ?? gatewayStore.state.effectiveModels(forGroupSlug: targetID.requiredGroupSlug)
+        let maskedKeyPreview = diff?.maskedKeyPreview
+            ?? gatewayStore.state.managedGroupKeys[targetID.requiredGroupSlug]?.maskedKey
+            ?? "未配置"
         let detectedPaths = status?.detectedPaths ?? []
 
         Section {
@@ -109,7 +112,7 @@ private struct AgentTargetSectionView: View {
                         }
                     }
 
-                    Text("协议分组：\(targetID.requiredGroupSlug) · 绑定密钥：\(diff?.maskedKeyPreview ?? "未配置")")
+                    Text("协议分组：\(targetID.requiredGroupSlug) · 绑定密钥：\(maskedKeyPreview)")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                 }

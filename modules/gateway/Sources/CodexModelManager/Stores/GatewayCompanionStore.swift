@@ -51,15 +51,17 @@ final class GatewayCompanionStore: ObservableObject {
 
     init(
         configurationURL: URL = AppConfiguration.defaultURL,
-        secretStore: GatewaySecretStore = KeychainSecretStore(),
+        secretStore: GatewaySecretStore? = nil,
         transport: GatewayHTTPTransport = URLSessionGatewayTransport(),
         environmentPathsOverride: AgentEnvironmentPaths? = nil,
         fleetBridgeBus: FleetBridgeBus? = nil,
         listenForBridgeActions: Bool = true,
-        includePlanDiffs: Bool = true
+        includePlanDiffs: Bool = false
     ) {
+        let resolvedSecretStore = secretStore
+            ?? FileBackedGatewaySecretStore.defaultStore(forConfigurationURL: configurationURL)
         self.configurationURL = configurationURL
-        self.secretStore = secretStore
+        self.secretStore = resolvedSecretStore
         self.metadataStore = GatewayMetadataStore(
             fileURL: GatewayMetadataState.defaultURL(forConfigurationURL: configurationURL)
         )
@@ -75,7 +77,7 @@ final class GatewayCompanionStore: ObservableObject {
         }
         let initial = self.metadataStore.load()
         self.state = initial
-        self.isSignedIn = secretStore.hasSession()
+        self.isSignedIn = resolvedSecretStore.hasSession()
         reloadLocalSnapshots(includePlanDiffs: includePlanDiffs)
         if listenForBridgeActions { startBridgeActionLoopIfNeeded() }
     }
@@ -152,7 +154,7 @@ final class GatewayCompanionStore: ObservableObject {
     static func runHeadlessBridgeDrainOnce() async {
         KeychainSecretStore.disableUserInteractionForCurrentProcess()
         let store = GatewayCompanionStore(
-            secretStore: KeychainSecretStore(allowUserInteraction: false),
+            secretStore: FileBackedGatewaySecretStore.defaultStore(),
             listenForBridgeActions: false,
             includePlanDiffs: false
         )
@@ -167,7 +169,7 @@ final class GatewayCompanionStore: ObservableObject {
     static func runEmbeddedBridgeWorker() async {
         KeychainSecretStore.disableUserInteractionForCurrentProcess()
         let store = GatewayCompanionStore(
-            secretStore: KeychainSecretStore(allowUserInteraction: false),
+            secretStore: FileBackedGatewaySecretStore.defaultStore(),
             listenForBridgeActions: false,
             includePlanDiffs: false
         )
@@ -221,6 +223,8 @@ final class GatewayCompanionStore: ObservableObject {
                 }
             }
             planDiffs = nextPlans
+        } else {
+            planDiffs = [:]
         }
         publishFleetGatewaySlot()
     }
@@ -446,9 +450,11 @@ final class GatewayCompanionStore: ObservableObject {
 
     func openDiffPreview(for target: AgentTargetID) {
         let orchestrator = makeOrchestrator()
-        let context = orchestrator.makeContext()
+        let context = orchestrator.makeContext(groupSlugs: Set(target.requiredGroupSlugs))
         do {
-            previewingDiff = try orchestrator.adapter(for: target).planDiff(context: context)
+            let diff = try orchestrator.adapter(for: target).planDiff(context: context)
+            planDiffs[target] = diff
+            previewingDiff = diff
         } catch {
             errorMessage = GatewayRedaction.scrubText(error.localizedDescription)
             publishFleetGatewaySlot()

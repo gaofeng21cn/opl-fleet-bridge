@@ -6,9 +6,10 @@ public struct GatewayCommandDependencies: Sendable {
     public var environmentPathsOverride: AgentEnvironmentPaths?
     public var environment: [String: String]
     public var stdinReader: @Sendable () -> String?
+    private let usesCustomSecretStore: Bool
 
     public init(
-        secretStore: GatewaySecretStore = KeychainSecretStore(),
+        secretStore: GatewaySecretStore? = nil,
         transport: GatewayHTTPTransport = URLSessionGatewayTransport(),
         environmentPathsOverride: AgentEnvironmentPaths? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -18,11 +19,18 @@ public struct GatewayCommandDependencies: Sendable {
             return str.trimmingCharacters(in: .newlines)
         }
     ) {
-        self.secretStore = secretStore
+        self.usesCustomSecretStore = secretStore != nil
+        self.secretStore = secretStore ?? FileBackedGatewaySecretStore.defaultStore()
         self.transport = transport
         self.environmentPathsOverride = environmentPathsOverride
         self.environment = environment
         self.stdinReader = stdinReader
+    }
+
+    func resolvedSecretStore(forGatewayStateURL gatewayStateURL: URL) -> GatewaySecretStore {
+        usesCustomSecretStore
+            ? secretStore
+            : FileBackedGatewaySecretStore.defaultStore(forConfigurationURL: gatewayStateURL)
     }
 }
 
@@ -90,9 +98,10 @@ public enum GatewayAgentCommand {
 
         let resolvedHome = explicitHome ?? AgentEnvironmentPaths.resolvedHomeDirectory(environment: dependencies.environment)
 
+        let resolvedSecretStore = dependencies.resolvedSecretStore(forGatewayStateURL: gatewayStateURL)
         let metadataStore = GatewayMetadataStore(fileURL: gatewayStateURL)
         let coordinator = OPLGatewayCoordinator(
-            secretStore: dependencies.secretStore,
+            secretStore: resolvedSecretStore,
             metadataStore: metadataStore,
             transport: dependencies.transport
         )
@@ -100,7 +109,7 @@ public enum GatewayAgentCommand {
             ?? AgentEnvironmentPaths.from(configurationURL: configurationURL, homeDirectory: resolvedHome)
         let orchestrator = AgentDistributionOrchestrator(
             environmentPaths: envPaths,
-            secretStore: dependencies.secretStore,
+            secretStore: resolvedSecretStore,
             metadataStore: metadataStore,
             transport: dependencies.transport
         )

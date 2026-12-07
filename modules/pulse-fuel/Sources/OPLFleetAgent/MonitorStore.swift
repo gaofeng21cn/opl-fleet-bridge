@@ -1,6 +1,7 @@
 import AppKit
 import OPLFleetAgentCore
 import BridgePanels
+import Security
 import ServiceManagement
 import SwiftUI
 
@@ -971,7 +972,24 @@ final class MonitorStore: ObservableObject {
           autoDiscover: ambientAutoDiscover,
           discoveredServiceSupportsPairing: service?.supportsPairing
         )
-        let token = ambientBearerTokenRejected ? nil : try ambientKeychain.token()
+        let token: String?
+        if ambientBearerTokenRejected {
+          token = nil
+        } else {
+          do {
+            token = try ambientKeychain.token()
+          } catch let error as AmbientOpsKeychainError {
+            if pairingSupported,
+              case .readFailed(_, let status) = error,
+              status == errSecInteractionNotAllowed || status == errSecAuthFailed
+            {
+              ambientBearerTokenRejected = true
+              token = nil
+            } else {
+              throw error
+            }
+          }
+        }
         if token == nil, ambientAutoDiscover, !pairingSupported {
           ambientConnection = .failed(
             message: "此 \(OPLFleetAgentProtocol.gatewayProductName) 不支持安全配对"
