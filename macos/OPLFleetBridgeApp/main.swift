@@ -997,7 +997,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
         button.title = state.stripText.isEmpty ? "" : " \(state.stripText)"
         button.imagePosition = state.stripText.isEmpty ? .imageOnly : .imageLeading
-        button.toolTip = updater.tooltip(base: "OPL Fleet Bridge")
+        let nextTooltip = updater.tooltip(base: "OPL Fleet Bridge")
+        if button.toolTip != nextTooltip {
+            button.toolTip = nextTooltip
+        }
     }
 
     @objc private func togglePopover() {

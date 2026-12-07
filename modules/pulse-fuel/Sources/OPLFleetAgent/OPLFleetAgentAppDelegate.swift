@@ -93,22 +93,29 @@ final class OPLFleetAgentAppDelegate: NSObject, NSApplicationDelegate {
       popover.performClose(nil)
     }
     item.isVisible = visible
-    guard visible, let button = item.button else { return }
+    guard visible, let button = item.button else {
+      if item.button?.toolTip != nil { item.button?.toolTip = nil }
+      return
+    }
 
     let symbolName: String
     let titleText: String
+    let nextTooltip: String
     if store.bridgeState.isUnifiedBridgeMode {
       symbolName = store.bridgeState.hasAttentionWarning
         ? "exclamationmark.triangle.fill"
         : store.bridgeState.statusSymbolName
       titleText = store.bridgeState.stripText
-      button.toolTip = updater.tooltip(base: "OPL Fleet Bridge · \(titleText)")
+      nextTooltip = updater.tooltip(base: "OPL Fleet Bridge · \(titleText)")
     } else {
       symbolName = "waveform.path.ecg"
       titleText = store.menuBarTitle
-      button.toolTip = updater.tooltip(
+      nextTooltip = updater.tooltip(
         base: "Token throughput, \(store.selectedWindow.rawValue), \(titleText)"
       )
+    }
+    if button.toolTip != nextTooltip {
+      button.toolTip = nextTooltip
     }
 
     let baseCfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)

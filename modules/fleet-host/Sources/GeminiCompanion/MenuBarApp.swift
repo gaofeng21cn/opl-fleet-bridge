@@ -1454,7 +1454,14 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     private func updateStatusButton() {
         guard let item = statusItem, let button = item.button else { return }
         let state = viewModel.bridgeState
+        if !state.shouldShowStatusItem && popover.isShown {
+            popover.performClose(nil)
+        }
         item.isVisible = state.shouldShowStatusItem
+        guard state.shouldShowStatusItem else {
+            if button.toolTip != nil { button.toolTip = nil }
+            return
+        }
 
         let symbolName = state.hasAttentionWarning ? "exclamationmark.triangle" : state.statusSymbolName
         if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: "OPL Fleet Bridge") {
@@ -1470,7 +1477,10 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let baseTooltip = latestSnapshot.alive
             ? "\(titlePrefix) · 运行中\(state.stripText.isEmpty ? "" : "（\(state.stripText)）")"
             : "\(titlePrefix) · 守护服务已停止"
-        button.toolTip = updater.tooltip(base: baseTooltip)
+        let nextTooltip = updater.tooltip(base: baseTooltip)
+        if button.toolTip != nextTooltip {
+            button.toolTip = nextTooltip
+        }
     }
 
     private func rebuildContextMenu(_ menu: NSMenu, snapshot: StatusSnapshot) {

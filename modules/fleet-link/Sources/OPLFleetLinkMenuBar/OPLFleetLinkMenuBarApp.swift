@@ -106,8 +106,12 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate {
             popover.performClose(nil)
         }
         item.isVisible = visible
-        guard visible, let button = item.button else { return }
+        guard visible, let button = item.button else {
+            if item.button?.toolTip != nil { item.button?.toolTip = nil }
+            return
+        }
 
+        let nextTooltip: String
         if store.bridgeState.isUnifiedBridgeMode {
             let symbolName = store.bridgeState.hasAttentionWarning
                 ? "exclamationmark.triangle.fill"
@@ -125,7 +129,7 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate {
             }
             button.imagePosition = strip.isEmpty ? .imageOnly : .imageLeading
             button.title = strip.isEmpty ? "" : " \(strip)"
-            button.toolTip = updater.tooltip(base: "OPL Fleet Bridge · \(strip)")
+            nextTooltip = updater.tooltip(base: "OPL Fleet Bridge · \(strip)")
         } else {
             let baseImg = MenuBarIconRenderer.render(mode: store.visualMode)
             button.image = OPLMenuBarUpdateBadge.badgedImage(
@@ -139,7 +143,10 @@ final class MenuBarAppDelegate: NSObject, NSApplicationDelegate {
                 button.imagePosition = .imageOnly
                 button.title = ""
             }
-            button.toolTip = updater.tooltip(base: store.toolTipText)
+            nextTooltip = updater.tooltip(base: store.toolTipText)
+        }
+        if button.toolTip != nextTooltip {
+            button.toolTip = nextTooltip
         }
     }
 
