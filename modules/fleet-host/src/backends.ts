@@ -378,10 +378,16 @@ export function resolveBackendCommand(
     const mode = params.prompt.startsWith('SLEEP:')
       ? Number(params.prompt.split(':')[1]) || 5
       : 0;
-    const script =
-      mode > 0
-        ? `console.log("mock started"); setTimeout(() => { console.log("mock done"); }, ${mode * 1000});`
-        : `console.log("mock echo: " + process.env.MOCK_PROMPT);`;
+    let script: string;
+    if (params.prompt.startsWith('FAIL_JSON:')) {
+      script = `console.log(JSON.stringify({ ok: false, error_type: "RuntimeError", error: (process.env.MOCK_PROMPT || "").slice(10) })); process.exit(1);`;
+    } else if (params.prompt.startsWith('FAIL_STDERR:')) {
+      script = `console.error((process.env.MOCK_PROMPT || "").slice(12)); process.exit(1);`;
+    } else if (mode > 0) {
+      script = `console.log("mock started"); setTimeout(() => { console.log("mock done"); }, ${mode * 1000});`;
+    } else {
+      script = `console.log("mock echo: " + process.env.MOCK_PROMPT);`;
+    }
     return {
       binary: process.execPath,
       args: ['-e', script],

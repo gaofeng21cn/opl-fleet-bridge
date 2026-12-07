@@ -990,11 +990,60 @@ public struct FleetBridgeDispatchItem: Codable, Equatable, Identifiable, Sendabl
         }
     }
 
+    private static let routineRepoStewardReadOps: Set<String> = [
+        "doctor",
+        "gh_read",
+        "local_read",
+        "read_patrol_state",
+        "snapshot",
+        "record_patrol_lesson",
+        "record_patrol_memory",
+    ]
+
+    private var isRepoStewardCarrier: Bool {
+        (originCarrier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "repo-steward"
+    }
+
+    private func firstRegexCapture(_ pattern: String, in text: String, group: Int = 1) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              group < match.numberOfRanges,
+              let captureRange = Range(match.range(at: group), in: text) else {
+            return nil
+        }
+        let value = String(text[captureRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    private var repoStewardOperation: String? {
+        guard isRepoStewardCarrier else { return nil }
+        return firstRegexCapture(#""op"\s*:\s*"([a-zA-Z0-9_-]+)""#, in: commandSummary)?.lowercased()
+    }
+
+    private var repoStewardPrNumber: String? {
+        guard isRepoStewardCarrier else { return nil }
+        return firstRegexCapture(#""pr_number"\s*:\s*(\d+)"#, in: commandSummary)
+    }
+
+    private var repoStewardRepoShortName: String? {
+        guard isRepoStewardCarrier else { return nil }
+        return firstRegexCapture(#""repo"\s*:\s*"(?:[^"/]+/)?([^"/]+)""#, in: commandSummary)
+    }
+
     /// True ONLY for completed background probes/patrols; running tasks NEVER return true so active tasks are always visible.
     public var isRoutineConnectivityProbe: Bool {
         guard status == .completed, !woken else { return false }
-        if (originCarrier ?? "").lowercased() == "repo-steward", (durationMs ?? 0) < 10_000 {
-            return true
+        if isRepoStewardCarrier {
+            guard (durationMs ?? 0) < 10_000 else { return false }
+            guard let op = repoStewardOperation else {
+                return true
+            }
+            return Self.routineRepoStewardReadOps.contains(op)
+                || op.hasPrefix("read_")
+                || op.hasPrefix("list_")
+                || op.hasPrefix("check_")
+                || op.hasSuffix("_read")
         }
         guard (durationMs ?? 0) < 1500 else { return false }
         let cmd = commandSummary.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1018,8 +1067,32 @@ public struct FleetBridgeDispatchItem: Codable, Equatable, Identifiable, Sendabl
     /// Human-readable intent headline derived from raw CLI or Agent Runner prompt so users immediately grasp what is running.
     public var humanIntentTitle: String {
         if isLocalAgentRunnerJob {
-            if (originCarrier ?? "").lowercased() == "repo-steward" {
-                return "GitHub 仓库自动巡检"
+            if isRepoStewardCarrier {
+                let repoSuffix = repoStewardRepoShortName.map { " · \($0)" } ?? ""
+                switch repoStewardOperation {
+                case "merge_pr":
+                    let base = repoStewardPrNumber.map { "合并 PR #\($0)" } ?? "合并 PR"
+                    return base + repoSuffix
+                case "close_pr":
+                    let base = repoStewardPrNumber.map { "关闭 PR #\($0)" } ?? "关闭 PR"
+                    return base + repoSuffix
+                case "rerun_failed_ci":
+                    return "重试失败 CI" + repoSuffix
+                case "dispatch_workflow":
+                    return "触发工作流" + repoSuffix
+                case "worktree_create":
+                    return "创建修复工作树" + repoSuffix
+                case "worktree_deliver":
+                    return "提交修复 PR" + repoSuffix
+                case "worktree_verify":
+                    return "验证修复工作树" + repoSuffix
+                case "worktree_cleanup":
+                    return "清理修复工作树"
+                case "steward_cli":
+                    return "执行仓库巡检命令"
+                default:
+                    return "GitHub 仓库自动巡检"
+                }
             }
             let firstLine = commandSummary
                 .components(separatedBy: .newlines)

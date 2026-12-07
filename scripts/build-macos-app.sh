@@ -7,8 +7,15 @@ identity="${OPL_CODESIGN_IDENTITY:-Developer ID Application: FENG GAO (SVVC4TA78
 version="$(/usr/bin/plutil -extract version raw product-version.json)"
 # Leave room for rebuilds of the same marketing version.
 build="$(awk -F. '{ print $1 * 1000000 + $2 * 10000 + $3 * 100 }' <<< "$version")"
-if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
-    : "${OPL_NOTARY_PROFILE:?Set OPL_NOTARY_PROFILE for a formal release}"
+notary_args=()
+if [[ -n "${OPL_NOTARY_PROFILE:-}" ]]; then
+    notary_args=(--keychain-profile "$OPL_NOTARY_PROFILE")
+elif [[ -n "${OPL_NOTARY_KEY:-}" && -n "${OPL_NOTARY_KEY_ID:-}" && -n "${OPL_NOTARY_ISSUER:-}" ]]; then
+    notary_args=(--key "$OPL_NOTARY_KEY" --key-id "$OPL_NOTARY_KEY_ID" --issuer "$OPL_NOTARY_ISSUER")
+fi
+if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 && ${#notary_args[@]} -eq 0 ]]; then
+    echo "Set OPL_NOTARY_PROFILE or OPL_NOTARY_KEY/OPL_NOTARY_KEY_ID/OPL_NOTARY_ISSUER for a formal release" >&2
+    exit 1
 fi
 arch="$(uname -m)"
 node_arch="$arch"
@@ -41,10 +48,43 @@ gateway="$helpers/OPL Gateway Companion.app"
 sign() { /usr/bin/codesign --force --timestamp --options runtime --sign "$identity" "$@"; }
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$helpers" "$resources/link-host" "$resources/companion" \
     "$gateway/Contents/MacOS" "$gateway/Contents/Resources"
+install_icon() {
+    local source="$1" destination="$2" slug="$3" size
+    if [[ "$source" == *.icns ]]; then
+        /bin/cp "$source" "$destination"
+        return
+    fi
+    local iconset="$staging/icons/${slug}.iconset"
+    /bin/rm -rf "$iconset"
+    /bin/mkdir -p "$iconset"
+    for size in 16 32 128 256 512; do
+        /usr/bin/sips -z "$size" "$size" "$source" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+        /usr/bin/sips -z "$((size * 2))" "$((size * 2))" "$source" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+    done
+    /usr/bin/iconutil -c icns "$iconset" -o "$destination"
+}
+
+build_helper_bundle() {
+    local display_name="$1" binary_name="$2" icon_source="$3" plist_template="$4"
+    local helper_app="$helpers/${display_name}.app"
+    local helper_contents="$helper_app/Contents"
+    local helper_plist="$helper_contents/Info.plist"
+    mkdir -p "$helper_contents/MacOS" "$helper_contents/Resources"
+    install -m 755 "$products/$binary_name" "$helper_contents/MacOS/$binary_name"
+    /usr/bin/install_name_tool -add_rpath '@executable_path/../../../../Frameworks' "$helper_contents/MacOS/$binary_name"
+    install_icon "$icon_source" "$helper_contents/Resources/AppIcon.icns" "$binary_name"
+    cp "$plist_template" "$helper_plist"
+    /usr/bin/plutil -replace CFBundleIconFile -string AppIcon "$helper_plist"
+    /usr/bin/plutil -replace LSUIElement -bool YES "$helper_plist"
+    /usr/bin/plutil -replace NSHighResolutionCapable -bool YES "$helper_plist"
+    /usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$helper_plist"
+    /usr/bin/plutil -replace CFBundleVersion -string "$build" "$helper_plist"
+}
+
 install -m 755 "$products/OPLFleetBridge" "$contents/MacOS/OPLFleetBridge"
-for product in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin; do
-    install -m 755 "$products/$product" "$helpers/$product"
-done
+build_helper_bundle "OPL Pulse Fuel" "OPLPulseFuelPlugin" "$root/modules/pulse-fuel/Resources/AppIcon.png" "$root/macos/Resources/PulseFuelHelperInfo.plist"
+build_helper_bundle "OPL Fleet Link" "OPLFleetLinkPlugin" "$root/modules/fleet-link/Resources/OPLFleetLinkMenuBar/AppIcon.png" "$root/macos/Resources/FleetLinkHelperInfo.plist"
+build_helper_bundle "OPL Fleet Host" "OPLFleetHostPlugin" "$root/modules/fleet-host/Resources/AppIcon.icns" "$root/macos/Resources/HostHelperInfo.plist"
 /usr/bin/ditto "$sparkle" "$contents/Frameworks/Sparkle.framework"
 cp macos/Resources/Info.plist "$contents/Info.plist"
 /usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$contents/Info.plist"
@@ -73,8 +113,13 @@ fi
 install -m 755 "$products/CodexModelManager" "$gateway/Contents/MacOS/CodexModelManager"
 install -m 755 "$products/CodexModelSync" "$gateway/Contents/MacOS/CodexModelSync"
 cp -R modules/gateway/Resources/. "$gateway/Contents/Resources/"
+install_icon "$root/modules/gateway/Resources/AppIcon.png" "$gateway/Contents/Resources/AppIcon.icns" "OPLGatewayCompanion"
+/bin/rm -f "$gateway/Contents/Resources/AppIcon.png"
 /usr/bin/install_name_tool -add_rpath '@executable_path/../../../../Frameworks' "$gateway/Contents/MacOS/CodexModelManager"
 cp macos/Resources/GatewayInfo.plist "$gateway/Contents/Info.plist"
+/usr/bin/plutil -replace CFBundleIconFile -string AppIcon "$gateway/Contents/Info.plist"
+/usr/bin/plutil -replace LSUIElement -bool YES "$gateway/Contents/Info.plist"
+/usr/bin/plutil -replace NSHighResolutionCapable -bool YES "$gateway/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$gateway/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleVersion -string "$build" "$gateway/Contents/Info.plist"
 
@@ -93,7 +138,7 @@ sign_app() {
     if [[ -f "$bundle_helpers/node" ]]; then
         sign --entitlements macos/Resources/node-entitlements.plist "$bundle_helpers/node"
     fi
-    for product in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin; do sign "$bundle_helpers/$product"; done
+    for product in "OPL Pulse Fuel.app" "OPL Fleet Link.app" "OPL Fleet Host.app"; do sign "$bundle_helpers/$product"; done
     sign "$bundle_gateway/Contents/MacOS/CodexModelSync"
     sign "$bundle_gateway"
     sign "$bundle"
@@ -116,7 +161,7 @@ find "$embedded_modules" -type f \( -name '*.map' -o -name '*.d.ts' \) -delete
 sign_app "$embedded_app"
 notarize() {
     local submission="$1" staple_target="$2"
-    xcrun notarytool submit "$submission" --keychain-profile "$OPL_NOTARY_PROFILE" --wait --output-format json |
+    xcrun notarytool submit "$submission" "${notary_args[@]}" --wait --output-format json |
         node -e 'const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
           console.log(JSON.stringify(result));
           if (result.status !== "Accepted") process.exit(1);'
@@ -124,7 +169,7 @@ notarize() {
     xcrun stapler validate "$staple_target"
 }
 
-if [[ -n "${OPL_NOTARY_PROFILE:-}" ]]; then
+if [[ ${#notary_args[@]} -gt 0 ]]; then
     /usr/bin/ditto -c -k --keepParent "$embedded_app" "$staging/embedded.zip"
     notarize "$staging/embedded.zip" "$embedded_app"
     /usr/sbin/spctl -a -vvv --type execute "$embedded_app"
@@ -148,7 +193,7 @@ console.log(JSON.stringify({
 JS
 
 /usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge.zip"
-if [[ -n "${OPL_NOTARY_PROFILE:-}" ]]; then
+if [[ ${#notary_args[@]} -gt 0 ]]; then
     notarize "$staging/bridge.zip" "$app"
     /usr/sbin/spctl -a -vvv --type execute "$app"
     python3 -c 'from pathlib import Path; Path(__import__("sys").argv[1]).unlink(missing_ok=True)' "$staging/bridge.zip"
@@ -162,7 +207,7 @@ ln -s /Applications "$stage_dmg/Applications"
 hdiutil create -quiet -format UDZO -volname "OPL Fleet Bridge" -srcfolder "$stage_dmg" "$staging/OPL-Fleet-Bridge.dmg"
 /usr/bin/codesign --force --timestamp --sign "$identity" "$staging/OPL-Fleet-Bridge.dmg"
 /usr/bin/codesign --verify --strict "$staging/OPL-Fleet-Bridge.dmg"
-if [[ -n "${OPL_NOTARY_PROFILE:-}" ]]; then
+if [[ ${#notary_args[@]} -gt 0 ]]; then
     notarize "$staging/OPL-Fleet-Bridge.dmg" "$staging/OPL-Fleet-Bridge.dmg"
     /usr/sbin/spctl -a -vvv --type open --context context:primary-signature "$staging/OPL-Fleet-Bridge.dmg"
 fi

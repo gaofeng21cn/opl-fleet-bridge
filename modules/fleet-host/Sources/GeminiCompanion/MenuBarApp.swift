@@ -352,8 +352,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             }
         }
         let executable = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
-        if executable.deletingLastPathComponent().lastPathComponent == "Helpers" {
-            let companion = executable.deletingLastPathComponent().deletingLastPathComponent()
+        if let helpersDir = FleetBridgeRuntime.enclosingBridgeHelpersDirectory(for: executable) {
+            let companion = helpersDir.deletingLastPathComponent()
                 .appendingPathComponent("Resources/companion").path
             if fm.fileExists(atPath: "\(companion)/src/agent-daemon.ts") {
                 return RuntimeLocation(path: companion, source: .bundled)
@@ -848,8 +848,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let home = NSHomeDirectory()
         var candidates = [env["OPL_FLEET_BRIDGE_NODE_BIN"]].compactMap { $0 }
         if let executable = Bundle.main.executableURL,
-           executable.deletingLastPathComponent().lastPathComponent == "Helpers" {
-            candidates.insert(executable.deletingLastPathComponent().appendingPathComponent("node").path, at: 0)
+           let helpersDir = FleetBridgeRuntime.enclosingBridgeHelpersDirectory(for: executable) {
+            candidates.insert(helpersDir.appendingPathComponent("node").path, at: 0)
         }
         candidates += FleetBridgeRuntime.managedNodePaths(home: home)
         if let explicit = env["NODE_BIN"], !explicit.isEmpty {
@@ -1222,7 +1222,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     ) -> StatusSnapshot {
         let (meta, pidAlive, tokenPresent) = loadDaemonMeta(stateDir: stateDir)
         let alive = pidAlive && tokenPresent
-        let fdaGranted = hasFullDiskAccess()
+        let fdaGranted = FleetBridgeRuntime.hasFullDiskAccess()
         let desktopDriver = detectDesktopDriver()
         let (runningCount, recentJobs) = loadRecentJobs(stateDir: stateDir)
         let fleetBridge = loadFleetBridgeDTO(stateDir: stateDir)
@@ -1337,7 +1337,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             )
         }
         let dispatches = remoteDispatches + localAgentDispatches
-        let warnFda = !snapshot.fdaGranted ? "建议为 OPL Fleet Host 授予完全磁盘访问权限" : nil
+        let warnFda = !snapshot.fdaGranted ? FleetBridgeRuntime.fdaWarningMessage() : nil
         return FleetHostSlotPayload(
             daemonAlive: snapshot.alive,
             daemonVersion: snapshot.meta?.version,
@@ -1353,6 +1353,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     }
 
     private func deliverPendingDaemonNotifications(_ dto: DaemonFleetBridgeDTO?) {
+        if EmbeddedLifecycle.enabled { return }
         let items = dto?.notifications ?? []
         if !initialNotificationSeedDone {
             initialNotificationSeedDone = true
@@ -1771,14 +1772,15 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     }
 
     private func promptForFullDiskAccess(interactive: Bool) {
+        let hostTitle = EmbeddedLifecycle.enabled ? "OPL Fleet Bridge" : "OPL Fleet Host"
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = latestSnapshot.fdaGranted
             ? "已获得完全磁盘访问权限"
-            : "建议为 OPL Fleet Host 授予「完全磁盘访问权限」"
+            : "建议为 \(hostTitle) 授予「完全磁盘访问权限」"
         alert.informativeText = """
-        OPL Fleet Host（原 Gemini Companion）托管宿主机执行守护进程（opl-agent-daemon），其派生的 Codex / Claude Code / Antigravity / Remote Compute 等工具会自动继承磁盘权限，并受目录白名单（\(allowedRoots)）保护。
+        \(hostTitle) 托管宿主机执行守护进程（opl-agent-daemon），其派生的 Codex / Claude Code / Antigravity / Remote Compute 等工具会自动继承磁盘权限，并受目录白名单（\(allowedRoots)）保护。
 
         请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中添加本应用并开启开关，随后点击面板菜单中的「重启宿主守护服务」即可生效。
         """

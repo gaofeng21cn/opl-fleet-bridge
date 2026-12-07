@@ -7,7 +7,7 @@ import type { ChildProcess } from 'node:child_process';
 import { resolveBackendCommand, resolveExecutable } from './backends.ts';
 import { resolveBackendGatewayOverrides } from './gateway-env.ts';
 import { matrixBus } from './matrix-bus.ts';
-import { classifyTaskCategory } from './task-telemetry.ts';
+import { classifyTaskCategory, extractFailureExcerpt } from './task-telemetry.ts';
 import {
   CodexAppServerClient,
   formatThreadUri,
@@ -547,6 +547,13 @@ export class JobManager {
 
     const maxLogBytes = envPositiveInt('OPL_BRIDGE_MAX_LOG_BYTES', DEFAULT_MAX_LOG_BYTES);
     const logStream = createCappedLogWriter(logPath, maxLogBytes);
+    const tailLimitChars = 8192;
+    let stdoutTail = '';
+    let stderrTail = '';
+    const appendTail = (prev: string, text: string): string => {
+      const combined = prev + text;
+      return combined.length > tailLimitChars ? combined.slice(-tailLimitChars) : combined;
+    };
     const child = spawn(cmd.binary, cmd.args, {
       cwd: cmd.cwd,
       env: { ...childEnv, ...(cmd.env || {}) },
@@ -572,12 +579,16 @@ export class JobManager {
     });
 
     child.stdout?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      stdoutTail = appendTail(stdoutTail, text);
       logStream.write(chunk);
-      matrixBus.appendChunk(id, 'stdout', typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+      matrixBus.appendChunk(id, 'stdout', text);
     });
     child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      stderrTail = appendTail(stderrTail, text);
       logStream.write(chunk);
-      matrixBus.appendChunk(id, 'stderr', typeof chunk === 'string' ? chunk : chunk.toString('utf8'));
+      matrixBus.appendChunk(id, 'stderr', text);
     });
     if (typeof cmd.stdin === 'string') {
       child.stdin?.end(cmd.stdin);
@@ -615,6 +626,14 @@ export class JobManager {
       job.finished_at = new Date().toISOString();
       if (job.status === 'running') {
         job.status = code === 0 ? 'completed' : 'failed';
+      }
+      if ((job.status === 'failed' || job.status === 'timed_out') && !job.error) {
+        const excerpt = extractFailureExcerpt(stderrTail, stdoutTail);
+        if (excerpt) {
+          job.error = excerpt;
+        } else if (signal) {
+          job.error = `Process terminated by signal ${signal}`;
+        }
       }
       const termStatus =
         job.status === 'completed'

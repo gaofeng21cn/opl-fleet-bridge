@@ -133,10 +133,25 @@ launch_bridge_and_verify() {
     return 1
 }
 
+retire_legacy_bundles() {
+    local app
+    if /usr/bin/pgrep -f '^/Applications/OPL Fleet Host\.app/Contents/' >/dev/null 2>&1; then
+        return 0
+    fi
+    if /usr/bin/pgrep -f '/Applications/OPL Fleet Host\.app/Contents/Resources/companion/' >/dev/null 2>&1; then
+        return 0
+    fi
+    for app in "/Applications/OPL Fleet Host.app" "/Applications/OPL Fleet Agent.app" "/Applications/OPL Fleet Link.app" "/Applications/OPL Gateway Companion.app"; do
+        [[ -d "$app" ]] || continue
+        /bin/rm -rf "$app" 2>/dev/null || true
+    done
+}
+
 finish_install() {
     switch_mcp_links
     switch_launch_agent
     launch_bridge_and_verify
+    retire_legacy_bundles
 }
 
 verify "$source_app"
@@ -175,3 +190,4 @@ if ! launch_bridge_and_verify; then
 fi
 switch_mcp_links
 switch_launch_agent
+retire_legacy_bundles

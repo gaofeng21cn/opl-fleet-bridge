@@ -511,7 +511,7 @@ final class GeminiAutoApprover {
             return
         }
         if !interactive {
-            let isAppBundle = Bundle.main.bundlePath.hasSuffix(".app")
+            let isAppBundle = !EmbeddedLifecycle.enabled && Bundle.main.bundlePath.hasSuffix(".app")
             let hasGui = CGSessionCopyCurrentDictionary() != nil
             guard Self.shouldAutoPromptAccessibility(
                 isEnabled: isEnabled,

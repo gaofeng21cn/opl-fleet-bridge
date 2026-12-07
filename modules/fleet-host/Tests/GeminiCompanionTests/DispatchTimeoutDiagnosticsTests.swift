@@ -115,4 +115,86 @@ final class DispatchTimeoutDiagnosticsTests: XCTestCase {
         XCTAssertEqual(idle.compactTimeoutBadgeText, "静默超时 · 15.2s")
         XCTAssertEqual(idle.cleanedFailureExcerpt, "waiting on socket...")
     }
+
+    func testRepoStewardRoutineProbeFilteringAndIntentTitles() {
+        let mergeSuccessTruncated = FleetBridgeDispatchItem(
+            runId: "job_mxdtgr5e_333375",
+            originCarrier: "repo-steward",
+            originContext: "repo-steward",
+            executedOn: "gaofeng-mini-m5pro",
+            routeChannel: "agent_runner",
+            commandSummary: #"{"op":"merge_pr","repo":"gaofeng21cn/one-person-lab-cloud","pr_number":1455,"reviewed_head_sha":"40ca0eca588420c9da560d96b03d9d3d9d4890f1","merge_method":"squas"#,
+            status: .completed,
+            startedAt: "2026-12-07T22:02:58.034Z",
+            durationMs: 8625,
+            exitCode: 0
+        )
+        XCTAssertFalse(mergeSuccessTruncated.isRoutineConnectivityProbe)
+        XCTAssertEqual(mergeSuccessTruncated.humanIntentTitle, "合并 PR #1455 · one-person-lab-cloud")
+
+        let worktreeCreate = FleetBridgeDispatchItem(
+            runId: "job_mxdtg34k_66fdbb",
+            originCarrier: "repo-steward",
+            originContext: "repo-steward",
+            executedOn: "gaofeng-mini-m5pro",
+            routeChannel: "agent_runner",
+            commandSummary: #"{"op":"worktree_create","repo":"gaofeng21cn/u60-pro-companion","topic":"align-semver-tags-and-channel-release"}"#,
+            status: .completed,
+            startedAt: "2026-12-07T22:02:26.900Z",
+            durationMs: 2924,
+            exitCode: 0
+        )
+        XCTAssertFalse(worktreeCreate.isRoutineConnectivityProbe)
+        XCTAssertEqual(worktreeCreate.humanIntentTitle, "创建修复工作树 · u60-pro-companion")
+
+        for (op, cmd) in [
+            ("gh_read", #"{"op":"gh_read","args":["pr","diff","1455","--repo","gaofeng21cn/one-person-lab-cloud"]}"#),
+            ("local_read", #"{"op":"local_read","repo":"gaofeng21cn/one-person-lab-cloud","git_args":["status"]}"#),
+            ("doctor", #"{"op":"doctor"}"#),
+            ("snapshot", #"{"op":"snapshot","repos":["gaofeng21cn/opl-flow"]}"#),
+        ] {
+            let probe = FleetBridgeDispatchItem(
+                runId: "job_probe_\(op)",
+                originCarrier: "repo-steward",
+                originContext: "repo-steward",
+                executedOn: "gaofeng-mini-m5pro",
+                routeChannel: "agent_runner",
+                commandSummary: cmd,
+                status: .completed,
+                startedAt: "2026-12-07T22:01:14.168Z",
+                durationMs: 1285,
+                exitCode: 0
+            )
+            XCTAssertTrue(probe.isRoutineConnectivityProbe, "Expected \(op) to fold as routine probe")
+            XCTAssertEqual(probe.humanIntentTitle, "GitHub 仓库自动巡检")
+        }
+
+        let failedRead = FleetBridgeDispatchItem(
+            runId: "job_probe_fail",
+            originCarrier: "repo-steward",
+            originContext: "repo-steward",
+            executedOn: "gaofeng-mini-m5pro",
+            routeChannel: "agent_runner",
+            commandSummary: #"{"op":"gh_read","args":["pr","view","1"]}"#,
+            status: .failed,
+            startedAt: "2026-12-07T22:01:14.168Z",
+            durationMs: 900,
+            exitCode: 1
+        )
+        XCTAssertFalse(failedRead.isRoutineConnectivityProbe)
+
+        let slowRead = FleetBridgeDispatchItem(
+            runId: "job_probe_slow",
+            originCarrier: "repo-steward",
+            originContext: "repo-steward",
+            executedOn: "gaofeng-mini-m5pro",
+            routeChannel: "agent_runner",
+            commandSummary: #"{"op":"gh_read","args":["pr","view","1"]}"#,
+            status: .completed,
+            startedAt: "2026-12-07T22:01:14.168Z",
+            durationMs: 10_000,
+            exitCode: 0
+        )
+        XCTAssertFalse(slowRead.isRoutineConnectivityProbe)
+    }
 }

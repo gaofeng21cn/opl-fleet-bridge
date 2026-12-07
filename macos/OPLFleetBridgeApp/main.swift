@@ -18,6 +18,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var autoApproveEnabled = true
     @Published private(set) var mcpPolicy = "unattended"
     @Published private(set) var axTrusted = false
+    @Published private(set) var fdaGranted = FleetBridgeRuntime.hasFullDiskAccess()
     @Published private(set) var approvedCount = 0
     @Published private(set) var launchAtLogin = false
     @Published private(set) var provisioningMcp = false
@@ -41,6 +42,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     private var pendingDaemonRestart = false
     private var restartingDaemonPIDs: (daemon: pid_t?, host: pid_t?)?
     private var stoppingHelpers: [FleetBridgePluginID: pid_t] = [:]
+    private var observedFdaGranted: Bool?
+    private var initialNotificationSeedDone = false
+    private var seenNotificationIds: Set<String> = []
+    private var retiredDormantLegacyBundles = false
     private let stateDir = ProcessInfo.processInfo.environment["OPL_BRIDGE_STATE_DIR"] ?? "/tmp/opl-gemini-companion"
     private let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
     private var resources: URL { contents.appendingPathComponent("Resources") }
@@ -131,6 +136,34 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                       application.executableURL?.lastPathComponent != "OPLFleetBridgeMigrator" else { continue }
                 if application.terminate() { pendingLegacyExit.insert(application.processIdentifier) }
             }
+        }
+        retireDormantLegacyBundlesIfSafe()
+    }
+
+    private func retireDormantLegacyBundlesIfSafe() {
+        guard !retiredDormantLegacyBundles,
+              Bundle.main.bundleURL.path == "/Applications/OPL Fleet Bridge.app",
+              !hasLegacyHost else { return }
+        if let pid = daemonMetadata?.pid, let script = daemonScript(pid: pid),
+           script.hasPrefix(FleetBridgeRuntime.legacyHostPath) {
+            return
+        }
+        retiredDormantLegacyBundles = true
+        let fm = FileManager.default
+        let candidates = [
+            "/Applications/OPL Fleet Host.app",
+            "/Applications/OPL Fleet Agent.app",
+            "/Applications/OPL Fleet Link.app",
+            "/Applications/OPL Gateway Companion.app",
+        ]
+        for path in candidates where fm.fileExists(atPath: path) {
+            let bundleURL = URL(fileURLWithPath: path)
+            if let bundle = Bundle(url: bundleURL), let id = bundle.bundleIdentifier {
+                let running = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+                    .contains { !$0.isTerminated && $0.bundleURL?.path == path }
+                if running { continue }
+            }
+            try? fm.trashItem(at: bundleURL, resultingItemURL: nil)
         }
     }
 
@@ -227,6 +260,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         publishHeartbeat()
         refreshHostSettings()
         reconcile(bus.readPreferences())
+        deliverPendingHostNotifications()
         for command in bus.drainActions(for: .bridge) { send(command) }
         if !hasLegacyHost, state.enabledPlugins.contains(.fleetHost) {
             for command in bus.drainActions(for: .host) { send(command) }
@@ -235,7 +269,11 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     private var hasLegacyHost: Bool {
         !NSRunningApplication.runningApplications(withBundleIdentifier: "io.github.gaofeng21cn.opl-fleet-host")
-            .filter { !$0.isTerminated && $0.executableURL?.lastPathComponent != "OPLFleetBridgeMigrator" }.isEmpty
+            .filter {
+                !$0.isTerminated
+                    && $0.bundleURL?.path.hasPrefix(contents.path + "/") != true
+                    && $0.executableURL?.lastPathComponent != "OPLFleetBridgeMigrator"
+            }.isEmpty
     }
 
     private struct DaemonMetadata: Decodable {
@@ -252,7 +290,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         daemonMetadata.map { FleetBridgeBus.isProcessAlive($0.pid) } ?? false
     }
 
-    fileprivate func hasFullDiskAccess() -> Bool { FleetBridgeRuntime.hasFullDiskAccess() }
+    fileprivate func hasFullDiskAccess() -> Bool { fdaGranted }
 
     private func daemonScript(pid: pid_t) -> String? {
         guard let executable = FleetBridgeRuntime.executablePath(pid: pid),
@@ -267,11 +305,17 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         if let current = helpers[plugin], current.isRunning, current.processIdentifier == pid { return path }
         switch plugin {
         case .pulseFuel:
-            return path.hasSuffix("/Contents/Helpers/OPLPulseFuelPlugin") ? path : nil
+            return FleetBridgeRuntime.isRecognizedHelperExecutablePath(
+                path, executableName: "OPLPulseFuelPlugin", helperBundleName: "OPL Pulse Fuel.app"
+            ) ? path : nil
         case .fleetLink:
-            return path.hasSuffix("/Contents/Helpers/OPLFleetLinkPlugin") ? path : nil
+            return FleetBridgeRuntime.isRecognizedHelperExecutablePath(
+                path, executableName: "OPLFleetLinkPlugin", helperBundleName: "OPL Fleet Link.app"
+            ) ? path : nil
         case .fleetHost:
-            return path.hasSuffix("/Contents/Helpers/OPLFleetHostPlugin") ? path : nil
+            return FleetBridgeRuntime.isRecognizedHelperExecutablePath(
+                path, executableName: "OPLFleetHostPlugin", helperBundleName: "OPL Fleet Host.app"
+            ) ? path : nil
         case .gateway:
             guard path.hasSuffix("/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager"),
                   FleetBridgeRuntime.arguments(pid: pid).contains("--bridge-worker") else { return nil }
@@ -419,6 +463,16 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                 summaries[plugin] = "正在启动"
             }
         }
+        if !legacyHost, var hostSlot = slots[.host], var hostPayload = hostSlot.host {
+            hostPayload.fdaGranted = fdaGranted
+            if fdaGranted, hostPayload.lastError?.contains("完全磁盘访问") == true {
+                hostPayload.lastError = nil
+            } else if !fdaGranted, hostPayload.lastError == nil {
+                hostPayload.lastError = FleetBridgeRuntime.fdaWarningMessage(embedded: true)
+            }
+            hostSlot.host = hostPayload
+            slots[.host] = hostSlot
+        }
         if summaries != pluginStatus { pluginStatus = summaries }
         let projected = FleetBridgeElection.evaluate(selfSlot: .bridge, preferences: preferences, slots: slots)
         if state != projected { state = projected }
@@ -454,21 +508,27 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         return process
     }
 
+    private func helperExecutable(bundleName: String, binaryName: String) -> URL {
+        let bundled = contents.appendingPathComponent("Helpers/\(bundleName)/Contents/MacOS/\(binaryName)")
+        if FileManager.default.isExecutableFile(atPath: bundled.path) { return bundled }
+        return contents.appendingPathComponent("Helpers/\(binaryName)")
+    }
+
     private func start(_ plugin: FleetBridgePluginID) {
         let executable: URL
         let args: [String]
         switch plugin {
         case .pulseFuel:
-            executable = contents.appendingPathComponent("Helpers/OPLPulseFuelPlugin")
+            executable = helperExecutable(bundleName: "OPL Pulse Fuel.app", binaryName: "OPLPulseFuelPlugin")
             args = []
         case .fleetLink:
-            executable = contents.appendingPathComponent("Helpers/OPLFleetLinkPlugin")
+            executable = helperExecutable(bundleName: "OPL Fleet Link.app", binaryName: "OPLFleetLinkPlugin")
             args = []
         case .gateway:
             executable = gatewayExecutable
             args = ["--bridge-worker"]
         case .fleetHost:
-            executable = contents.appendingPathComponent("Helpers/OPLFleetHostPlugin")
+            executable = helperExecutable(bundleName: "OPL Fleet Host.app", binaryName: "OPLFleetHostPlugin")
             args = []
         }
         let process = makeProcess(executable, args)
@@ -630,9 +690,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         case "toggle_launch_at_login":
             toggleLaunchAtLogin()
         case "open_fda_settings":
-            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                NSWorkspace.shared.open(url)
-            }
+            if popover.isShown { popover.performClose(nil) }
+            let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles")
+                ?? URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+            if let url { NSWorkspace.shared.open(url) }
         case "open_flow_dashboard":
             for path in ["/Applications/One Person Lab.app", "/Applications/One Person Lab Nightly.app"] {
                 if FileManager.default.fileExists(atPath: path) {
@@ -679,7 +740,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
-    private func refreshHostSettings() {
+    fileprivate func refreshHostSettings() {
         let policy = readMcpPolicy()
         let url = hostSettings.appendingPathComponent("auto-approver-state.json")
         let summary = (try? Data(contentsOf: url)).flatMap {
@@ -688,13 +749,53 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         let enabled = policy["auto_approve_ui"] as? Bool ?? summary?.isEnabled ?? true
         let approvalPolicy = policy["approval_policy"] as? String ?? summary?.approvalPolicy ?? "unattended"
         let trusted = AXIsProcessTrusted() || summary?.accessibilityTrusted == true
+        let fda = FleetBridgeRuntime.hasFullDiskAccess()
         let count = summary?.approvedCount ?? 0
         let login = SMAppService.mainApp.status == .enabled
         if autoApproveEnabled != enabled { autoApproveEnabled = enabled }
         if mcpPolicy != approvalPolicy { mcpPolicy = approvalPolicy }
         if axTrusted != trusted { axTrusted = trusted }
+        if fdaGranted != fda { fdaGranted = fda }
+        if observedFdaGranted == false, fda, !hasLegacyHost,
+           state.enabledPlugins.contains(.fleetHost), daemonIsAlive(), activeJobCount() == 0 {
+            pendingDaemonRestart = true
+        }
+        observedFdaGranted = fda
         if approvedCount != count { approvedCount = count }
         if launchAtLogin != login { launchAtLogin = login }
+    }
+
+    private func deliverPendingHostNotifications() {
+        guard state.enabledPlugins.contains(.fleetHost), !hasLegacyHost else { return }
+        struct NotificationEntry: Decodable {
+            let id: String
+            let category: String
+            let title: String
+            let subtitle: String?
+            let body: String
+        }
+        struct HostNotificationFile: Decodable {
+            let notifications: [NotificationEntry]?
+        }
+        let url = URL(fileURLWithPath: stateDir).appendingPathComponent("fleet-bridge-host.json")
+        guard let data = try? Data(contentsOf: url),
+              let parsed = try? JSONDecoder().decode(HostNotificationFile.self, from: data) else { return }
+        let items = parsed.notifications ?? []
+        if !initialNotificationSeedDone {
+            initialNotificationSeedDone = true
+            for item in items { seenNotificationIds.insert(item.id) }
+            return
+        }
+        for item in items.reversed() where seenNotificationIds.insert(item.id).inserted {
+            let cat = FleetNotificationCategory(rawValue: item.category) ?? .dispatchFinished
+            FleetBridgeNotificationRouter.shared.post(
+                dedupKey: item.id,
+                category: cat,
+                title: item.title,
+                subtitle: item.subtitle,
+                body: item.body
+            )
+        }
     }
 
     private func updateMcpPolicy(_ changes: [String: Any]) {
@@ -919,6 +1020,8 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         addHostMenuItem("打开 OPL Flow 看板", "open_flow_dashboard", to: menu)
         addMenuItem("插件管理中心…", action: #selector(openPluginCenterFromMenu), to: menu)
         menu.addItem(.separator())
+        addHostMenuItem(fdaGranted ? "完全磁盘访问：已授权" : "⚠ 授予完全磁盘访问权限…", "open_fda_settings",
+                        checked: fdaGranted, enabled: hostEnabled, to: menu)
         addHostMenuItem("无人值守全自动放行（AX）", "set_auto_approve",
                         arguments: ["enabled": String(!autoApproveEnabled)], checked: autoApproveEnabled,
                         enabled: hostEnabled, to: menu)
@@ -997,6 +1100,8 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func openPopover() {
         guard !popover.isShown, let button = statusItem?.button else { return }
+        refreshHostSettings()
+        reconcile(bus.readPreferences())
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -1041,7 +1146,10 @@ struct BridgeView: View {
                 onToggleCooperation: { _ in },
                 onSelectStripMode: app.selectStripMode,
                 onToggleNotifications: app.setNotifications,
-                onRefresh: { app.reconcile(app.bus.readPreferences()) },
+                onRefresh: {
+                    app.refreshHostSettings()
+                    app.reconcile(app.bus.readPreferences())
+                },
                 onQuit: { NSApp.terminate(nil) },
                 preferencesBus: app.bus,
                 pluginStatus: app.pluginStatus,
@@ -1054,11 +1162,9 @@ struct BridgeView: View {
                 Button("重启宿主守护服务") { app.hostAction("restart_daemon") }
                     .disabled(!hostEnabled)
                 if hostEnabled {
-                    let hasAccess = app.hasFullDiskAccess()
-                    Button(hasAccess ? "✓ 完全磁盘访问：已授权" : "⚠ 授予完全磁盘访问权限…") {
+                    Button(app.fdaGranted ? "✓ 完全磁盘访问：已授权" : "⚠ 授予完全磁盘访问权限…") {
                         app.hostAction("open_fda_settings")
                     }
-                    .disabled(hasAccess)
                 }
                 Toggle("开机自动启动", isOn: Binding(get: { app.launchAtLogin }, set: { _ in
                     app.hostAction("toggle_launch_at_login")

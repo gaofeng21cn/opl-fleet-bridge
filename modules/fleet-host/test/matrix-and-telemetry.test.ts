@@ -11,10 +11,12 @@ import { computeBspRects } from '../src/matrix-ui.ts';
 import { executeRemoteComputeTool } from '../src/remote-compute.ts';
 import {
   classifyTaskCategory,
+  extractFailureExcerpt,
   extractWorkerMetricsTrailer,
   inferAdvisoryPrefer,
   redactStreamSecrets,
 } from '../src/task-telemetry.ts';
+import { JobManager } from '../src/job-store.ts';
 
 test('computeBspRects conserves 100% viewport area with zero overlap across 1..6 panes and aspect ratios', () => {
   assert.deepEqual(computeBspRects([]), []);
@@ -595,4 +597,82 @@ test('remote_exec auto_promote_to_job removes temporary rc-exec pane without fak
   } finally {
     unsub();
   }
+});
+
+test('extractFailureExcerpt extracts and redacts structured JSON error payloads while preserving stderr fallback', () => {
+  const jsonPayload = JSON.stringify({
+    ok: false,
+    error_type: 'RuntimeError',
+    error: 'Command failed (1): gh pr merge 1455 --token ghp_1234567890abcdef GraphQL: Base branch was modified.',
+  });
+  const extracted = extractFailureExcerpt('', jsonPayload);
+  assert.equal(
+    extracted,
+    'Command failed (1): gh pr merge 1455 --token *** GraphQL: Base branch was modified.',
+  );
+
+  const plain = extractFailureExcerpt('line1\nRuntimeError: missing profile\n', 'ignored stdout\n');
+  assert.equal(plain, 'line1\nRuntimeError: missing profile');
+});
+
+test('JobManager populates and persists job.error from stdout JSON and stderr on cli_subprocess failure', async (t) => {
+  const { matrixBus } = await import('../src/matrix-bus.ts');
+  const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-job-err-'));
+  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-job-wd-'));
+  const prevMock = process.env.OPL_BRIDGE_ENABLE_MOCK;
+  process.env.OPL_BRIDGE_ENABLE_MOCK = '1';
+
+  const jobIds: string[] = [];
+  t.after(() => {
+    for (const id of jobIds) {
+      matrixBus.removePane(id);
+    }
+    if (prevMock === undefined) delete process.env.OPL_BRIDGE_ENABLE_MOCK;
+    else process.env.OPL_BRIDGE_ENABLE_MOCK = prevMock;
+    fs.rmSync(stateRoot, { recursive: true, force: true });
+    fs.rmSync(workdir, { recursive: true, force: true });
+  });
+
+  const manager = new JobManager(stateRoot);
+
+  const jsonJob = manager.startJob({
+    backend: 'mock',
+    workdir,
+    prompt: 'FAIL_JSON:gh pr merge 1455: GraphQL: Base branch was modified.',
+  });
+  jobIds.push(jsonJob.id);
+
+  const stderrJob = manager.startJob({
+    backend: 'mock',
+    workdir,
+    prompt: 'FAIL_STDERR:fatal: authentication failed for remote',
+  });
+  jobIds.push(stderrJob.id);
+
+  const waitForFinish = async (jobId: string) => {
+    for (let i = 0; i < 60; i++) {
+      const view = manager.getJobStatus(jobId);
+      if (view.status !== 'running') return view;
+      await delay(50);
+    }
+    throw new Error(`Timed out waiting for job ${jobId}`);
+  };
+
+  const finishedJson = await waitForFinish(jsonJob.id);
+  assert.equal(finishedJson.status, 'failed');
+  assert.equal(finishedJson.exit_code, 1);
+  assert.equal(finishedJson.error, 'gh pr merge 1455: GraphQL: Base branch was modified.');
+  const persistedJson = JSON.parse(
+    fs.readFileSync(path.join(stateRoot, 'jobs', `${finishedJson.id}.json`), 'utf8'),
+  ) as { error?: string };
+  assert.equal(persistedJson.error, 'gh pr merge 1455: GraphQL: Base branch was modified.');
+
+  const finishedStderr = await waitForFinish(stderrJob.id);
+  assert.equal(finishedStderr.status, 'failed');
+  assert.equal(finishedStderr.exit_code, 1);
+  assert.equal(finishedStderr.error, 'fatal: authentication failed for remote');
+  const persistedStderr = JSON.parse(
+    fs.readFileSync(path.join(stateRoot, 'jobs', `${finishedStderr.id}.json`), 'utf8'),
+  ) as { error?: string };
+  assert.equal(persistedStderr.error, 'fatal: authentication failed for remote');
 });

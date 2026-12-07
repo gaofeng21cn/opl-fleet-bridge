@@ -11,6 +11,40 @@ public enum FleetBridgeRuntime {
             || (bundlePath == installedBundlePath && !path.hasPrefix(bundlePath + "/Contents/"))
     }
 
+    public static func enclosingBridgeHelpersDirectory(for executableURL: URL) -> URL? {
+        let directParent = executableURL.deletingLastPathComponent()
+        if directParent.lastPathComponent == "Helpers",
+           directParent.deletingLastPathComponent().lastPathComponent == "Contents" {
+            return directParent
+        }
+        let appContents = directParent.deletingLastPathComponent()
+        let appBundle = appContents.deletingLastPathComponent()
+        let nestedHelpers = appBundle.deletingLastPathComponent()
+        if directParent.lastPathComponent == "MacOS",
+           appContents.lastPathComponent == "Contents",
+           appBundle.pathExtension == "app",
+           nestedHelpers.lastPathComponent == "Helpers",
+           nestedHelpers.deletingLastPathComponent().lastPathComponent == "Contents" {
+            return nestedHelpers
+        }
+        return nil
+    }
+
+    public static func isRecognizedHelperExecutablePath(
+        _ path: String,
+        executableName: String,
+        helperBundleName: String
+    ) -> Bool {
+        path.hasSuffix("/Contents/Helpers/\(helperBundleName)/Contents/MacOS/\(executableName)")
+            || path.hasSuffix("/Contents/Helpers/\(executableName)")
+    }
+
+    public static func fdaWarningMessage(embedded: Bool = EmbeddedLifecycle.enabled) -> String {
+        embedded
+            ? "建议为 OPL Fleet Bridge 授予完全磁盘访问权限"
+            : "建议为 OPL Fleet Host 授予完全磁盘访问权限"
+    }
+
     public static func executablePath(pid: pid_t) -> String? {
         guard pid > 0 else { return nil }
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))

@@ -266,6 +266,35 @@ const GENERIC_TIMEOUT_BANNERS = new Set([
   '远端命令因长时间无输出已静默超时。',
 ]);
 
+function extractStructuredJsonError(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}') || trimmed.length > 32_768) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.error === 'string' && obj.error.trim()) {
+      return obj.error.trim();
+    }
+    if (obj.error && typeof obj.error === 'object' && !Array.isArray(obj.error)) {
+      const nestedMsg = (obj.error as Record<string, unknown>).message;
+      if (typeof nestedMsg === 'string' && nestedMsg.trim()) {
+        return nestedMsg.trim();
+      }
+    }
+    if (obj.ok === false && typeof obj.message === 'string' && obj.message.trim()) {
+      return obj.message.trim();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export function extractFailureExcerpt(
   stderrText: string,
   stdoutText = '',
@@ -288,6 +317,18 @@ export function extractFailureExcerpt(
           !line.startsWith('__OPL_LIVE__:'),
       );
   };
+
+  const structuredError =
+    extractStructuredJsonError(stderrText) ?? extractStructuredJsonError(stdoutText);
+  if (structuredError) {
+    const structuredLines = stripAnsiAndFilter(structuredError).slice(-3);
+    if (structuredLines.length > 0) {
+      const joined = structuredLines.join('\n').trim();
+      if (joined) {
+        return joined.length > 240 ? `${joined.slice(0, 239)}…` : joined;
+      }
+    }
+  }
 
   const errLinesAll = stripAnsiAndFilter(stderrText);
   const errSpecific = errLinesAll.filter((line) => !GENERIC_TIMEOUT_BANNERS.has(line));

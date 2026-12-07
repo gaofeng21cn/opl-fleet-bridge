@@ -30,19 +30,81 @@ final class FleetBridgeRuntimeTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testHostFdaWarningMessageMatchesRuntimeMode() {
+        XCTAssertEqual(
+            FleetBridgeRuntime.fdaWarningMessage(embedded: true),
+            "建议为 OPL Fleet Bridge 授予完全磁盘访问权限"
+        )
+        XCTAssertEqual(
+            FleetBridgeRuntime.fdaWarningMessage(embedded: false),
+            "建议为 OPL Fleet Host 授予完全磁盘访问权限"
+        )
+        let host = OPLGeminiCompanionMenuDelegate()
+        let missingFdaPayload = host.buildHostSlotPayload(from: StatusSnapshot(
+            meta: nil, alive: true, tokenPresent: true, isAppHosted: true, fdaGranted: false,
+            desktopDriver: .missing, runningCount: 0, recentJobs: [], fleetBridge: nil, lastError: nil
+        ))
+        XCTAssertFalse(missingFdaPayload.fdaGranted)
+        XCTAssertEqual(missingFdaPayload.lastError, FleetBridgeRuntime.fdaWarningMessage())
+    }
+
+    func testHelperBundlePathRecognitionAndHelpersDirectoryResolution() {
+        let bridgeRoot = "/Applications/OPL Fleet Bridge.app"
+        let bundledHostExec = URL(
+            fileURLWithPath: "\(bridgeRoot)/Contents/Helpers/OPL Fleet Host.app/Contents/MacOS/OPLFleetHostPlugin"
+        )
+        let flatHostExec = URL(
+            fileURLWithPath: "\(bridgeRoot)/Contents/Helpers/OPLFleetHostPlugin"
+        )
+        let topLevelExec = URL(
+            fileURLWithPath: "/Applications/OPL Fleet Host.app/Contents/MacOS/GeminiCompanion"
+        )
+
+        XCTAssertEqual(
+            FleetBridgeRuntime.enclosingBridgeHelpersDirectory(for: bundledHostExec)?.path,
+            "\(bridgeRoot)/Contents/Helpers"
+        )
+        XCTAssertEqual(
+            FleetBridgeRuntime.enclosingBridgeHelpersDirectory(for: flatHostExec)?.path,
+            "\(bridgeRoot)/Contents/Helpers"
+        )
+        XCTAssertNil(FleetBridgeRuntime.enclosingBridgeHelpersDirectory(for: topLevelExec))
+
+        XCTAssertTrue(FleetBridgeRuntime.isRecognizedHelperExecutablePath(
+            bundledHostExec.path,
+            executableName: "OPLFleetHostPlugin",
+            helperBundleName: "OPL Fleet Host.app"
+        ))
+        XCTAssertTrue(FleetBridgeRuntime.isRecognizedHelperExecutablePath(
+            flatHostExec.path,
+            executableName: "OPLFleetHostPlugin",
+            helperBundleName: "OPL Fleet Host.app"
+        ))
+        XCTAssertFalse(FleetBridgeRuntime.isRecognizedHelperExecutablePath(
+            topLevelExec.path,
+            executableName: "OPLFleetHostPlugin",
+            helperBundleName: "OPL Fleet Host.app"
+        ))
+    }
+
     func testUpgradePathRecognitionPreservesIndependentHost() {
         let installed = FleetBridgeRuntime.installedBundlePath
         let staged = "/Applications/.opl-fleet-bridge.p27U79/previous.app"
-        let relative = "/Contents/Helpers/OPLFleetHostPlugin"
-        XCTAssertFalse(FleetBridgeRuntime.isOutdatedUpgradePath(installed + relative, bundlePath: installed))
-        XCTAssertTrue(FleetBridgeRuntime.isOutdatedUpgradePath(staged + relative, bundlePath: installed))
-        XCTAssertTrue(FleetBridgeRuntime.isOutdatedUpgradePath(staged + relative, bundlePath: "/tmp/Bridge.app"))
-        XCTAssertTrue(FleetBridgeRuntime.isOutdatedUpgradePath("/tmp/previous.app" + relative, bundlePath: installed))
-        XCTAssertTrue(FleetBridgeRuntime.isOutdatedUpgradePath("/Volumes/Backup/Bridge.app" + relative, bundlePath: installed))
+        for relative in [
+            "/Contents/Helpers/OPLFleetHostPlugin",
+            "/Contents/Helpers/OPL Fleet Host.app/Contents/MacOS/OPLFleetHostPlugin",
+        ] {
+            XCTAssertFalse(FleetBridgeRuntime.isOutdatedUpgradePath(installed + relative, bundlePath: installed))
+            XCTAssertTrue(FleetBridgeRuntime.isOutdatedUpgradePath(staged + relative, bundlePath: installed))
+            XCTAssertTrue(FleetBridgeRuntime.isOutdatedUpgradePath(staged + relative, bundlePath: "/tmp/Bridge.app"))
+            XCTAssertTrue(FleetBridgeRuntime.isOutdatedUpgradePath("/tmp/previous.app" + relative, bundlePath: installed))
+            XCTAssertTrue(FleetBridgeRuntime.isOutdatedUpgradePath("/Volumes/Backup/Bridge.app" + relative, bundlePath: installed))
+            XCTAssertFalse(FleetBridgeRuntime.isOutdatedUpgradePath("/tmp/Bridge.app" + relative, bundlePath: "/tmp/Bridge.app"))
+        }
         XCTAssertFalse(FleetBridgeRuntime.isOutdatedUpgradePath(
             FleetBridgeRuntime.legacyHostPath + "Resources/companion/src/agent-daemon.ts", bundlePath: installed
         ))
-        XCTAssertFalse(FleetBridgeRuntime.isOutdatedUpgradePath("/tmp/Bridge.app" + relative, bundlePath: "/tmp/Bridge.app"))
     }
 
     func testProcessInspectionReadsCurrentExecutableAndArgv() {
