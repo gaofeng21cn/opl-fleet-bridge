@@ -66,6 +66,73 @@ public enum MatrixViewportHostPolicy {
         return ceil(screenSafeTop)
     }
 
+    public static let legacyBridgeFallbackScript = """
+(() => {
+  if (typeof window.__oplMatrixSetFullscreenState === 'function') return;
+  const host = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.matrixHost;
+  if (!host) return;
+  let nativeFs = false;
+  const styleId = 'opl-native-fs-fallback-style';
+  if (!document.getElementById(styleId) && document.head) {
+    const style = document.createElement('style');
+    style.id = styleId;
+    style.textContent = 'html[data-native-fs="1"] #topbar{height:calc(38px + var(--native-safe-top,0px));padding-top:var(--native-safe-top,0px);}';
+    document.head.appendChild(style);
+  }
+  const fsBtn = document.getElementById('btn-fs');
+  const syncBtn = (isFull) => {
+    if (!fsBtn) return;
+    fsBtn.textContent = isFull ? '⤢ EXIT' : '⛶ FULL';
+    fsBtn.classList.toggle('primary', Boolean(isFull));
+    fsBtn.title = isFull ? '退出全屏 (F / Esc)' : '全屏模式 (F)';
+  };
+  window.__oplMatrixSetFullscreenState = (isFull, safeTopPx = 0) => {
+    nativeFs = Boolean(isFull);
+    const safeTop = nativeFs && Number(safeTopPx) > 0 ? Math.round(Number(safeTopPx)) : 0;
+    document.documentElement.dataset.nativeFs = nativeFs ? '1' : '0';
+    document.documentElement.style.setProperty('--native-safe-top', safeTop + 'px');
+    syncBtn(nativeFs);
+    requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+  };
+  try {
+    Object.defineProperty(document, 'fullscreenElement', {
+      configurable: true,
+      get: () => (nativeFs ? document.documentElement : null),
+    });
+  } catch {}
+  document.documentElement.requestFullscreen = () => {
+    host.postMessage({ action: 'enterFullscreen' });
+    return Promise.resolve();
+  };
+  document.exitFullscreen = () => {
+    host.postMessage({ action: 'exitFullscreen' });
+    return Promise.resolve();
+  };
+  if (fsBtn) {
+    fsBtn.onclick = () => host.postMessage({ action: 'toggleFullscreen' });
+  }
+  const linkBtn = document.getElementById('btn-link');
+  if (linkBtn) {
+    linkBtn.onclick = () => {
+      const tok = sessionStorage.getItem('opl_matrix_token') || '';
+      const targetUrl = tok
+        ? (location.origin + location.pathname + '?token=' + encodeURIComponent(tok))
+        : (location.origin + location.pathname);
+      host.postMessage({ action: 'copyText', text: targetUrl });
+      linkBtn.textContent = 'COPIED ✓';
+      setTimeout(() => { linkBtn.textContent = '🔗 LINK'; }, 1500);
+    };
+  }
+  window.addEventListener('keydown', (e) => {
+    if (e.target && e.target.closest && e.target.closest('input, textarea, select')) return;
+    if (e.key === 'Escape' && nativeFs) {
+      e.preventDefault();
+      host.postMessage({ action: 'exitFullscreen' });
+    }
+  }, true);
+})();
+"""
+
     public static func defaultWindowFrame(visibleFrame: NSRect) -> NSRect {
         let safeWidth = max(1, visibleFrame.width)
         let safeHeight = max(1, visibleFrame.height)
@@ -258,7 +325,13 @@ public final class MatrixViewportWindowController: NSObject, NSWindowDelegate, W
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
+        let fallbackScript = WKUserScript(
+            source: MatrixViewportHostPolicy.legacyBridgeFallbackScript,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        )
         contentController.addUserScript(bootstrapScript)
+        contentController.addUserScript(fallbackScript)
         contentController.add(WeakMatrixScriptMessageHandler(controller: self), name: Self.messageHandlerName)
 
         let config = WKWebViewConfiguration()
@@ -314,15 +387,32 @@ public final class MatrixViewportWindowController: NSObject, NSWindowDelegate, W
             return
         }
 
-        window.styleMask = [.borderless]
-        window.hasShadow = false
-        window.level = .normal
-        window.collectionBehavior = [.fullScreenNone]
-        window.setFrame(screen.frame, display: true, animate: false)
-        NSApp.activate(ignoringOtherApps: true)
-        NSApp.presentationOptions = [.hideMenuBar, .hideDock]
-        window.makeKeyAndOrderFront(nil)
-        if let webView {
+        if window.styleMask != [.borderless] {
+            window.styleMask = [.borderless]
+        }
+        if window.hasShadow {
+            window.hasShadow = false
+        }
+        if window.level != .normal {
+            window.level = .normal
+        }
+        if window.collectionBehavior != [.fullScreenNone] {
+            window.collectionBehavior = [.fullScreenNone]
+        }
+        if window.frame != screen.frame {
+            window.setFrame(screen.frame, display: true, animate: false)
+        }
+        if !NSApp.isActive {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        let targetOptions: NSApplication.PresentationOptions = [.hideMenuBar, .hideDock]
+        if NSApp.presentationOptions != targetOptions {
+            NSApp.presentationOptions = targetOptions
+        }
+        if !window.isKeyWindow {
+            window.makeKeyAndOrderFront(nil)
+        }
+        if let webView, window.firstResponder !== webView {
             window.makeFirstResponder(webView)
         }
 
