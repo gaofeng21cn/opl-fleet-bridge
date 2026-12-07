@@ -180,6 +180,32 @@ final class AppConfigurationTests: XCTestCase {
         XCTAssertFalse(LaunchAgentInstaller.needsHelperPathRepair(plistURL: plistURL, currentHelperURL: mountedHelper))
     }
 
+    func testPackagedHelperURLSupportsMacOSAndLegacyHelpersLayouts() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let unifiedBundle = directory.appendingPathComponent("Unified.app", isDirectory: true)
+        let macOSHelper = unifiedBundle.appendingPathComponent("Contents/MacOS/CodexModelSync")
+        try FileManager.default.createDirectory(at: macOSHelper.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: macOSHelper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: macOSHelper.path)
+        XCTAssertEqual(LaunchAgentInstaller.packagedHelperURL(in: unifiedBundle), macOSHelper)
+
+        let legacyBundle = directory.appendingPathComponent("Legacy.app", isDirectory: true)
+        let legacyHelper = legacyBundle.appendingPathComponent("Contents/Helpers/CodexModelSync")
+        try FileManager.default.createDirectory(at: legacyHelper.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: legacyHelper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: legacyHelper.path)
+        XCTAssertEqual(LaunchAgentInstaller.packagedHelperURL(in: legacyBundle), legacyHelper)
+
+        let emptyBundle = directory.appendingPathComponent("Empty.app", isDirectory: true)
+        XCTAssertEqual(
+            LaunchAgentInstaller.packagedHelperURL(in: emptyBundle),
+            emptyBundle.appendingPathComponent("Contents/MacOS/CodexModelSync")
+        )
+    }
+
     private func makeConfiguration(customSourcePath: String) throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

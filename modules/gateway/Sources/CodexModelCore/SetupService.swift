@@ -165,6 +165,28 @@ public enum LaunchAgentInstaller {
         }
     }
 
+    /// Resolves the packaged `CodexModelSync` binary inside either the unified
+    /// `OPL Fleet Bridge.app` embedded bundle (`Contents/MacOS/CodexModelSync`)
+    /// or legacy standalone bundles (`Contents/Helpers/CodexModelSync`).
+    public static func packagedHelperURL(in bundleURL: URL) -> URL {
+        let macOSCandidate = bundleURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("MacOS", isDirectory: true)
+            .appendingPathComponent("CodexModelSync")
+        let helpersCandidate = bundleURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Helpers", isDirectory: true)
+            .appendingPathComponent("CodexModelSync")
+        let fm = FileManager.default
+        if fm.isExecutableFile(atPath: macOSCandidate.path) {
+            return macOSCandidate
+        }
+        if fm.isExecutableFile(atPath: helpersCandidate.path) {
+            return helpersCandidate
+        }
+        return macOSCandidate
+    }
+
     /// Detects whether an existing LaunchAgent plist points to a stale/missing helper path
     /// (for example after renaming `/Applications/CodexModelManager.app` -> `/Applications/OPL Gateway Companion.app`)
     /// while the currently running app bundle carries a valid non-DMG helper binary.
