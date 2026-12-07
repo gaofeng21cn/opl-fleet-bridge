@@ -594,7 +594,7 @@ public final class OPLGatewayCoordinator: @unchecked Sendable {
     private let lock = NSLock()
 
     public init(
-        secretStore: GatewaySecretStore = KeychainSecretStore(),
+        secretStore: GatewaySecretStore = FileBackedGatewaySecretStore.defaultStore(),
         metadataStore: GatewayMetadataStore = GatewayMetadataStore(),
         transport: GatewayHTTPTransport = URLSessionGatewayTransport()
     ) {

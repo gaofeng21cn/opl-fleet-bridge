@@ -524,6 +524,16 @@ public enum AgentTargetID: String, Codable, CaseIterable, Identifiable, Sendable
         }
     }
 
+    public var requiredGroupSlugs: [String] {
+        switch self {
+        case .codex: return ["codex"]
+        case .claudeCode: return ["claude"]
+        case .deepSeekHarness: return ["deepseek"]
+        case .crommaCode: return ["gemini", "deepseek"]
+        case .agy: return ["gemini"]
+        }
+    }
+
     public static func parse(_ raw: String) -> AgentTargetID? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "codex", "codex-cli":

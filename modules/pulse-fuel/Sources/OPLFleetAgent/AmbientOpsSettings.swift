@@ -171,6 +171,7 @@ struct SystemAmbientOpsKeychainBackend: AmbientOpsKeychainBackend {
       kSecClass: kSecClassGenericPassword,
       kSecAttrService: service,
       kSecAttrAccount: account,
+      kSecUseAuthenticationUI: kSecUseAuthenticationUIFail,
       kSecReturnData: true,
       kSecMatchLimit: kSecMatchLimitOne,
     ]

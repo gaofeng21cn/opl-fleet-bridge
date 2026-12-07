@@ -638,7 +638,7 @@ public struct AgentDistributionOrchestrator: Sendable {
 
     public init(
         environmentPaths: AgentEnvironmentPaths = AgentEnvironmentPaths(),
-        secretStore: GatewaySecretStore = KeychainSecretStore(),
+        secretStore: GatewaySecretStore = FileBackedGatewaySecretStore.defaultStore(),
         metadataStore: GatewayMetadataStore = GatewayMetadataStore(),
         transport: GatewayHTTPTransport = URLSessionGatewayTransport()
     ) {
@@ -670,18 +670,27 @@ public struct AgentDistributionOrchestrator: Sendable {
 
     public func makeContext(
         overrideState: GatewayMetadataState? = nil,
+        groupSlugs: Set<String>? = nil,
         faultInjector: (@Sendable (URL) throws -> Void)? = nil
     ) -> AgentDistributionContext {
         let state = overrideState ?? metadataStore.load()
         var groupKeys: [String: String] = [:]
-        for group in GatewayGroupCatalog.knownGroups {
-            if let key = try? secretStore.readGroupKey(group.slug), !key.isEmpty {
-                groupKeys[group.slug] = key
+        if let requestedSlugs = groupSlugs {
+            for rawSlug in requestedSlugs.map({ $0.lowercased() }).sorted() where groupKeys[rawSlug] == nil {
+                if let key = try? secretStore.readGroupKey(rawSlug), !key.isEmpty {
+                    groupKeys[rawSlug] = key
+                }
             }
-        }
-        for group in state.availableGroups where groupKeys[group.slug] == nil {
-            if let key = try? secretStore.readGroupKey(group.slug), !key.isEmpty {
-                groupKeys[group.slug] = key
+        } else {
+            for group in GatewayGroupCatalog.knownGroups {
+                if let key = try? secretStore.readGroupKey(group.slug), !key.isEmpty {
+                    groupKeys[group.slug] = key
+                }
+            }
+            for group in state.availableGroups where groupKeys[group.slug] == nil {
+                if let key = try? secretStore.readGroupKey(group.slug), !key.isEmpty {
+                    groupKeys[group.slug] = key
+                }
             }
         }
         return AgentDistributionContext(
@@ -697,7 +706,7 @@ public struct AgentDistributionOrchestrator: Sendable {
     }
 
     public func plan(targets: [AgentTargetID] = AgentTargetID.allCases) -> [Result<AgentPlanDiff, Error>] {
-        let context = makeContext()
+        let context = makeContext(groupSlugs: Set(targets.flatMap(\.requiredGroupSlugs)))
         return targets.map { id in
             Result {
                 try adapter(for: id).planDiff(context: context)
@@ -712,13 +721,20 @@ public struct AgentDistributionOrchestrator: Sendable {
         onlyInstalled: Bool = false
     ) -> [AgentApplyResult] {
         var state = metadataStore.load()
-        let context = makeContext(overrideState: state)
+        let adaptersWithStatus = targets.map { id -> (AgentTargetID, any AgentTargetAdapter, Bool) in
+            let currentAdapter = adapter(for: id)
+            let installed = currentAdapter.detectInstalled().installed
+            return (id, currentAdapter, !onlyInstalled || installed)
+        }
+        let activeTargets = adaptersWithStatus.filter(\.2).map(\.0)
+        let context = makeContext(
+            overrideState: state,
+            groupSlugs: Set(activeTargets.flatMap(\.requiredGroupSlugs))
+        )
         var results: [AgentApplyResult] = []
 
-        for id in targets {
-            let currentAdapter = adapter(for: id)
-            let installStatus = currentAdapter.detectInstalled()
-            if onlyInstalled && !installStatus.installed {
+        for (id, currentAdapter, shouldApply) in adaptersWithStatus {
+            if !shouldApply {
                 results.append(AgentApplyResult(
                     targetID: id,
                     status: "skipped_not_installed",
@@ -792,7 +808,7 @@ public struct AgentDistributionOrchestrator: Sendable {
     }
 
     public func doctor(targets: [AgentTargetID] = AgentTargetID.allCases) async -> [AgentConnectivityReport] {
-        let context = makeContext()
+        let context = makeContext(groupSlugs: Set(targets.flatMap(\.requiredGroupSlugs)))
         var reports: [AgentConnectivityReport] = []
         for id in targets {
             let report = await adapter(for: id).verifyConnectivity(context: context, transport: transport)
