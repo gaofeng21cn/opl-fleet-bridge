@@ -71,6 +71,7 @@ final class MonitorStore: ObservableObject {
     sessionsFileURL: CrommaCodeSessionCounter.defaultSessionsFileURL())
   private let geminiAppTaskCounter: GeminiAppTaskSessionCounter
   private var ambientPetTracker = AmbientOpsPetTracker()
+  private let matrixRelay = MatrixCockpitRelay()
 
   private static let selectedWindowDefaultsKey = "selectedMetricWindow"
   private static let refreshCadenceDefaultsKey = "refreshCadenceSeconds"
@@ -373,6 +374,7 @@ final class MonitorStore: ObservableObject {
     ambientRetryTask = nil
     directServer?.stop()
     ambientDiscovery.stop()
+    matrixRelay.stop()
     if enableFleetBridgeIntegration {
       fleetBridgeBus.removeSlot(.agent)
     }
@@ -917,6 +919,7 @@ final class MonitorStore: ObservableObject {
 
     guard ambientEnabled else {
       ambientDiscovery.stop()
+      matrixRelay.stop()
       ambientConnection = .disabled
       return
     }
@@ -1001,6 +1004,8 @@ final class MonitorStore: ObservableObject {
             return
           }
         }
+        var acceptedBearerToken: String? = nil
+        var acceptedDeviceKey: AmbientOpsDeviceKey? = nil
         if let token {
           let request = try AmbientOpsPushRequest(
             endpoint: endpoint,
@@ -1009,6 +1014,7 @@ final class MonitorStore: ObservableObject {
           )
           do {
             try await AmbientOpsPushClient(request: request).push(payload, petAsset: petAsset)
+            acceptedBearerToken = token
           } catch let error as AmbientOpsPushError
             where pairingSupported && (error == .server(401) || error == .server(403))
           {
@@ -1022,6 +1028,7 @@ final class MonitorStore: ObservableObject {
               identity: identity,
               deviceKey: deviceKey
             )
+            acceptedDeviceKey = deviceKey
           }
         } else {
           let deviceKey = try ambientKeychain.deviceKey()
@@ -1033,6 +1040,7 @@ final class MonitorStore: ObservableObject {
             identity: identity,
             deviceKey: deviceKey
           )
+          acceptedDeviceKey = deviceKey
         }
         resetAmbientRetry()
         resetAmbientEndpointFailures()
@@ -1042,6 +1050,12 @@ final class MonitorStore: ObservableObject {
           generatedAt: payload.generatedAt
         )
         ambientConnection = .live(name: name, endpoint: endpoint, pushedAt: Date())
+        matrixRelay.configure(
+          endpoint: endpoint,
+          identity: identity,
+          bearerToken: acceptedBearerToken,
+          deviceKey: acceptedDeviceKey
+        )
       } catch is CancellationError {
         return
       } catch AmbientOpsPairingError.rejected {

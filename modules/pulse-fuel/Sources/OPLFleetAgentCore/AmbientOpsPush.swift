@@ -430,6 +430,23 @@ public struct AmbientOpsPushRequest: Sendable {
     return request
   }
 
+  public func matrixEventsRequest(body: Data) -> URLRequest {
+    let url =
+      endpoint
+      .appendingPathComponent("api")
+      .appendingPathComponent("v1")
+      .appendingPathComponent("agents")
+      .appendingPathComponent(identity.machineID)
+      .appendingPathComponent("matrix")
+    var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+    request.httpMethod = "POST"
+    request.timeoutInterval = 8
+    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = body
+    return request
+  }
+
   static func encoder() -> JSONEncoder {
     let encoder = JSONEncoder()
     encoder.dateEncodingStrategy = .custom { date, encoder in

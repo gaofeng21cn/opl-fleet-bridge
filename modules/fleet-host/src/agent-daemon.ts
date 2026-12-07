@@ -6,6 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DesktopBridgeManager } from './desktop-daemon-bridge.ts';
 import { JobManager } from './job-store.ts';
+import { startCockpitMatrixRelay, type RunningCockpitMatrixRelay } from './cockpit-matrix-relay.ts';
 import { matrixBus } from './matrix-bus.ts';
 import { provisionMcpClients, type ProvisionClientId } from './mcp-auto-config.ts';
 import {
@@ -723,6 +724,12 @@ export async function startAgentDaemon({
   let fleetProbeTimer: ReturnType<typeof setInterval> | null = null;
   let fuelCacheTimer: ReturnType<typeof setInterval> | null = null;
   let remoteReaperTimer: ReturnType<typeof setInterval> | null = null;
+  let cockpitRelay: RunningCockpitMatrixRelay | null = null;
+  try {
+    cockpitRelay = startCockpitMatrixRelay();
+  } catch {
+    cockpitRelay = null;
+  }
   if (process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE !== '1') {
     void probeFleetNodesForBridge(paths.stateRoot).catch(() => {});
     void refreshFuelQuotaCacheOnce().catch(() => {});
@@ -774,6 +781,7 @@ export async function startAgentDaemon({
     } catch {
       // ignore
     }
+    cockpitRelay?.stop();
     matrixBus.shutdown();
     try {
       await jobManager.shutdown();
