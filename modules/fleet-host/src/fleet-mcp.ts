@@ -9,7 +9,7 @@ import {
   resolveDynamicBackendIds,
   toolTextResult,
 } from './agent-runner-mcp.ts';
-import { requestDaemon } from './daemon-client.ts';
+import { peekDaemonPid, pingDaemon, requestDaemon } from './daemon-client.ts';
 import { annotateToolsList, type JsonRpcResponse } from './desktop-mcp-proxy.ts';
 import { resolveMcpApprovalPolicy, type McpToolDefinition } from './mcp-policy.ts';
 import { normalizeCarrierName } from './remote-compute-mcp.ts';
@@ -23,45 +23,63 @@ export const FLEET_SERVER_INFO = {
   version: '0.3.7',
 };
 
-const RUNNER_TOOL_NAMES = new Set(buildRunnerTools(['codex']).map((t) => t.name));
-const REMOTE_TOOL_NAMES = new Set(remoteTools([]).map((t) => t.name));
+const runnerToolNames = new Set(buildRunnerTools(['codex']).map((t) => t.name));
+const remoteToolNames = new Set(remoteTools([]).map((t) => t.name));
 const desktopSessionId = `fleet_desktop_${process.pid}_${crypto.randomBytes(6).toString('hex')}`;
-let desktopInitialized = false;
+let desktopInitializedDaemonPid: number | null = null;
+let desktopInitInFlight: Promise<boolean> | null = null;
 let initializedCarrier: string | undefined;
 
-async function ensureDesktopBridgeSession(): Promise<boolean> {
-  if (desktopInitialized) return true;
+async function ensureDesktopBridgeSession(forceReinit = false): Promise<boolean> {
   const mode = (process.env.OPL_DAEMON_MODE || 'auto').toLowerCase();
   if (mode === 'off') return false;
-  const res = await requestDaemon(
-    {
-      action: 'desktop_rpc',
-      session_id: desktopSessionId,
-      message: {
-        jsonrpc: '2.0',
-        id: 'init_fleet',
-        method: 'initialize',
-        params: {
-          protocolVersion: '2024-11-05',
-          capabilities: {},
-          clientInfo: FLEET_SERVER_INFO,
+  let livePid = peekDaemonPid();
+  if (!forceReinit && desktopInitializedDaemonPid !== null) {
+    if (livePid === null) {
+      const pingRes = await pingDaemon({ timeoutMs: 3500, connectRetryMs: 3000 });
+      livePid = pingRes.running ? pingRes.pid : null;
+    }
+    if (livePid !== null && desktopInitializedDaemonPid === livePid) {
+      return true;
+    }
+  }
+  if (desktopInitInFlight) return desktopInitInFlight;
+  desktopInitInFlight = (async () => {
+    try {
+      const res = await requestDaemon(
+        {
+          action: 'desktop_rpc',
+          session_id: desktopSessionId,
+          message: {
+            jsonrpc: '2.0',
+            id: `init_fleet_${Date.now()}`,
+            method: 'initialize',
+            params: {
+              protocolVersion: '2024-11-05',
+              capabilities: {},
+              clientInfo: FLEET_SERVER_INFO,
+            },
+          },
+          timeout_ms: 6000,
         },
-      },
-      timeout_ms: 6000,
-    },
-    { timeoutMs: 8000 },
-  );
-  if (!res || res.unavailable || !res.response.ok) return false;
-  await requestDaemon(
-    {
-      action: 'desktop_notify',
-      session_id: desktopSessionId,
-      message: { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
-    },
-    { timeoutMs: 3000 },
-  ).catch(() => null);
-  desktopInitialized = true;
-  return true;
+        { timeoutMs: 8000 },
+      );
+      if (!res || res.unavailable || !res.response.ok) return false;
+      await requestDaemon(
+        {
+          action: 'desktop_notify',
+          session_id: desktopSessionId,
+          message: { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+        },
+        { timeoutMs: 3000 },
+      ).catch(() => null);
+      desktopInitializedDaemonPid = res.daemonPid;
+      return true;
+    } finally {
+      desktopInitInFlight = null;
+    }
+  })();
+  return desktopInitInFlight;
 }
 
 async function callRemoteTool(name: string, args: Fields, forSchema = false): Promise<unknown> {
@@ -73,10 +91,12 @@ async function callRemoteTool(name: string, args: Fields, forSchema = false): Pr
       : args;
   const mode = (process.env.OPL_DAEMON_MODE || 'auto').toLowerCase();
   if (mode !== 'off') {
+    const defaultExecCeiling =
+      (name === 'remote_exec' || name === 'remote_repo_run') && args.timeout_sec === undefined ? 210_000 : 0;
     const remote = await requestDaemon(
       { action: 'remote_tool', name, args: enriched },
       {
-        timeoutMs: forSchema ? 1200 : remoteToolTimeout(name, args),
+        timeoutMs: forSchema ? 1200 : Math.max(remoteToolTimeout(name, args), defaultExecCeiling),
         forceTransport: process.env.OPL_DAEMON_TRANSPORT || 'file_ipc',
       },
     );
@@ -96,18 +116,40 @@ async function callRemoteTool(name: string, args: Fields, forSchema = false): Pr
 
 async function listFleetTools(): Promise<McpToolDefinition[]> {
   const policy = resolveMcpApprovalPolicy();
-  const backendIds = await resolveDynamicBackendIds();
-  const out: McpToolDefinition[] = [...(buildRunnerTools(backendIds) as McpToolDefinition[])];
+  let out: McpToolDefinition[] | null = null;
+  const mode = (process.env.OPL_DAEMON_MODE || 'auto').toLowerCase();
+  if (mode !== 'off') {
+    const daemonTools = await requestDaemon(
+      { action: 'list_tools', profile: 'fleet' },
+      { timeoutMs: 3000, connectRetryMs: 1500 },
+    ).catch(() => null);
+    if (daemonTools && !daemonTools.unavailable && daemonTools.response.ok) {
+      const payload = daemonTools.response.result as {
+        tools?: McpToolDefinition[];
+        runner_tool_names?: string[];
+        remote_tool_names?: string[];
+      } | undefined;
+      if (Array.isArray(payload?.tools)) {
+        out = [...payload.tools];
+        for (const n of payload.runner_tool_names ?? []) runnerToolNames.add(n);
+        for (const n of payload.remote_tool_names ?? []) remoteToolNames.add(n);
+      }
+    }
+  }
+  if (!out) {
+    const backendIds = await resolveDynamicBackendIds();
+    out = [...(buildRunnerTools(backendIds) as McpToolDefinition[])];
 
-  const inventory = (await callRemoteTool('list_remote_hosts', {}, true).catch(() => null)) as {
-    hosts?: Array<{ host_id: string; preferred_for?: string[] }>;
-  } | null;
-  const hosts = inventory?.hosts ?? [];
-  const hostIds = hosts.map((h) => h.host_id);
-  const preferTags = Array.from(
-    new Set(hosts.flatMap((h) => (Array.isArray(h.preferred_for) ? h.preferred_for : []))),
-  ).sort();
-  out.push(...(remoteTools(hostIds, preferTags, policy) as McpToolDefinition[]));
+    const inventory = (await callRemoteTool('list_remote_hosts', {}, true).catch(() => null)) as {
+      hosts?: Array<{ host_id: string; preferred_for?: string[] }>;
+    } | null;
+    const hosts = inventory?.hosts ?? [];
+    const hostIds = hosts.map((h) => h.host_id);
+    const preferTags = Array.from(
+      new Set(hosts.flatMap((h) => (Array.isArray(h.preferred_for) ? h.preferred_for : []))),
+    ).sort();
+    out.push(...(remoteTools(hostIds, preferTags, policy) as McpToolDefinition[]));
+  }
 
   if (await ensureDesktopBridgeSession()) {
     const deskList = await requestDaemon(
@@ -179,29 +221,48 @@ async function handleLine(line: string): Promise<void> {
       const toolName = String(req.params?.name || '');
       const toolArgs = ((req.params?.arguments as Fields) || {}) as Fields;
       try {
-        if (RUNNER_TOOL_NAMES.has(toolName)) {
+        if (runnerToolNames.has(toolName)) {
           const res = await handleRunnerToolCall(toolName, toolArgs as RunnerToolArgs);
           return send(req.id, res);
         }
-        if (REMOTE_TOOL_NAMES.has(toolName)) {
+        if (remoteToolNames.has(toolName)) {
           const res = await callRemoteTool(toolName, toolArgs);
           return send(req.id, { content: [{ type: 'text', text: JSON.stringify(res) }] });
         }
         if (await ensureDesktopBridgeSession()) {
-          const deskRes = await requestDaemon(
-            {
-              action: 'desktop_rpc',
-              session_id: desktopSessionId,
-              message: {
-                jsonrpc: '2.0',
-                id: `call_${Date.now()}`,
-                method: 'tools/call',
-                params: { name: toolName, arguments: toolArgs },
+          const sendDeskCall = () =>
+            requestDaemon(
+              {
+                action: 'desktop_rpc',
+                session_id: desktopSessionId,
+                message: {
+                  jsonrpc: '2.0',
+                  id: `call_${Date.now()}`,
+                  method: 'tools/call',
+                  params: { name: toolName, arguments: toolArgs },
+                },
+                timeout_ms: 120_000,
               },
-              timeout_ms: 120_000,
-            },
-            { timeoutMs: 125_000 },
-          );
+              { timeoutMs: 125_000 },
+            );
+          let deskRes = await sendDeskCall();
+          let rpcPayload =
+            deskRes && !deskRes.unavailable && deskRes.response.ok
+              ? (deskRes.response.result as { result?: unknown; error?: { message?: string } })
+              : undefined;
+          if (
+            deskRes &&
+            !deskRes.unavailable &&
+            deskRes.daemonPid !== desktopInitializedDaemonPid &&
+            (!deskRes.response.ok || rpcPayload?.error) &&
+            (await ensureDesktopBridgeSession(true))
+          ) {
+            deskRes = await sendDeskCall();
+            rpcPayload =
+              deskRes && !deskRes.unavailable && deskRes.response.ok
+                ? (deskRes.response.result as { result?: unknown; error?: { message?: string } })
+                : undefined;
+          }
           if (!deskRes || deskRes.unavailable || !deskRes.response.ok) {
             throw new Error(
               deskRes && !deskRes.unavailable
@@ -209,10 +270,6 @@ async function handleLine(line: string): Promise<void> {
                 : deskRes?.error || 'Desktop bridge unavailable',
             );
           }
-          const rpcPayload = deskRes.response.result as {
-            result?: unknown;
-            error?: { message?: string };
-          };
           if (rpcPayload?.error) {
             throw new Error(rpcPayload.error.message || 'Desktop tool error');
           }
@@ -244,11 +301,11 @@ if (isExecutedDirectly()) {
     if (line.trim()) void handleLine(line);
   });
   const closeDesktop = () => {
-    if (!desktopInitialized) return;
-    desktopInitialized = false;
+    if (desktopInitializedDaemonPid === null) return;
+    desktopInitializedDaemonPid = null;
     void requestDaemon(
       { action: 'desktop_close', session_id: desktopSessionId },
-      { timeoutMs: 1200 },
+      { timeoutMs: 1200, connectRetryMs: 0 },
     ).catch(() => null);
   };
   rl.once('close', closeDesktop);

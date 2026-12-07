@@ -11,10 +11,15 @@ import type { TestContext } from 'node:test';
 import {
   executeRemoteComputeTool,
   mergeFuelQuotaEntries,
+  reapInflightRemoteJobsOnce,
   remoteTools,
   remoteToolTimeout,
   resetWakeGuardForTests,
 } from '../src/remote-compute.ts';
+import {
+  readFleetHostBridgeSnapshot,
+  registerInflightRemoteJob,
+} from '../src/fleet-bridge-host.ts';
 
 const repo = path.resolve(import.meta.dirname, '..');
 const fleetId = 'workstation';
@@ -67,10 +72,11 @@ function fixture(t: TestContext) {
   const writeExecutable = (name: string, script: string) =>
     fs.writeFileSync(path.join(bin, name), '#!/bin/sh\nset -eu\n' + script, { mode: 0o700 });
   writeExecutable('ssh', [
-    '[ "$1" = "-o" ] && [ "$2" = "BatchMode=yes" ] && [ "$4" = "ConnectTimeout=8" ] || exit 97',
-    'printf "ssh %s\\n" "$8" >> "$OPL_TEST_REMOTE_LOG"',
+    '[ "$1" = "-o" ] && [ "$2" = "BatchMode=yes" ] && [ "$4" = "ConnectTimeout=8" ] && [ "$8" = "ServerAliveInterval=10" ] && [ "${10}" = "ServerAliveCountMax=3" ] || exit 97',
+    'shift $(( $# - 2 ))',
+    'printf "ssh %s\\n" "$1" >> "$OPL_TEST_REMOTE_LOG"',
     'cd "$OPL_TEST_REMOTE_HOME"',
-    'exec /usr/bin/env HOME="$OPL_TEST_REMOTE_HOME" /bin/sh -c "$9"',
+    'exec /usr/bin/env HOME="$OPL_TEST_REMOTE_HOME" /bin/sh -c "$2"',
   ].join('\n'));
   writeExecutable('tailscale', 'printf \'%s\\n\' \'{"Peer":{"opaque":{"HostName":"workstation-tail","Online":true}}}\'');
   writeExecutable('gcloud', [
@@ -591,13 +597,14 @@ test('resolves userspace PATH, records terminal job history once, coordinates le
   fs.writeFileSync(path.join(bin, 'ssh'), [
     '#!/bin/sh',
     'set -eu',
-    '[ "$1" = "-o" ] && [ "$2" = "BatchMode=yes" ] && [ "$4" = "ConnectTimeout=8" ] || exit 97',
-    'if [ "$9" = "true" ]; then',
+    '[ "$1" = "-o" ] && [ "$2" = "BatchMode=yes" ] && [ "$4" = "ConnectTimeout=8" ] && [ "$8" = "ServerAliveInterval=10" ] && [ "${10}" = "ServerAliveCountMax=3" ] || exit 97',
+    'shift $(( $# - 2 ))',
+    'if [ "$2" = "true" ]; then',
     '  grep -q "^fleet wake workstation$" "$OPL_TEST_REMOTE_LOG" || exit 255',
     'fi',
-    'printf "ssh %s\\n" "$8" >> "$OPL_TEST_REMOTE_LOG"',
+    'printf "ssh %s\\n" "$1" >> "$OPL_TEST_REMOTE_LOG"',
     'cd "$OPL_TEST_REMOTE_HOME"',
-    'exec /usr/bin/env HOME="$OPL_TEST_REMOTE_HOME" /bin/sh -c "$9"',
+    'exec /usr/bin/env HOME="$OPL_TEST_REMOTE_HOME" /bin/sh -c "$2"',
   ].join('\n'), { mode: 0o700 });
   const wokenExec = await remoteCall<{ host_id: string; stdout: string; selection?: { woken: boolean } }>('remote_exec', {
     host: 'auto',
@@ -1009,8 +1016,10 @@ test('supports explicit allow_wake=true and blocks concurrent or cascade WoL wak
   fs.writeFileSync(path.join(bin, 'ssh'), [
     '#!/bin/sh',
     'set -eu',
-    'alias="$8"',
-    'cmd="$9"',
+    '[ "$8" = "ServerAliveInterval=10" ] && [ "${10}" = "ServerAliveCountMax=3" ] || exit 97',
+    'shift $(( $# - 2 ))',
+    'alias="$1"',
+    'cmd="$2"',
     'if [ "$cmd" = "true" ]; then',
     '  case "$alias" in',
     '    lan-route|default-route) grep -q "^allow-ws-ssh$" "$OPL_TEST_REMOTE_LOG" || exit 255 ;;',
@@ -1497,5 +1506,217 @@ test('remote_exec supports optional runtime="windows" via WSLInterop PowerShell,
   const finalFleetLog = fs.readFileSync(log, 'utf8');
   assert.match(finalFleetLog, /opl-fleet .*select --requires windows,wsl/);
   assert.match(finalFleetLog, /run-record .*--executed-on win-nuc --status completed .*--command-summary \[win\] Write-Output ok .*--cwd-label DemoApp/);
+});
+
+test('P0+P1+P2: accurate exit-124 vs worker timeout, SIGTERM grace, category defaults, idle_timeout_sec, auto_promote_to_job, and reaper diagnostics', async (t) => {
+  const { root, remote, bin } = fixture(t);
+  const bridgeState = process.env.OPL_BRIDGE_STATE_DIR!;
+  mockLan(t, () => true);
+
+  // 1. Category-aware default timeout budgets in remoteToolTimeout (while explicit timeout_sec wins)
+  assert.equal(remoteToolTimeout('remote_exec', { command: 'uname -a' }), 50_000); // probe_diag: 30s + 20s
+  assert.equal(remoteToolTimeout('remote_exec', { command: 'git status' }), 50_000); // git_sync: 30s + 20s
+  assert.equal(remoteToolTimeout('remote_exec', { command: 'python3 verify.py' }), 110_000); // general: 90s + 20s
+  assert.equal(remoteToolTimeout('remote_exec', { command: 'npm test' }), 140_000); // test: 120s + 20s
+  assert.equal(remoteToolTimeout('remote_exec', { command: 'ffmpeg -i a.mp4 b.mp4' }), 200_000); // media_render: 180s + 20s
+  assert.equal(remoteToolTimeout('remote_exec', { command: 'ffmpeg -i a.mp4 b.mp4', timeout_sec: 45 }), 65_000);
+
+  // 2. Command exiting with status 124 on its own is NOT misclassified as timed_out
+  const own124 = await remoteCall<{
+    exit_code: number;
+    timed_out: boolean;
+    timeout_reason?: string;
+    stderr: string;
+  }>('remote_exec', {
+    host: cloudId,
+    command: 'printf "custom-subtool-124 token=sk-secret123456789\n" >&2; exit 124',
+  });
+  assert.equal(own124.exit_code, 124);
+  assert.equal(own124.timed_out, false);
+  assert.equal(own124.timeout_reason, undefined);
+  let snap = readFleetHostBridgeSnapshot(bridgeState);
+  assert.equal(snap.recent_dispatches[0].status, 'failed');
+  assert.equal(snap.recent_dispatches[0].timeout_reason, undefined);
+  assert.match(snap.recent_dispatches[0].failure_excerpt || '', /custom-subtool-124/);
+  assert.doesNotMatch(snap.recent_dispatches[0].failure_excerpt || '', /sk-secret123456789/);
+
+  // 3. Genuine exec_timeout sends SIGTERM grace before SIGKILL so trap cleanup runs
+  const cleanupMarker = path.join(remote, 'sigterm-grace.marker');
+  const graceTimeout = await remoteCall<{
+    exit_code: number;
+    timed_out: boolean;
+    timeout_reason?: string;
+  }>('remote_exec', {
+    host: cloudId,
+    timeout_sec: 1,
+    command: `python3 -c 'import signal, sys, time, pathlib; signal.signal(signal.SIGTERM, lambda *_: (pathlib.Path(${JSON.stringify(cleanupMarker)}).write_text("cleaned"), sys.exit(0))); time.sleep(10)'`,
+  });
+  assert.equal(graceTimeout.timed_out, true);
+  assert.equal(graceTimeout.timeout_reason, 'exec_timeout');
+  assert.equal(graceTimeout.exit_code, 124);
+  assert.equal(fs.readFileSync(cleanupMarker, 'utf8'), 'cleaned');
+  snap = readFleetHostBridgeSnapshot(bridgeState);
+  assert.equal(snap.recent_dispatches[0].status, 'timed_out');
+  assert.equal(snap.recent_dispatches[0].timeout_reason, 'exec_timeout');
+
+  // 4. idle_timeout_sec keeps streaming command alive past idle window, while silent hang fails fast as idle_timeout
+  const activeStream = await remoteCall<{
+    exit_code: number;
+    timed_out: boolean;
+    stdout: string;
+  }>('remote_exec', {
+    host: cloudId,
+    timeout_sec: 10,
+    idle_timeout_sec: 1,
+    command: "python3 -c 'import sys, time\nfor i in range(4):\n sys.stdout.write(f\"tick-{i}\\n\"); sys.stdout.flush(); time.sleep(0.45)'",
+  });
+  assert.equal(activeStream.timed_out, false);
+  assert.equal(activeStream.exit_code, 0);
+  assert.match(activeStream.stdout, /tick-3/);
+
+  const tIdle0 = Date.now();
+  const silentHang = await remoteCall<{
+    exit_code: number;
+    timed_out: boolean;
+    timeout_reason?: string;
+  }>('remote_exec', {
+    host: cloudId,
+    timeout_sec: 15,
+    idle_timeout_sec: 1,
+    command: 'printf "stuck-after-init\n" >&2; sleep 15',
+  });
+  assert.equal(silentHang.timed_out, true);
+  assert.equal(silentHang.timeout_reason, 'idle_timeout');
+  assert.ok(Date.now() - tIdle0 < 5_000, 'idle_timeout should abort silent hang well before 15s wall timeout');
+  snap = readFleetHostBridgeSnapshot(bridgeState);
+  assert.equal(snap.recent_dispatches[0].status, 'timed_out');
+  assert.equal(snap.recent_dispatches[0].timeout_reason, 'idle_timeout');
+  assert.equal(snap.recent_dispatches[0].failure_excerpt, 'stuck-after-init');
+
+  // 5. auto_promote_to_job: fast sync command finishes inline; longer command promotes seamlessly with lease retention
+  const leaseFile = path.join(root, 'promote-lease.json');
+  fs.writeFileSync(path.join(bin, 'opl-fleet'), [
+    '#!/usr/bin/env python3',
+    'import json, os, sys',
+    'args = sys.argv[1:]',
+    'lf = ' + JSON.stringify(leaseFile),
+    'if "lease" in args and "acquire" in args:',
+    '    node = args[args.index("acquire") + 1]',
+    '    owner = args[args.index("--owner-task") + 1]',
+    '    lease = {"node_id": node, "lease_id": "lease-promo-1", "generation": 1, "nonce": "b"*32, "owner_task": owner}',
+    '    with open(lf, "w") as f: json.dump(lease, f)',
+    '    print(json.dumps({"lease": lease}))',
+    'elif "renew" in args:',
+    '    lease = json.load(open(lf))',
+    '    lease["generation"] += 1',
+    '    with open(lf, "w") as f: json.dump(lease, f)',
+    '    print(json.dumps({"lease": lease}))',
+    'elif "lease" in args and "release" in args:',
+    '    if os.path.exists(lf): os.remove(lf)',
+    '    print("{}")',
+    'elif "run-record" in args:',
+    '    print("{}")',
+  ].join('\n'), { mode: 0o700 });
+
+  const fastSync = await remoteCall<{
+    exit_code: number;
+    promoted_to_job: boolean;
+    stdout: string;
+    lease_released?: boolean;
+  }>('remote_exec', {
+    host: fleetId,
+    cwd: '~/workspace',
+    auto_promote_to_job: true,
+    promote_after_sec: 3,
+    acquire_lease: true,
+    argv: ['printf', '%s', 'fast-inline-ok'],
+  });
+  assert.equal(fastSync.promoted_to_job, false);
+  assert.equal(fastSync.exit_code, 0);
+  assert.equal(fastSync.stdout, 'fast-inline-ok');
+  assert.equal(fastSync.lease_released, true);
+  assert.equal(fs.existsSync(leaseFile), false);
+
+  const promoted = await remoteCall<{
+    status: string;
+    promoted_to_job: boolean;
+    job_id: string;
+    timed_out: boolean;
+    exit_code: number | null;
+    lease_retained_by_job?: boolean;
+    stdout: string;
+  }>('remote_exec', {
+    host: fleetId,
+    cwd: '~/workspace',
+    auto_promote_to_job: true,
+    promote_after_sec: 1,
+    acquire_lease: true,
+    command: 'printf "stage-1\n"; sleep 1.6; printf "stage-2-done\n"',
+  });
+  assert.equal(promoted.status, 'promoted_to_job');
+  assert.equal(promoted.promoted_to_job, true);
+  assert.equal(promoted.timed_out, false);
+  assert.equal(promoted.exit_code, null);
+  assert.equal(promoted.lease_retained_by_job, true);
+  assert.equal(fs.existsSync(leaseFile), true, 'promoted background job must retain Fleet lease');
+
+  snap = readFleetHostBridgeSnapshot(bridgeState);
+  assert.equal(snap.remote_running_jobs, 1);
+  assert.equal(snap.recent_dispatches[0].run_id, `rc-job-${promoted.job_id}`);
+  assert.equal(snap.recent_dispatches[0].status, 'started');
+  assert.equal(snap.recent_dispatches[0].promoted_job_id, promoted.job_id);
+  assert.equal(snap.recent_dispatches.some((d) => d.run_id.startsWith('rc-exec-') && d.status === 'started'), false);
+
+  let reapedCount = 0;
+  const reapDeadline = Date.now() + 4500;
+  while (reapedCount === 0 && Date.now() < reapDeadline) {
+    await delay(100);
+    reapedCount = await reapInflightRemoteJobsOnce(bridgeState);
+  }
+  assert.equal(reapedCount, 1);
+  assert.equal(fs.existsSync(leaseFile), false, 'reaper must release lease after promoted job completes');
+  snap = readFleetHostBridgeSnapshot(bridgeState);
+  assert.equal(snap.remote_running_jobs, 0);
+  assert.equal(snap.recent_dispatches.find((d) => d.run_id === `rc-job-${promoted.job_id}`)?.status, 'completed');
+
+  // 6. remote_job_start optional timeout_sec + reaper closeout of timed-out and missing jobs
+  const timedBgJob = await remoteCall<{ job_id: string }>('remote_job_start', {
+    host: cloudId,
+    timeout_sec: 1,
+    command: 'printf "bg-stuck-step\n" >&2; sleep 10',
+  });
+  let timedBgReaped = 0;
+  const bgDeadline = Date.now() + 4500;
+  while (timedBgReaped === 0 && Date.now() < bgDeadline) {
+    await delay(100);
+    timedBgReaped = await reapInflightRemoteJobsOnce(bridgeState);
+  }
+  assert.equal(timedBgReaped, 1);
+  snap = readFleetHostBridgeSnapshot(bridgeState);
+  const bgRec = snap.recent_dispatches.find((d) => d.run_id === `rc-job-${timedBgJob.job_id}`);
+  assert.equal(bgRec?.status, 'timed_out');
+  assert.equal(bgRec?.timeout_reason, 'exec_timeout');
+  assert.equal(bgRec?.failure_excerpt, 'bg-stuck-step');
+
+  // Missing job directory on target host closes out as unknown instead of staying stuck
+  const missingJobId = '1700000000000-deadbeefdeadbeef';
+  registerInflightRemoteJob(
+    {
+      job_id: missingJobId,
+      run_id: `rc-job-${missingJobId}`,
+      kind: 'job',
+      host_id: cloudId,
+      started_at: new Date().toISOString(),
+      summary: 'vanished-job',
+    },
+    bridgeState,
+  );
+  const missingReaped = await reapInflightRemoteJobsOnce(bridgeState);
+  assert.equal(missingReaped, 1);
+  snap = readFleetHostBridgeSnapshot(bridgeState);
+  assert.equal(snap.remote_running_jobs, 0);
+  const vanishedRec = snap.recent_dispatches.find((d) => d.run_id === `rc-job-${missingJobId}`);
+  assert.equal(vanishedRec?.status, 'unknown');
+  assert.match(vanishedRec?.failure_excerpt || '', /清理/);
 });
 

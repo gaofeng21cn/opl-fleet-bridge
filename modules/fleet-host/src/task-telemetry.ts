@@ -13,6 +13,8 @@ export const TASK_CATEGORIES = [
 
 export type TaskCategory = (typeof TASK_CATEGORIES)[number];
 
+export type TimeoutReason = 'exec_timeout' | 'idle_timeout' | 'channel_timeout';
+
 export interface ClassifyTaskOptions {
   argv?: string[];
   cwd?: string;
@@ -78,7 +80,7 @@ export function classifyTaskCategory(
   }
 
   if (
-    /\b(xcodebuild|swift\s+build|cargo\s+build|go\s+build|vite\s+build|next\s+build|webpack|esbuild|tsup|gradle|gradlew|mvn|cmake|ninja|make|build-app\.sh|build-dmg\.sh)\b|\b(?:npm|pnpm|yarn)\s+run\s+build\b/.test(
+    /\b(xcodebuild|swift\s+build|cargo\s+build|go\s+build|vite\s+build|next\s+build|webpack|esbuild|tsup|gradle|gradlew|mvn|cmake|ninja|make|build-app\.sh|build-dmg\.sh|build-macos-app\.sh)\b|\b(?:npm|pnpm|yarn)\s+run\s+build\b/.test(
       text,
     )
   ) {
@@ -110,6 +112,25 @@ export function classifyTaskCategory(
   }
 
   return 'general';
+}
+
+export function resolveDefaultExecTimeoutSec(category: TaskCategory): number {
+  switch (category) {
+    case 'probe_diag':
+    case 'git_sync':
+      return 30;
+    case 'general':
+    case 'lint_typecheck':
+      return 90;
+    case 'test':
+    case 'build':
+    case 'docker_container':
+    case 'deploy_ops':
+      return 120;
+    case 'gpu_ml':
+    case 'media_render':
+      return 180;
+  }
 }
 
 export function inferAdvisoryPrefer(
@@ -159,17 +180,26 @@ export interface WorkerResourceMetrics {
   cpu_user_ms?: number;
   cpu_sys_ms?: number;
   load_1m?: number;
+  worker_timed_out?: boolean;
+  timeout_reason?: TimeoutReason;
 }
 
 export const WORKER_METRICS_TRAILER_PREFIX = '__OPL_METRICS__:';
 
+const VALID_TIMEOUT_REASONS = new Set<TimeoutReason>([
+  'exec_timeout',
+  'idle_timeout',
+  'channel_timeout',
+]);
+
 export function extractWorkerMetricsTrailer(stderrText: string): {
   cleanStderr: string;
   metrics: WorkerResourceMetrics;
+  hasTrailer: boolean;
 } {
   const idx = stderrText.lastIndexOf(WORKER_METRICS_TRAILER_PREFIX);
   if (idx === -1) {
-    return { cleanStderr: stderrText, metrics: {} };
+    return { cleanStderr: stderrText, metrics: {}, hasTrailer: false };
   }
   const before = stderrText.slice(0, idx).replace(/\n+$/, '');
   const tail = stderrText.slice(idx + WORKER_METRICS_TRAILER_PREFIX.length);
@@ -191,10 +221,19 @@ export function extractWorkerMetricsTrailer(stderrText: string): {
         metrics[floatKey] = Math.round(val * 100) / 100;
       }
     }
+    if (typeof parsed.worker_timed_out === 'boolean') {
+      metrics.worker_timed_out = parsed.worker_timed_out;
+    }
+    if (
+      typeof parsed.timeout_reason === 'string' &&
+      VALID_TIMEOUT_REASONS.has(parsed.timeout_reason as TimeoutReason)
+    ) {
+      metrics.timeout_reason = parsed.timeout_reason as TimeoutReason;
+    }
     const combinedClean = restAfter ? (before ? `${before}\n${restAfter}` : restAfter) : before;
-    return { cleanStderr: combinedClean, metrics };
+    return { cleanStderr: combinedClean, metrics, hasTrailer: true };
   } catch {
-    return { cleanStderr: stderrText, metrics: {} };
+    return { cleanStderr: stderrText, metrics: {}, hasTrailer: false };
   }
 }
 
@@ -220,4 +259,49 @@ export function redactStreamSecrets(raw: string, dynamicSecrets: string[] = []):
       '***',
     )
     .replace(/\b(?:[a-f0-9]{2}[:-]){5}[a-f0-9]{2}\b/gi, '[redacted-mac]');
+}
+
+const GENERIC_TIMEOUT_BANNERS = new Set([
+  '远端命令已超时。',
+  '远端命令因长时间无输出已静默超时。',
+]);
+
+export function extractFailureExcerpt(
+  stderrText: string,
+  stdoutText = '',
+  dynamicSecrets: string[] = [],
+): string | null {
+  const stripAnsiAndFilter = (raw: string): string[] => {
+    if (!raw) return [];
+    const noAnsi = raw
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+      .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n');
+    return redactStreamSecrets(noAnsi, dynamicSecrets)
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(
+        (line) =>
+          line.length > 0 &&
+          !line.startsWith(WORKER_METRICS_TRAILER_PREFIX) &&
+          !line.startsWith('__OPL_LIVE__:'),
+      );
+  };
+
+  const errLinesAll = stripAnsiAndFilter(stderrText);
+  const errSpecific = errLinesAll.filter((line) => !GENERIC_TIMEOUT_BANNERS.has(line));
+  const chosenLines =
+    errSpecific.length > 0
+      ? errSpecific.slice(-3)
+      : (() => {
+          const outLines = stripAnsiAndFilter(stdoutText);
+          if (outLines.length > 0) return outLines.slice(-2);
+          return errLinesAll.slice(-2);
+        })();
+
+  if (chosenLines.length === 0) return null;
+  const joined = chosenLines.join('\n').trim();
+  if (!joined) return null;
+  return joined.length > 240 ? `${joined.slice(0, 239)}…` : joined;
 }

@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { pingDaemon, requestDaemon } from './daemon-client.ts';
+import { peekDaemonPid, pingDaemon, requestDaemon } from './daemon-client.ts';
 import {
   annotateDesktopTool,
   resolveMcpApprovalPolicy,
@@ -179,13 +179,17 @@ async function runDaemonBridgeMode(
   let barrier: Promise<void> = Promise.resolve();
   let closing = false;
   let closeCalled = false;
+  let cachedInitialize: JsonRpcResponse | null = null;
+  let sawInitialized = false;
+  let initializedDaemonPid: number | null = null;
+  let reinitInFlight: Promise<boolean> | null = null;
 
   const closeSessionOnce = async () => {
     if (closeCalled) return;
     closeCalled = true;
     await requestDaemon(
       { action: 'desktop_close', session_id: sessionId },
-      { timeoutMs: 1500, forceTransport: transport },
+      { timeoutMs: 1500, forceTransport: transport, connectRetryMs: 0 },
     ).catch(() => null);
   };
 
@@ -194,9 +198,55 @@ async function runDaemonBridgeMode(
     process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } })}\n`);
   };
 
+  const ensureReinitializedForDaemon = async (targetPid: number | null): Promise<boolean> => {
+    if (!cachedInitialize) return false;
+    if (initializedDaemonPid !== null && targetPid !== null && initializedDaemonPid === targetPid) {
+      return true;
+    }
+    if (reinitInFlight) return reinitInFlight;
+    reinitInFlight = (async () => {
+      try {
+        const initMsg = {
+          ...(cachedInitialize as Record<string, unknown>),
+          id: `reinit_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        };
+        const initRes = await requestDaemon(
+          {
+            action: 'desktop_rpc',
+            session_id: sessionId,
+            message: initMsg,
+            timeout_ms: 8000,
+          },
+          { timeoutMs: 10_000, forceTransport: transport },
+        );
+        if (!initRes || initRes.unavailable || !initRes.response.ok) return false;
+        const rpcOut = initRes.response.result as JsonRpcResponse | undefined;
+        if (!rpcOut || rpcOut.error) return false;
+        if (sawInitialized) {
+          await requestDaemon(
+            {
+              action: 'desktop_notify',
+              session_id: sessionId,
+              message: { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
+            },
+            { timeoutMs: 5000, forceTransport: transport },
+          ).catch(() => null);
+        }
+        initializedDaemonPid = initRes.daemonPid;
+        return true;
+      } finally {
+        reinitInFlight = null;
+      }
+    })();
+    return reinitInFlight;
+  };
+
   const dispatchMessage = async (parsed: JsonRpcResponse) => {
     const hasId = parsed.id !== undefined && parsed.id !== null;
     if (!hasId) {
+      if (parsed.method === 'notifications/initialized') {
+        sawInitialized = true;
+      }
       await requestDaemon(
         {
           action: 'desktop_notify',
@@ -209,8 +259,8 @@ async function runDaemonBridgeMode(
     }
 
     const reqId = parsed.id as string | number;
-    try {
-      const remote = await requestDaemon(
+    const sendDesktopRpc = () =>
+      requestDaemon(
         {
           action: 'desktop_rpc',
           session_id: sessionId,
@@ -222,6 +272,58 @@ async function runDaemonBridgeMode(
           forceTransport: transport,
         },
       );
+
+    try {
+      if (parsed.method === 'initialize') {
+        cachedInitialize = parsed;
+        const remote = await sendDesktopRpc();
+        if (!remote || remote.unavailable) {
+          writeErrorResponse(reqId, -32000, remote?.error || 'Host desktop daemon bridge is unavailable.');
+          return;
+        }
+        if (!remote.response.ok || !remote.response.result || typeof remote.response.result !== 'object') {
+          writeErrorResponse(reqId, -32000, remote.response.error || 'Host desktop MCP call failed.');
+          return;
+        }
+        initializedDaemonPid = remote.daemonPid;
+        process.stdout.write(`${JSON.stringify(remote.response.result as JsonRpcResponse)}\n`);
+        return;
+      }
+
+      if (cachedInitialize && initializedDaemonPid !== null) {
+        let livePid = peekDaemonPid();
+        if (livePid === null) {
+          const pingRes = await pingDaemon({
+            timeoutMs: 3500,
+            connectRetryMs: 3000,
+            forceTransport: transport,
+          });
+          livePid = pingRes.running ? pingRes.pid : null;
+        }
+        if (livePid !== null && livePid !== initializedDaemonPid) {
+          await ensureReinitializedForDaemon(livePid);
+        }
+      }
+
+      let remote = await sendDesktopRpc();
+      if (cachedInitialize) {
+        const rpcResult =
+          remote && !remote.unavailable && remote.response.ok && typeof remote.response.result === 'object'
+            ? (remote.response.result as JsonRpcResponse)
+            : null;
+        const pidChangedMidCall =
+          remote && !remote.unavailable && initializedDaemonPid !== null && remote.daemonPid !== initializedDaemonPid;
+        const needsReinit =
+          pidChangedMidCall &&
+          (!remote?.response.ok || !rpcResult || Boolean(rpcResult.error));
+        if (needsReinit) {
+          const ok = await ensureReinitializedForDaemon(remote.daemonPid);
+          if (ok) {
+            remote = await sendDesktopRpc();
+          }
+        }
+      }
+
       if (!remote || remote.unavailable) {
         writeErrorResponse(
           reqId,
@@ -237,6 +339,9 @@ async function runDaemonBridgeMode(
           remote.response.error || 'Host desktop MCP call failed.',
         );
         return;
+      }
+      if (cachedInitialize && initializedDaemonPid === null) {
+        initializedDaemonPid = remote.daemonPid;
       }
       const rpcResp = remote.response.result as JsonRpcResponse;
       const outResp = parsed.method === 'tools/list' ? annotateToolsList(rpcResp) : rpcResp;
@@ -349,7 +454,7 @@ if (isExecutedDirectly()) {
     const ping =
       daemonMode === 'off'
         ? { running: false, transport: null, pid: null, desktop_bridge: false }
-        : await pingDaemon({ timeoutMs: 1500, forceTransport: requestedTransport });
+        : await pingDaemon({ timeoutMs: 4000, connectRetryMs: 2500, forceTransport: requestedTransport });
 
     earlyRl.off('line', bufferListener);
     earlyRl.off('close', endListener);

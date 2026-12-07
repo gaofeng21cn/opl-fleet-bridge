@@ -465,3 +465,107 @@ sleep 30
     }
   },
 );
+
+test('mcp-http-server stop completes <1500ms with active SSE and desktop-mcp-proxy auto-reinitializes across daemon restarts without dropping', async () => {
+  const stateDir = `/tmp/opl-desktop-reinit-test-${process.pid}`;
+  const mockDir = `/tmp/opl-desktop-reinit-mock-${process.pid}`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.rmSync(mockDir, { recursive: true, force: true });
+
+  const { scriptPath } = writeStatefulMockDesktopMcp(mockDir);
+  const daemon1 = await startAgentDaemon({
+    stateRoot: stateDir,
+    persistentStateDir: 'off',
+    enableUnixSocket: false,
+    enableFileIpc: true,
+    enableHttpMcp: true,
+    httpPort: 0,
+    autoProvisionMcp: false,
+    stateKeepaliveMs: 0,
+  });
+
+  const origCuaBin = process.env.CUA_DRIVER_BIN;
+  process.env.CUA_DRIVER_BIN = scriptPath;
+
+  const proxyPath = path.join(REPO_DIR, 'src', 'desktop-mcp-proxy.ts');
+  const client = startProxyClient(
+    process.execPath,
+    [proxyPath, '--daemon-auto'],
+    {
+      OPL_BRIDGE_STATE_DIR: stateDir,
+      OPL_DAEMON_TRANSPORT: 'file_ipc',
+      CUA_DRIVER_BIN: '',
+    },
+  );
+
+  let daemon2Proc: ReturnType<typeof spawn> | null = null;
+  const sseAbort = new AbortController();
+  try {
+    // 1. Open active SSE stream on /matrix/events and /mcp to verify daemon1.stop() does not hang on keep-alive sockets
+    if (daemon1.httpServer) {
+      const baseUrl = daemon1.httpServer.baseUrl;
+      await fetch(`${baseUrl}/matrix/events?token=${daemon1.matrixViewToken}`, {
+        signal: sseAbort.signal,
+      }).catch(() => null);
+    }
+
+    const init = await client.call('initialize', { protocolVersion: '2024-11-05' }, 5000);
+    assert.equal(init.result.serverInfo.name, 'mock-cua-driver');
+    client.notify('notifications/initialized');
+
+    const call1 = await client.call('tools/call', { name: 'list_apps', arguments: {} }, 5000);
+    const data1 = JSON.parse(call1.result.content[0].text);
+    assert.equal(data1.initialized, true);
+
+    // 2. Stop daemon1 while SSE is still open; stop() must settle quickly (< 1500ms)
+    const stopStart = Date.now();
+    await daemon1.stop();
+    const stopElapsed = Date.now() - stopStart;
+    assert.ok(stopElapsed < 1500, `Expected daemon1.stop() < 1500ms even with SSE open, took ${stopElapsed}ms`);
+
+    // 3. Start a brand-new daemon process (distinct PID) on the SAME stateDir after a short delay
+    //    while keeping the SAME desktop-mcp-proxy client running!
+    await new Promise((r) => setTimeout(r, 250));
+    daemon2Proc = spawn(process.execPath, [path.join(REPO_DIR, 'src', 'agent-daemon.ts')], {
+      env: {
+        ...process.env,
+        OPL_BRIDGE_STATE_DIR: stateDir,
+        OPL_PERSISTENT_HOST_STATE_DIR: 'off',
+        OPL_DAEMON_DISABLE_UNIX_SOCKET: '1',
+        OPL_DISABLE_HTTP_MCP: '1',
+        OPL_AUTO_PROVISION_MCP: '0',
+        OPL_DISABLE_FLEET_BACKGROUND_PROBE: '1',
+        OPL_DISABLE_REMOTE_JOB_REAPER: '1',
+        CUA_DRIVER_BIN: scriptPath,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    // Wait just until daemon2 is spawned; send call immediately (daemon-client retries through startup gap + proxy auto-reinitializes)
+    const call2 = await client.call('tools/call', { name: 'list_apps', arguments: {} }, 8000);
+    const data2 = JSON.parse(call2.result.content[0].text);
+    assert.equal(data2.initialized, true, 'Proxy must re-send initialize + notifications/initialized on new daemon');
+    assert.notEqual(data2.pid, data1.pid, 'Expected call2 to execute on newly spawned desktop backend');
+  } finally {
+    sseAbort.abort();
+    await client.close();
+    if (daemon2Proc && daemon2Proc.exitCode === null) {
+      daemon2Proc.kill('SIGTERM');
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(() => {
+          if (daemon2Proc?.exitCode === null) daemon2Proc.kill('SIGKILL');
+          resolve();
+        }, 2500);
+        daemon2Proc!.once('exit', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+    }
+    await daemon1.stop().catch(() => {});
+    if (origCuaBin === undefined) delete process.env.CUA_DRIVER_BIN;
+    else process.env.CUA_DRIVER_BIN = origCuaBin;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(mockDir, { recursive: true, force: true });
+  }
+});

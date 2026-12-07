@@ -26,6 +26,7 @@ struct JobMeta: Decodable, Sendable {
     let exit_code: Int?
     let started_at: String?
     let finished_at: String?
+    let error: String?
 }
 
 @MainActor
@@ -115,6 +116,9 @@ struct DaemonBridgeDispatchDTO: Decodable, Sendable {
     let exit_code: Int?
     let woken: Bool?
     let fallback: Bool?
+    let timeout_reason: String?
+    let failure_excerpt: String?
+    let promoted_job_id: String?
 }
 
 struct DaemonBridgeNotificationDTO: Decodable, Sendable {
@@ -1276,7 +1280,10 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                 durationMs: d.duration_ms,
                 exitCode: d.exit_code,
                 woken: d.woken ?? false,
-                fallback: d.fallback ?? false
+                fallback: d.fallback ?? false,
+                timeoutReason: d.timeout_reason.flatMap(FleetTimeoutReason.init(rawValue:)),
+                failureExcerpt: d.failure_excerpt,
+                promotedJobId: d.promoted_job_id
             )
         }
 
@@ -1317,7 +1324,9 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                 durationMs: durationMs,
                 exitCode: job.exit_code,
                 woken: false,
-                fallback: false
+                fallback: false,
+                timeoutReason: mappedStatus == .timedOut ? .execTimeout : nil,
+                failureExcerpt: (mappedStatus == .failed || mappedStatus == .timedOut) ? job.error : nil
             )
         }
         let dispatches = remoteDispatches + localAgentDispatches

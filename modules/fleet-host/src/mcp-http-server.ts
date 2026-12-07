@@ -152,6 +152,43 @@ export async function startMcpHttpServer({
 }: StartMcpHttpServerOptions): Promise<RunningMcpHttpServer> {
   const allowedMatrixViewTokens = [...matrixViewTokens, ...tokens].filter(Boolean);
   const sessions = new Map<string, HttpSessionEntry>();
+  const activeSseResponses = new Set<http.ServerResponse>();
+  const activeSseTimers = new Set<ReturnType<typeof setInterval>>();
+
+  function trackSseConnection(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    extraCleanup?: () => void,
+  ): void {
+    activeSseResponses.add(res);
+    const timer = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.write(': keepalive\n\n');
+        } catch {
+          // ignore write error on closing connection
+        }
+      }
+    }, 15_000);
+    timer.unref();
+    activeSseTimers.add(timer);
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      clearInterval(timer);
+      activeSseTimers.delete(timer);
+      activeSseResponses.delete(res);
+      try {
+        extraCleanup?.();
+      } catch {
+        // ignore
+      }
+    };
+    req.once('close', cleanup);
+    res.once('close', cleanup);
+  }
 
   function pruneSessions(): void {
     const now = Date.now();
@@ -585,18 +622,11 @@ export async function startMcpHttpServer({
           'Cache-Control': 'no-cache, no-store',
         });
         const unsubscribe = matrixBus.subscribe((event) => {
-          if (!res.writableEnded) {
+          if (!res.writableEnded && !res.destroyed) {
             res.write(`data: ${JSON.stringify(event)}\n\n`);
           }
         });
-        const keepalive = setInterval(() => {
-          if (!res.writableEnded) res.write(': keepalive\n\n');
-        }, 15_000);
-        keepalive.unref();
-        req.once('close', () => {
-          clearInterval(keepalive);
-          unsubscribe();
-        });
+        trackSseConnection(req, res, unsubscribe);
         return;
       }
 
@@ -666,11 +696,7 @@ export async function startMcpHttpServer({
         'Cache-Control': 'no-cache, no-store',
       });
       res.write(': keepalive\n\n');
-      const timer = setInterval(() => {
-        if (!res.writableEnded) res.write(': keepalive\n\n');
-      }, 15_000);
-      timer.unref();
-      req.once('close', () => clearInterval(timer));
+      trackSseConnection(req, res);
       return;
     }
 
@@ -770,7 +796,31 @@ export async function startMcpHttpServer({
         }
       }
       sessions.clear();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      for (const timer of activeSseTimers) {
+        clearInterval(timer);
+      }
+      activeSseTimers.clear();
+      for (const res of activeSseResponses) {
+        try {
+          if (!res.writableEnded) res.end();
+          res.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      activeSseResponses.clear();
+
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          server.close(() => resolve());
+          server.closeIdleConnections?.();
+          server.closeAllConnections?.();
+        }),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 1500);
+          t.unref();
+        }),
+      ]);
     },
   };
 }

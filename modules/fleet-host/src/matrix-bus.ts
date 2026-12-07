@@ -693,9 +693,13 @@ export class MatrixStreamBus {
     pane.collapseTimer.unref?.();
   }
 
-  private removePaneImmediately(paneId: string): void {
+  removePane(paneId: string): boolean {
+    return this.removePaneImmediately(paneId);
+  }
+
+  private removePaneImmediately(paneId: string): boolean {
     const existing = this.panes.get(paneId);
-    if (!existing) return;
+    if (!existing) return false;
     if (existing.collapseTimer) clearTimeout(existing.collapseTimer);
     this.panes.delete(paneId);
     this.broadcast({
@@ -704,6 +708,7 @@ export class MatrixStreamBus {
       ts: new Date().toISOString(),
       paneId,
     });
+    return true;
   }
 
   private publicPane(pane: InternalPane): MatrixPaneSnapshot {

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { TimeoutReason } from './task-telemetry.ts';
 
 export interface BridgeDispatchRecord {
   run_id: string;
@@ -18,6 +19,9 @@ export interface BridgeDispatchRecord {
   exit_code: number | null;
   woken: boolean;
   fallback: boolean;
+  timeout_reason?: TimeoutReason | null;
+  failure_excerpt?: string | null;
+  promoted_job_id?: string | null;
 }
 
 export interface BridgeNotificationEvent {
@@ -213,18 +217,32 @@ export function resolveOriginProvenance(args: Record<string, unknown>, fallbackC
   };
 }
 
+function timeoutNotificationTitle(reason?: TimeoutReason | null): string {
+  switch (reason) {
+    case 'channel_timeout':
+      return '舰队任务通道超时';
+    case 'idle_timeout':
+      return '舰队任务静默超时';
+    default:
+      return '舰队任务执行超时';
+  }
+}
+
 export function recordBridgeDispatchAndNotify(
   record: BridgeDispatchRecord,
   opts: {
     stateRoot?: string;
     isBackgroundOrRepoJob?: boolean;
     notifyWakeOrFallback?: string;
+    removeRunId?: string;
   } = {},
 ): void {
   const stateRoot = opts.stateRoot || defaultStateRoot();
   try {
     const snap = readFleetHostBridgeSnapshot(stateRoot);
-    const others = snap.recent_dispatches.filter((item) => item.run_id !== record.run_id);
+    const others = snap.recent_dispatches.filter(
+      (item) => item.run_id !== record.run_id && (!opts.removeRunId || item.run_id !== opts.removeRunId),
+    );
     const combined = [record, ...others];
     const startedRecords = combined.filter((item) => item.status === 'started');
     const finishedRecords = combined.filter((item) => item.status !== 'started').slice(0, 25);
@@ -253,7 +271,7 @@ export function recordBridgeDispatchAndNotify(
       notifications.unshift({
         id: `start-${record.run_id}`,
         category: 'opl.fleet.dispatch.started',
-        title: '舰队后台任务已投递',
+        title: record.promoted_job_id ? '同步长任务已自动转入后台' : '舰队后台任务已投递',
         subtitle: `${originText} → ${record.executed_on}`,
         body: record.command_summary,
         created_at: record.started_at,
@@ -264,9 +282,15 @@ export function recordBridgeDispatchAndNotify(
       notifications.unshift({
         id: `done-${record.run_id}-${record.status}`,
         category: 'opl.fleet.dispatch.finished',
-        title: ok ? '舰队任务已完成' : (record.status === 'timed_out' ? '舰队任务执行超时' : '舰队任务执行失败'),
+        title: ok
+          ? '舰队任务已完成'
+          : record.status === 'timed_out'
+            ? timeoutNotificationTitle(record.timeout_reason)
+            : '舰队任务执行失败',
         subtitle: `${originText} → ${record.executed_on} (${sec}s)`,
-        body: record.command_summary,
+        body: record.failure_excerpt
+          ? `${record.command_summary}\n${record.failure_excerpt.split('\n')[0]}`
+          : record.command_summary,
         created_at: record.finished_at,
       });
     }

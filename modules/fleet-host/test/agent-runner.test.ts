@@ -1731,3 +1731,43 @@ test('startAgentDaemon mirrors credentials to persistentStateDir, falls back on 
     fs.rmSync(persistentDir, { recursive: true, force: true });
   }
 });
+
+test('requestDaemon retries seamlessly across restart gap when token exists and list_tools returns live daemon schemas', async () => {
+  const stateDir = `/tmp/opl-bridge-test-${process.pid}-restart-retry`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const preToken = 'a'.repeat(64);
+  fs.writeFileSync(path.join(stateDir, 'daemon.token'), `${preToken}\n`, { mode: 0o600 });
+
+  let delayedDaemon: Awaited<ReturnType<typeof startAgentDaemon>> | null = null;
+  const startTimer = setTimeout(() => {
+    void startAgentDaemon({
+      stateRoot: stateDir,
+      persistentStateDir: 'off',
+      enableUnixSocket: false,
+      enableFileIpc: true,
+      autoProvisionMcp: false,
+      stateKeepaliveMs: 0,
+    }).then((d) => {
+      delayedDaemon = d;
+    });
+  }, 300);
+
+  try {
+    // daemon.json is absent initially while token exists -> requestDaemon waits & succeeds once daemon boots
+    const toolsRes = await requestDaemon(
+      { action: 'list_tools', profile: 'remote' },
+      { stateRoot: stateDir, timeoutMs: 8000, connectRetryMs: 3000, forceTransport: 'file_ipc' },
+    );
+    assert.ok(toolsRes && !toolsRes.unavailable && toolsRes.response.ok);
+    const payload = toolsRes.response.result as { tools?: Array<{ name: string }> };
+    assert.ok(Array.isArray(payload.tools));
+    assert.ok(payload.tools.some((t) => t.name === 'remote_exec'));
+  } finally {
+    clearTimeout(startTimer);
+    if (delayedDaemon) {
+      await (delayedDaemon as Awaited<ReturnType<typeof startAgentDaemon>>).stop();
+    }
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

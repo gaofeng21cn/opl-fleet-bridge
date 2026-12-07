@@ -500,3 +500,94 @@ test('cockpit-matrix-relay batches redacted MatrixStreamBus events and sends Bea
   assert.ok(!serialized.includes('secret999'));
   assert.ok(!serialized.includes('sk-1234567890abcdef'));
 });
+
+test('remote_exec auto_promote_to_job removes temporary rc-exec pane without fake green completed pane', async (t) => {
+  const { matrixBus } = await import('../src/matrix-bus.ts');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-promote-matrix-'));
+  const pointer = path.join(root, 'instance.json');
+  const fleetDir = path.join(root, 'instance', 'fleet');
+  const routes = path.join(root, 'routes.json');
+  const config = path.join(root, 'companion.json');
+  fs.mkdirSync(fleetDir, { recursive: true });
+  fs.writeFileSync(pointer, JSON.stringify({ path: path.dirname(fleetDir) }), { mode: 0o600 });
+  fs.writeFileSync(
+    path.join(fleetDir, 'nodes.json'),
+    JSON.stringify({
+      nodes: {
+        'self-node': {
+          approved: true,
+          local: true,
+          display_name: 'Self Mac',
+          scheduling: { site: 'home', network_tier: 'lan', preferred_for: ['general'], priority: 900 },
+        },
+      },
+    }),
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(routes, JSON.stringify({ routes: { 'self-node': { local: true } } }), { mode: 0o600 });
+  fs.writeFileSync(config, JSON.stringify({ remote_hosts: {} }), { mode: 0o600 });
+
+  const saved = [
+    ['OPL_FLEET_INSTANCE_POINTER', process.env.OPL_FLEET_INSTANCE_POINTER],
+    ['OPL_FLOW_INSTANCE_POINTER', process.env.OPL_FLOW_INSTANCE_POINTER],
+    ['OPL_FLEET_ROUTES_PATH', process.env.OPL_FLEET_ROUTES_PATH],
+    ['OPL_COMPANION_CONFIG_PATH', process.env.OPL_COMPANION_CONFIG_PATH],
+    ['OPL_BRIDGE_STATE_DIR', process.env.OPL_BRIDGE_STATE_DIR],
+  ] as const;
+  process.env.OPL_FLEET_INSTANCE_POINTER = pointer;
+  process.env.OPL_FLOW_INSTANCE_POINTER = pointer;
+  process.env.OPL_FLEET_ROUTES_PATH = routes;
+  process.env.OPL_COMPANION_CONFIG_PATH = config;
+  process.env.OPL_BRIDGE_STATE_DIR = path.join(root, 'bridge');
+
+  const marker = `promote-marker-${Date.now()}`;
+  let promotedJobId: string | undefined;
+  t.after(async () => {
+    if (promotedJobId) {
+      await executeRemoteComputeTool('remote_job_kill', { host: 'self-node', job_id: promotedJobId }).catch(() => {});
+    }
+    for (const pane of matrixBus.getSnapshotPanes()) {
+      if (pane.commandSummary.includes(marker)) {
+        matrixBus.removePane(pane.paneId);
+      }
+    }
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const events: MatrixEventEnvelope[] = [];
+  const unsub = matrixBus.subscribe((ev) => events.push(ev));
+  try {
+    const res = (await executeRemoteComputeTool('remote_exec', {
+      host: 'self-node',
+      command: `echo ${marker}; sleep 4`,
+      auto_promote_to_job: true,
+      promote_after_sec: 1,
+      acquire_lease: false,
+    })) as { status?: string; promoted_to_job?: boolean; job_id?: string };
+
+    assert.equal(res.status, 'promoted_to_job');
+    assert.equal(res.promoted_to_job, true);
+    assert.ok(res.job_id);
+    promotedJobId = res.job_id;
+
+    const matchingPanes = matrixBus.getSnapshotPanes().filter((p) => p.commandSummary.includes(marker));
+    assert.equal(matchingPanes.length, 1);
+    assert.equal(matchingPanes[0]?.paneId, `rc-job-${res.job_id}`);
+    assert.equal(matchingPanes[0]?.status, 'running');
+    assert.equal(
+      events.some((e) => e.type === 'pane_remove' && e.paneId.startsWith('rc-exec-')),
+      true,
+      'Temporary rc-exec pane must be removed directly rather than marked completed',
+    );
+    assert.equal(
+      matchingPanes.some((p) => p.status === 'completed'),
+      false,
+    );
+  } finally {
+    unsub();
+  }
+});

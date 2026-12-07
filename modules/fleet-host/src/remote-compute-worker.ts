@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import re
+import selectors
 import shutil
 import signal
 import stat
@@ -105,6 +106,8 @@ def exit_status(code):
     return 128 - code if code < 0 else code
 
 def working_directory(options):
+    if options.get('_resolved_cwd'):
+        return options['_resolved_cwd']
     roots = options.get('roots')
     return checked_path(options.get('cwd') or (roots[0] if roots else '.'), roots)
 
@@ -136,7 +139,7 @@ def _child_rusage():
     except Exception:
         return (0.0, 0.0, 0)
 
-def _compute_metrics(exec_t0, ru_before, setup_ms=0):
+def _compute_metrics(exec_t0, ru_before, setup_ms=0, worker_timed_out=False, timeout_reason=None):
     exec_ms = max(0, int(round((time.monotonic() - exec_t0) * 1000)))
     u0, s0, _ = ru_before
     u1, s1, maxrss = _child_rusage()
@@ -156,12 +159,40 @@ def _compute_metrics(exec_t0, ru_before, setup_ms=0):
         'cpu_user_ms': cpu_user_ms,
         'cpu_sys_ms': cpu_sys_ms,
         'load_1m': load_1m,
+        'worker_timed_out': bool(worker_timed_out),
     }
+    if timeout_reason:
+        out['timeout_reason'] = str(timeout_reason)
     if setup_ms > 0:
         out['setup_ms'] = int(setup_ms)
     return out
 
-def exec_command(options):
+def _grace_for_timeout(timeout_sec):
+    try:
+        t = float(timeout_sec)
+    except Exception:
+        t = 10.0
+    return min(2.0, max(0.5, t * 0.5))
+
+def _terminate_process_group(proc, grace_sec=2.0):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + max(0.1, float(grace_sec))
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.04)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+
+def _prepare_exec_target(options):
     runtime = options.get('runtime') or 'wsl'
     roots = options.get('roots')
     if runtime == 'windows' and options.get('cwd') is None and roots is None and os.path.isdir('/mnt/c'):
@@ -180,8 +211,7 @@ def exec_command(options):
             )
         )
         if not ps_bin:
-            print('WSLInterop 未就绪或找不到 Windows PowerShell (powershell.exe)。', file=sys.stderr)
-            return 127
+            return None, cwd, env, 'WSLInterop 未就绪或找不到 Windows PowerShell (powershell.exe)。'
         exec_argv = [
             ps_bin,
             '-NoLogo',
@@ -193,30 +223,153 @@ def exec_command(options):
         ]
     else:
         exec_argv = options['argv']
+    return exec_argv, cwd, env, None
+
+def exec_command(options):
+    exec_argv, cwd, env, prep_err = _prepare_exec_target(options)
+    if prep_err:
+        print(prep_err, file=sys.stderr)
+        return 127
     emit_metrics = bool(options.get('emit_metrics'))
+    wall_timeout = float(options['timeout'])
+    raw_idle = options.get('idle_timeout')
+    idle_timeout = float(raw_idle) if raw_idle is not None and float(raw_idle) > 0 else None
+    grace_sec = _grace_for_timeout(idle_timeout if idle_timeout is not None else wall_timeout)
+
     exec_t0 = time.monotonic()
     ru_before = _child_rusage()
     try:
-        proc = subprocess.Popen(exec_argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+        proc = subprocess.Popen(
+            exec_argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        )
     except FileNotFoundError:
         print('找不到远端命令或工作目录。', file=sys.stderr)
         return 127
     except PermissionError:
         print('远端命令或工作目录权限不足。', file=sys.stderr)
         return 126
+
+    worker_timed_out = False
+    timeout_reason = None
+    last_activity = exec_t0
+    wall_deadline = exec_t0 + wall_timeout
+
+    sel = selectors.DefaultSelector()
+    if proc.stdout is not None:
+        sel.register(proc.stdout, selectors.EVENT_READ, 'out')
+    if proc.stderr is not None:
+        sel.register(proc.stderr, selectors.EVENT_READ, 'err')
+
+    def _drain_available(wait_sec=0.0):
+        nonlocal last_activity
+        while sel.get_map():
+            ready = sel.select(timeout=wait_sec)
+            if not ready:
+                break
+            for key, _ in ready:
+                try:
+                    chunk = os.read(key.fileobj.fileno(), 16384)
+                except OSError:
+                    chunk = b''
+                if not chunk:
+                    try:
+                        sel.unregister(key.fileobj)
+                    except Exception:
+                        pass
+                else:
+                    last_activity = time.monotonic()
+                    target_buf = sys.stdout.buffer if key.data == 'out' else sys.stderr.buffer
+                    target_buf.write(chunk)
+                    target_buf.flush()
+            wait_sec = 0.0
+
     try:
-        code = exit_status(proc.wait(timeout=options['timeout']))
-    except subprocess.TimeoutExpired:
+        while sel.get_map():
+            if proc.poll() is not None:
+                _drain_available(0.03)
+                break
+            now = time.monotonic()
+            if now >= wall_deadline:
+                worker_timed_out = True
+                timeout_reason = 'exec_timeout'
+                _terminate_process_group(proc, grace_sec)
+                _drain_available(0.02)
+                break
+            if idle_timeout is not None and now >= last_activity + idle_timeout:
+                worker_timed_out = True
+                timeout_reason = 'idle_timeout'
+                _terminate_process_group(proc, grace_sec)
+                _drain_available(0.02)
+                break
+            next_due = wall_deadline if idle_timeout is None else min(wall_deadline, last_activity + idle_timeout)
+            events = sel.select(timeout=max(0.005, min(0.1, next_due - now)))
+            for key, _ in events:
+                try:
+                    chunk = os.read(key.fileobj.fileno(), 16384)
+                except OSError:
+                    chunk = b''
+                if not chunk:
+                    try:
+                        sel.unregister(key.fileobj)
+                    except Exception:
+                        pass
+                else:
+                    last_activity = time.monotonic()
+                    target_buf = sys.stdout.buffer if key.data == 'out' else sys.stderr.buffer
+                    target_buf.write(chunk)
+                    target_buf.flush()
+        if not worker_timed_out and proc.poll() is None:
+            remaining = max(0.0, wall_deadline - time.monotonic())
+            if idle_timeout is None:
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    worker_timed_out = True
+                    timeout_reason = 'exec_timeout'
+                    _terminate_process_group(proc, grace_sec)
+            else:
+                while proc.poll() is None:
+                    now = time.monotonic()
+                    if now >= wall_deadline:
+                        worker_timed_out = True
+                        timeout_reason = 'exec_timeout'
+                        _terminate_process_group(proc, grace_sec)
+                        break
+                    if now >= last_activity + idle_timeout:
+                        worker_timed_out = True
+                        timeout_reason = 'idle_timeout'
+                        _terminate_process_group(proc, grace_sec)
+                        break
+                    time.sleep(0.05)
+    finally:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+            sel.close()
+        except Exception:
             pass
-        proc.wait()
-        print('远端命令已超时。', file=sys.stderr)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
+    if worker_timed_out:
+        msg = '远端命令因长时间无输出已静默超时。' if timeout_reason == 'idle_timeout' else '远端命令已超时。'
+        print(msg, file=sys.stderr)
         code = 124
+    else:
+        rc = proc.returncode if proc.returncode is not None else proc.wait()
+        code = exit_status(rc)
+
     if emit_metrics:
         try:
-            sys.stderr.write('\n__OPL_METRICS__:' + json.dumps(_compute_metrics(exec_t0, ru_before), ensure_ascii=True) + '\n')
+            metrics_payload = _compute_metrics(
+                exec_t0, ru_before,
+                worker_timed_out=worker_timed_out,
+                timeout_reason=timeout_reason,
+            )
+            sys.stderr.write('\n__OPL_METRICS__:' + json.dumps(metrics_payload, ensure_ascii=True) + '\n')
             sys.stderr.flush()
         except Exception:
             pass
@@ -243,11 +396,24 @@ def number_file(path):
     except FileNotFoundError:
         return None
 
+def text_file(path):
+    try:
+        val = path.read_text(encoding='utf-8').strip()
+        return val or None
+    except OSError:
+        return None
+
+def _terminal_job_dict(directory, pid, code):
+    reason = text_file(directory / 'timeout_reason')
+    if reason:
+        return dict(pid=pid, status='timed_out', timed_out=True, timeout_reason=reason, exit_code=code)
+    return dict(pid=pid, status='completed' if code == 0 else 'failed', exit_code=code)
+
 def job_state(directory):
     pid = number_file(directory / 'pid')
     code = number_file(directory / 'exit_code')
     if code is not None:
-        return dict(pid=pid, status='completed' if code == 0 else 'failed', exit_code=code)
+        return _terminal_job_dict(directory, pid, code)
     with (directory / 'running').open('rb') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -255,7 +421,9 @@ def job_state(directory):
             return dict(pid=pid, status='running', exit_code=None)
         # The worker may have completed between the first read and acquiring the lock.
         code = number_file(directory / 'exit_code')
-    return dict(pid=pid, status='completed' if code == 0 else 'failed', exit_code=code)
+    if code is None:
+        return dict(pid=pid, status='failed', exit_code=1)
+    return _terminal_job_dict(directory, pid, code)
 
 def log_bytes(file, max_bytes, offset, running):
     try:
@@ -278,7 +446,9 @@ def log_bytes(file, max_bytes, offset, running):
         remainder = 0
     return text, start + len(data) - remainder
 
-def write_terminal_exit(directory, code):
+def write_terminal_exit(directory, code, timeout_reason=None):
+    if timeout_reason:
+        atomic_text(directory / 'timeout_reason', timeout_reason)
     atomic_text(directory / 'finished_at', datetime.datetime.now(datetime.timezone.utc).isoformat())
     atomic_text(directory / 'exit_code', code)
 
@@ -336,12 +506,12 @@ def claim_terminal_event(directory, state):
         'summary': meta.get('summary'),
         'cwd': meta.get('cwd'),
         'lease': meta.get('lease'),
+        'timeout_reason': state.get('timeout_reason'),
         'metrics': metrics if isinstance(metrics, dict) else {},
     }
 
 def job_worker(directory, options, lock_fd):
-    # The detached Python process owns the session and runs the login shell in its group.
-    # Cancellation is consumed by that owner. A recycled PID cannot receive a signal.
+    # The detached Python supervisor owns the 'running' flock while the child command runs in its own process group.
     with os.fdopen(lock_fd, 'rb'):
         def ignore_term(_sig, _frame):
             pass
@@ -350,18 +520,61 @@ def job_worker(directory, options, lock_fd):
         atomic_text(directory / 'pid', os.getpid())
         t0 = time.monotonic()
         ru_before = _child_rusage()
+        raw_timeout = options.get('timeout')
+        wall_timeout = float(raw_timeout) if raw_timeout is not None and float(raw_timeout) > 0 else None
+        raw_idle = options.get('idle_timeout')
+        idle_timeout = float(raw_idle) if raw_idle is not None and float(raw_idle) > 0 else None
+        wall_deadline = (t0 + wall_timeout) if wall_timeout is not None else None
+        last_activity = t0
+        prev_bytes = 0
+
         try:
             with (directory / 'stdout.log').open('wb') as out, (directory / 'stderr.log').open('wb') as err:
-                proc = subprocess.Popen(options['argv'], cwd=options['cwd'], env=worker_env(), stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+                proc = subprocess.Popen(
+                    options['argv'], cwd=options['cwd'], env=worker_env(),
+                    stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True,
+                )
                 while proc.poll() is None:
+                    now = time.monotonic()
+                    try:
+                        cur_bytes = os.fstat(out.fileno()).st_size + os.fstat(err.fileno()).st_size
+                    except OSError:
+                        cur_bytes = prev_bytes
+                    if cur_bytes > prev_bytes:
+                        prev_bytes = cur_bytes
+                        last_activity = now
+
                     if (directory / 'cancel').exists():
-                        os.killpg(os.getpgrp(), signal.SIGTERM)
-                        time.sleep(1)
-                        code = proc.poll()
+                        _terminate_process_group(proc, 2.0)
+                        rc = proc.returncode
                         atomic_text(directory / 'metrics.json', json.dumps(_compute_metrics(t0, ru_before)))
-                        write_terminal_exit(directory, 137 if code is None else exit_status(code))
-                        os.killpg(os.getpgrp(), signal.SIGKILL)
-                    time.sleep(0.1)
+                        write_terminal_exit(directory, 137 if rc is None or rc == 0 else exit_status(rc))
+                        return
+
+                    timed_reason = None
+                    if wall_deadline is not None and now >= wall_deadline:
+                        timed_reason = 'exec_timeout'
+                    elif idle_timeout is not None and now >= last_activity + idle_timeout:
+                        timed_reason = 'idle_timeout'
+
+                    if timed_reason is not None:
+                        grace = _grace_for_timeout(idle_timeout if timed_reason == 'idle_timeout' else wall_timeout)
+                        _terminate_process_group(proc, grace)
+                        msg = b'\n\xe8\xbf\x9c\xe7\xab\xaf\xe5\x91\xbd\xe4\xbb\xa4\xe5\x9b\xa0\xe9\x95\xbf\xe6\x97\xb6\xe9\x97\xb4\xe6\x97\xa0\xe8\xbe\x93\xe5\x87\xba\xe5\xb7\xb2\xe9\x9d\x99\xe9\xbb\x98\xe8\xb6\x85\xe6\x97\xb6\xe3\x80\x82\n' if timed_reason == 'idle_timeout' else b'\n\xe8\xbf\x9c\xe7\xab\xaf\xe5\x91\xbd\xe4\xbb\xa4\xe5\xb7\xb2\xe8\xb6\x85\xe6\x97\xb6\xe3\x80\x82\n'
+                        try:
+                            err.write(msg)
+                            err.flush()
+                        except OSError:
+                            pass
+                        atomic_text(
+                            directory / 'metrics.json',
+                            json.dumps(_compute_metrics(t0, ru_before, worker_timed_out=True, timeout_reason=timed_reason)),
+                        )
+                        write_terminal_exit(directory, 124, timeout_reason=timed_reason)
+                        return
+
+                    time.sleep(0.08)
+
                 atomic_text(directory / 'metrics.json', json.dumps(_compute_metrics(t0, ru_before)))
                 write_terminal_exit(directory, exit_status(proc.returncode))
         except OSError:
@@ -417,6 +630,10 @@ def job_tool(action, options, source):
             meta['lease'] = options['lease']
         if options.get('worktree_cleanup') is not None:
             meta['worktree_cleanup'] = options['worktree_cleanup']
+        if options.get('timeout') is not None:
+            meta['timeout'] = options['timeout']
+        if options.get('idle_timeout') is not None:
+            meta['idle_timeout'] = options['idle_timeout']
         atomic_text(directory / 'meta.json', json.dumps(meta, ensure_ascii=True))
         with (directory / 'running').open('x+b') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -465,9 +682,9 @@ def job_tool(action, options, source):
     if action == 'kill':
         if state['status'] == 'running':
             atomic_text(directory / 'cancel', '')
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + 4
             while state['status'] == 'running' and time.monotonic() < deadline:
-                time.sleep(0.1)
+                time.sleep(0.08)
                 state = job_state(directory)
         res = dict(job_id=directory.name, **state)
         event = claim_terminal_event(directory, state)
@@ -500,12 +717,102 @@ def read_capped(handle, max_bytes):
     chunk = data[:max_bytes]
     return chunk.decode('utf-8', errors='replace'), truncated
 
+def read_file_capped(path, max_bytes):
+    try:
+        with path.open('rb') as handle:
+            data = handle.read(max_bytes + 1)
+    except OSError:
+        return '', False
+    truncated = len(data) > max_bytes
+    return data[:max_bytes].decode('utf-8', errors='replace'), truncated
+
 def _emit_live_stderr(chunk_text):
     if not chunk_text:
         return
     for ln in chunk_text.splitlines(True):
         sys.stderr.write('__OPL_LIVE__:' + ln if ln.endswith('\n') else ('__OPL_LIVE__:' + ln + '\n'))
     sys.stderr.flush()
+
+def exec_or_promote(options, source):
+    exec_argv, cwd, _env, prep_err = _prepare_exec_target(options)
+    if prep_err:
+        return {
+            'promoted': False,
+            'exit_code': 127,
+            'timed_out': False,
+            'timeout_reason': None,
+            'stdout': '',
+            'stderr': prep_err + '\n',
+            'stdout_truncated': False,
+            'stderr_truncated': False,
+            'metrics': {'exec_ms': 0, 'worker_timed_out': False},
+        }
+    max_bytes = int(options.get('max_output_bytes') or 32768)
+    promote_after = float(options.get('promote_after') or 30.0)
+    stream_live = bool(options.get('stream_live'))
+    job_opts = {
+        'id': options['id'],
+        'argv': exec_argv,
+        '_resolved_cwd': cwd,
+        'roots': options.get('roots'),
+        'started_at': options.get('started_at'),
+        'summary': options.get('summary'),
+        'lease': options.get('lease'),
+    }
+    if options.get('job_timeout') is not None:
+        job_opts['timeout'] = options['job_timeout']
+    if options.get('idle_timeout') is not None:
+        job_opts['idle_timeout'] = options['idle_timeout']
+
+    started = job_tool('start', job_opts, source)
+    directory = job_root() / started['job_id']
+    out_offset = 0
+    err_offset = 0
+    deadline = time.monotonic() + promote_after
+
+    while True:
+        state = job_state(directory)
+        running = state['status'] == 'running'
+        if stream_live:
+            out_chunk, out_offset = log_bytes(directory / 'stdout.log', 16384, out_offset, running)
+            if out_chunk:
+                _emit_live_stderr(out_chunk)
+            err_chunk, err_offset = log_bytes(directory / 'stderr.log', 16384, err_offset, running)
+            if err_chunk:
+                _emit_live_stderr(err_chunk)
+        if not running:
+            stdout_text, stdout_trunc = read_file_capped(directory / 'stdout.log', max_bytes)
+            stderr_text, stderr_trunc = read_file_capped(directory / 'stderr.log', max_bytes)
+            metrics = {}
+            try:
+                metrics = json.loads((directory / 'metrics.json').read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                metrics = {}
+            shutil.rmtree(directory, ignore_errors=True)
+            return {
+                'promoted': False,
+                'exit_code': state['exit_code'],
+                'timed_out': state['status'] == 'timed_out',
+                'timeout_reason': state.get('timeout_reason'),
+                'stdout': stdout_text,
+                'stderr': stderr_text,
+                'stdout_truncated': stdout_trunc,
+                'stderr_truncated': stderr_trunc,
+                'metrics': metrics if isinstance(metrics, dict) else {},
+            }
+        if time.monotonic() >= deadline:
+            stdout_so_far, next_offset = log_bytes(directory / 'stdout.log', max_bytes, 0, True)
+            stderr_so_far, _ = log_bytes(directory / 'stderr.log', max_bytes, None, True)
+            return {
+                'promoted': True,
+                'job_id': directory.name,
+                'pid': state['pid'],
+                'status': 'running',
+                'stdout': stdout_so_far,
+                'stderr': stderr_so_far,
+                'next_offset': next_offset,
+            }
+        time.sleep(0.05)
 
 def repo_run(options, source):
     setup_t0 = time.monotonic()
@@ -572,6 +879,10 @@ def repo_run(options, source):
                     'worktree_path': wt_path,
                 },
             }
+            if options.get('job_timeout') is not None:
+                job_opts['timeout'] = options['job_timeout']
+            if options.get('idle_timeout') is not None:
+                job_opts['idle_timeout'] = options['idle_timeout']
             res = job_tool('start', job_opts, source)
             return dict(res, commit=commit, worktree_path=wt_path, worktree_cleaned=False, setup_ms=setup_ms)
         except Exception:
@@ -581,11 +892,15 @@ def repo_run(options, source):
             raise
     max_bytes = int(options.get('max_output_bytes') or 32768)
     timed_out = False
+    timeout_reason = None
     code = 0
     stdout_text = ''
     stderr_text = ''
     stdout_trunc = False
     stderr_trunc = False
+    wall_timeout = float(options['timeout'])
+    raw_idle = options.get('idle_timeout')
+    idle_timeout = float(raw_idle) if raw_idle is not None and float(raw_idle) > 0 else None
     exec_t0 = time.monotonic()
     ru_before = _child_rusage()
     try:
@@ -602,17 +917,32 @@ def repo_run(options, source):
             else:
                 out_pos = 0
                 err_pos = 0
-                deadline = exec_t0 + float(options['timeout'])
+                prev_size = 0
+                last_activity = exec_t0
+                deadline = exec_t0 + wall_timeout
                 while proc.poll() is None:
-                    if time.monotonic() >= deadline:
+                    now = time.monotonic()
+                    try:
+                        cur_size = os.fstat(out_f.fileno()).st_size + os.fstat(err_f.fileno()).st_size
+                    except OSError:
+                        cur_size = prev_size
+                    if cur_size > prev_size:
+                        prev_size = cur_size
+                        last_activity = now
+
+                    if now >= deadline:
                         timed_out = True
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                        proc.wait()
+                        timeout_reason = 'exec_timeout'
+                    elif idle_timeout is not None and now >= last_activity + idle_timeout:
+                        timed_out = True
+                        timeout_reason = 'idle_timeout'
+
+                    if timed_out:
+                        grace = _grace_for_timeout(idle_timeout if timeout_reason == 'idle_timeout' else wall_timeout)
+                        _terminate_process_group(proc, grace)
                         code = 124
                         break
+
                     if stream_live:
                         with open(out_f.fileno(), 'rb', closefd=False) as ro:
                             ro.seek(out_pos)
@@ -647,13 +977,17 @@ def repo_run(options, source):
             run_git(base_repo, ['worktree', 'remove', '--force', wt_path], env, timeout=30)
             shutil.rmtree(wt_path, ignore_errors=True)
             run_git(base_repo, ['worktree', 'prune'], env, timeout=15)
-    metrics = _compute_metrics(exec_t0, ru_before, setup_ms=setup_ms)
+    metrics = _compute_metrics(
+        exec_t0, ru_before, setup_ms=setup_ms,
+        worker_timed_out=timed_out, timeout_reason=timeout_reason,
+    )
     return {
         'commit': commit,
         'worktree_path': wt_path,
         'worktree_cleaned': not os.path.exists(wt_path),
         'exit_code': code,
         'timed_out': timed_out,
+        **({'timeout_reason': timeout_reason} if timeout_reason else {}),
         'stdout': stdout_text,
         'stderr': stderr_text,
         'stdout_truncated': stdout_trunc,
@@ -665,6 +999,9 @@ def main():
     action, options = sys.argv[1], json.loads(sys.argv[2])
     if action == 'exec':
         return exec_command(options)
+    if action == 'exec_or_promote':
+        print(json.dumps(exec_or_promote(options, sys.argv[3] if len(sys.argv) > 3 else None), ensure_ascii=True))
+        return 0
     if action in ('read', 'write'):
         file_tool(action, options)
     elif action == 'worker':

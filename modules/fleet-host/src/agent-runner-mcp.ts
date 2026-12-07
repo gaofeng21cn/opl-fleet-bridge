@@ -593,6 +593,20 @@ async function handleRequest(msg: JsonRpcRequest): Promise<void> {
         sendResult(id, {});
         break;
       case 'tools/list': {
+        const daemonMode = (process.env.OPL_DAEMON_MODE || 'auto').toLowerCase();
+        if (daemonMode !== 'off') {
+          const daemonTools = await requestDaemon(
+            { action: 'list_tools', profile: 'runner' },
+            { timeoutMs: 3000, connectRetryMs: 1500 },
+          ).catch(() => null);
+          if (daemonTools && !daemonTools.unavailable && daemonTools.response.ok) {
+            const payload = daemonTools.response.result as { tools?: unknown[] } | undefined;
+            if (Array.isArray(payload?.tools)) {
+              sendResult(id, { tools: payload.tools });
+              break;
+            }
+          }
+        }
         const backendIds = await resolveDynamicBackendIds();
         sendResult(id, { tools: buildRunnerTools(backendIds) });
         break;

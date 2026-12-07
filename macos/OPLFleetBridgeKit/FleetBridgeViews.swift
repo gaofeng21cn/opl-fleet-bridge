@@ -2803,6 +2803,7 @@ public struct FleetDispatchTabView: View {
         @Published var isInactiveNodesExpanded = false
         @Published var isDispatchesExpanded = true
         @Published var showProbeDispatches = false
+        @Published var expandedDispatchIds: Set<String> = []
         @Published var editingNodeID: String?
         @Published var displayName = ""
         @Published var nodeID = ""
@@ -3715,6 +3716,8 @@ public struct FleetDispatchTabView: View {
         let isDark = colorScheme == .dark
         let isRunning = item.status == .started
         let isProblem = item.status == .failed || item.status == .timedOut
+        let canExpandDiagnostic = item.hasDiagnosticDetails
+        let isDiagnosticExpanded = canExpandDiagnostic && ui.expandedDispatchIds.contains(item.runId)
         let highlightBarColor: Color? = isRunning
             ? (isDark ? .cyan : .blue)
             : (item.status == .failed ? .red : (item.status == .timedOut ? .orange : nil))
@@ -3784,9 +3787,18 @@ public struct FleetDispatchTabView: View {
                             .background(Color.orange.opacity(0.14), in: Capsule())
                     }
 
+                    if item.promotedJobId != nil {
+                        Text("转后台")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.teal)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.teal.opacity(0.14), in: Capsule())
+                    }
+
                     Spacer(minLength: 4)
 
-                    dispatchStatusView(item)
+                    dispatchStatusView(item, isExpanded: isDiagnosticExpanded, canExpand: canExpandDiagnostic)
                 }
 
                 HStack(spacing: 6) {
@@ -3833,10 +3845,46 @@ public struct FleetDispatchTabView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+
+                if isDiagnosticExpanded {
+                    VStack(alignment: .leading, spacing: 3.5) {
+                        if let headline = item.diagnosticHeadline {
+                            Text(headline)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(item.status == .timedOut ? Color.orange : .secondary)
+                        }
+                        if let excerpt = item.cleanedFailureExcerpt {
+                            Text(excerpt)
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.primary.opacity(0.86))
+                                .lineLimit(3)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Color.primary.opacity(isDark ? 0.08 : 0.045),
+                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                )
+                        }
+                    }
+                    .padding(.top, 2)
+                }
             }
             .padding(.leading, highlightBarColor != nil ? 8 : 9)
             .padding(.trailing, 9)
             .padding(.vertical, 7)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard canExpandDiagnostic else { return }
+            withAnimation(.snappy(duration: 0.15)) {
+                if ui.expandedDispatchIds.contains(item.runId) {
+                    ui.expandedDispatchIds.remove(item.runId)
+                } else {
+                    ui.expandedDispatchIds.insert(item.runId)
+                }
+            }
         }
         .background(
             isRunning
@@ -3858,7 +3906,11 @@ public struct FleetDispatchTabView: View {
     }
 
     @ViewBuilder
-    private func dispatchStatusView(_ item: FleetBridgeDispatchItem) -> some View {
+    private func dispatchStatusView(
+        _ item: FleetBridgeDispatchItem,
+        isExpanded: Bool = false,
+        canExpand: Bool = false
+    ) -> some View {
         let isDark = colorScheme == .dark
         switch item.status {
         case .started:
@@ -3889,25 +3941,44 @@ public struct FleetDispatchTabView: View {
 
         case .failed:
             let label = item.exitCode.map { "失败 (\($0))" } ?? "失败"
-            Text(label)
-                .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                .foregroundStyle(.red)
-                .padding(.horizontal, 6.5)
-                .padding(.vertical, 1.5)
-                .background(Color.red.opacity(0.14), in: Capsule())
+            HStack(spacing: 3) {
+                Text(label)
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                if canExpand {
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                }
+            }
+            .foregroundStyle(.red)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 1.5)
+            .background(Color.red.opacity(0.14), in: Capsule())
 
         case .timedOut:
-            Text("超时")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.orange)
-                .padding(.horizontal, 6.5)
-                .padding(.vertical, 1.5)
-                .background(Color.orange.opacity(0.14), in: Capsule())
+            let tint: Color = item.inferredTimeoutReason == .channelTimeout ? .pink : .orange
+            HStack(spacing: 3) {
+                Text(item.compactTimeoutBadgeText)
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                if canExpand {
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                }
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 1.5)
+            .background(tint.opacity(0.14), in: Capsule())
 
         case .unknown:
-            Text("未知")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            HStack(spacing: 3) {
+                Text("未知")
+                    .font(.caption2)
+                if canExpand {
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 7.5, weight: .bold))
+                }
+            }
+            .foregroundStyle(.secondary)
         }
     }
 

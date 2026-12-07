@@ -63,10 +63,80 @@ switch_launch_agent() (
     fi
 )
 
+quit_bridge_and_wait() {
+    local pids=() pid elapsed=0
+    while IFS= read -r pid; do
+        [[ -n "$pid" ]] && pids+=("$pid")
+    done < <(/usr/bin/pgrep -f '^/Applications/OPL Fleet Bridge\.app/Contents/MacOS/OPLFleetBridge$' 2>/dev/null || true)
+    (( ${#pids[@]} > 0 )) || return 0
+
+    /usr/bin/osascript -e 'if application id "io.github.gaofeng21cn.opl-fleet-bridge" is running then tell application id "io.github.gaofeng21cn.opl-fleet-bridge" to quit' >/dev/null 2>&1 || true
+
+    local any_alive=0
+    while (( elapsed < 40 )); do
+        any_alive=0
+        for pid in "${pids[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                any_alive=1
+                break
+            fi
+        done
+        (( any_alive == 0 )) && return 0
+        /bin/sleep 0.2
+        elapsed=$((elapsed + 1))
+    done
+
+    for pid in "${pids[@]}"; do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    elapsed=0
+    while (( elapsed < 10 )); do
+        any_alive=0
+        for pid in "${pids[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                any_alive=1
+                break
+            fi
+        done
+        (( any_alive == 0 )) && return 0
+        /bin/sleep 0.2
+        elapsed=$((elapsed + 1))
+    done
+
+    for pid in "${pids[@]}"; do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+    /bin/sleep 0.3
+}
+
+launch_bridge_and_verify() {
+    local bridge_pattern='^/Applications/OPL Fleet Bridge\.app/Contents/MacOS/OPLFleetBridge$'
+    local elapsed=0
+    /usr/bin/open -g "$target" || return 1
+    while (( elapsed < 16 )); do
+        if /usr/bin/pgrep -f "$bridge_pattern" >/dev/null 2>&1; then
+            return 0
+        fi
+        /bin/sleep 0.25
+        elapsed=$((elapsed + 1))
+    done
+
+    /usr/bin/open -n -g "$target" || return 1
+    elapsed=0
+    while (( elapsed < 16 )); do
+        if /usr/bin/pgrep -f "$bridge_pattern" >/dev/null 2>&1; then
+            return 0
+        fi
+        /bin/sleep 0.25
+        elapsed=$((elapsed + 1))
+    done
+    return 1
+}
+
 finish_install() {
     switch_mcp_links
     switch_launch_agent
-    /usr/bin/open -g "$target"
+    launch_bridge_and_verify
 }
 
 verify "$source_app"
@@ -94,12 +164,12 @@ trap cleanup EXIT
 /usr/bin/ditto "$source_app" "$stage/bridge.app"
 verify "$stage/bridge.app"
 if [[ -e "$target" ]]; then
-    # Ask only the Bridge to quit. Host and its existing daemon retain custody.
-    /usr/bin/osascript -e 'if application id "io.github.gaofeng21cn.opl-fleet-bridge" is running then tell application id "io.github.gaofeng21cn.opl-fleet-bridge" to quit'
+    # Ask only the Bridge to quit and wait for it to exit so `open -g` cannot route to the dying instance.
+    quit_bridge_and_wait
     /bin/mv "$target" "$backup"
 fi
 /bin/mv "$stage/bridge.app" "$target"
-if ! /usr/bin/open -g "$target"; then
+if ! launch_bridge_and_verify; then
     /bin/mv "$target" "$stage/bridge.app"
     exit 1
 fi
