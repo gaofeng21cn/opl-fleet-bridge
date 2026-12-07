@@ -252,9 +252,6 @@ final class CatalogStore: ObservableObject {
     }
 
     private static var packagedHelperURL: URL {
-        Bundle.main.bundleURL
-            .appendingPathComponent("Contents", isDirectory: true)
-            .appendingPathComponent("Helpers", isDirectory: true)
-            .appendingPathComponent("CodexModelSync")
+        LaunchAgentInstaller.packagedHelperURL(in: Bundle.main.bundleURL)
     }
 }

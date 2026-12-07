@@ -83,6 +83,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             self.reconcile(self.bus.readPreferences())
         }
         retireLegacyPanels()
+        repairLegacyCodexSyncService()
         tick()
         if let pendingURLTab {
             openTab(pendingURLTab)
@@ -147,6 +148,59 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             helperErrors[.fleetLink] = "旧版远控服务切换失败 · \(error.localizedDescription)"
             retryAfter[.fleetLink] = Date().addingTimeInterval(10)
             return false
+        }
+    }
+
+    private func repairLegacyCodexSyncService() {
+        guard Bundle.main.bundleURL.path == "/Applications/OPL Fleet Bridge.app" else { return }
+        let helperURL = contents.appendingPathComponent("Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync")
+        guard FileManager.default.isExecutableFile(atPath: helperURL.path) else { return }
+        let uid = getuid()
+        DispatchQueue.global(qos: .utility).async {
+            let fm = FileManager.default
+            let plistURL = fm.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/LaunchAgents/com.onepersonlab.codex-model-manager.sync.plist")
+            guard fm.fileExists(atPath: plistURL.path),
+                  let data = try? Data(contentsOf: plistURL),
+                  var plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                  var programArgs = plist["ProgramArguments"] as? [String],
+                  let recordedPath = programArgs.first,
+                  !recordedPath.isEmpty,
+                  recordedPath != helperURL.path,
+                  !fm.isExecutableFile(atPath: recordedPath)
+            else { return }
+
+            programArgs[0] = helperURL.path
+            plist["ProgramArguments"] = programArgs
+            do {
+                let updated = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                let target = "gui/\(uid)"
+                let bootout = Process()
+                bootout.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                bootout.arguments = ["bootout", target, plistURL.path]
+                bootout.standardOutput = FileHandle.nullDevice
+                bootout.standardError = FileHandle.nullDevice
+                try? bootout.run()
+                bootout.waitUntilExit()
+
+                try updated.write(to: plistURL, options: .atomic)
+
+                let bootstrap = Process()
+                bootstrap.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                bootstrap.arguments = ["bootstrap", target, plistURL.path]
+                bootstrap.standardOutput = FileHandle.nullDevice
+                let errPipe = Pipe()
+                bootstrap.standardError = errPipe
+                try bootstrap.run()
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                bootstrap.waitUntilExit()
+                if bootstrap.terminationStatus != 0 {
+                    let detail = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    NSLog("Fleet Bridge codex sync plist repair bootstrap failed (%d): %@", bootstrap.terminationStatus, detail)
+                }
+            } catch {
+                NSLog("Fleet Bridge codex sync plist repair failed: %@", error.localizedDescription)
+            }
         }
     }
 
