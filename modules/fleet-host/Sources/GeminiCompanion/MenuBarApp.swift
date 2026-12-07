@@ -130,7 +130,13 @@ struct DaemonBridgeNotificationDTO: Decodable, Sendable {
     let created_at: String
 }
 
+struct DaemonFlowAttentionDTO: Decodable, Sendable {
+    let needs_action_count: Int?
+    let blocked_count: Int?
+}
+
 struct DaemonFleetBridgeDTO: Decodable, Sendable {
+    let flow_attention: DaemonFlowAttentionDTO?
     let remote_running_jobs: Int?
     let nodes: [DaemonBridgeNodeDTO]?
     let recent_dispatches: [DaemonBridgeDispatchDTO]?
@@ -345,6 +351,14 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                 return RuntimeLocation(path: bundledCompanion, source: .bundled)
             }
         }
+        let executable = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
+        if executable.deletingLastPathComponent().lastPathComponent == "Helpers" {
+            let companion = executable.deletingLastPathComponent().deletingLastPathComponent()
+                .appendingPathComponent("Resources/companion").path
+            if fm.fileExists(atPath: "\(companion)/src/agent-daemon.ts") {
+                return RuntimeLocation(path: companion, source: .bundled)
+            }
+        }
         if let plistRepo = Bundle.main.object(forInfoDictionaryKey: "OPLCompanionRepoDir") as? String,
            !plistRepo.isEmpty,
            fm.fileExists(atPath: "\(plistRepo)/src/agent-daemon.ts") {
@@ -365,6 +379,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         if EmbeddedLifecycle.enabled {
             signalSource = EmbeddedLifecycle.terminateApplicationOnSignal()
             autoApprover.onStateChange = { [weak self] in self?.refreshAutoApproverState() }
+            ensureSpaceFreeMcpSymlinks()
             autoApprover.start()
             refreshAutoApproverState()
             ensureHostedDaemonRunning()
@@ -832,6 +847,11 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let env = ProcessInfo.processInfo.environment
         let home = NSHomeDirectory()
         var candidates = [env["OPL_FLEET_BRIDGE_NODE_BIN"]].compactMap { $0 }
+        if let executable = Bundle.main.executableURL,
+           executable.deletingLastPathComponent().lastPathComponent == "Helpers" {
+            candidates.insert(executable.deletingLastPathComponent().appendingPathComponent("node").path, at: 0)
+        }
+        candidates += FleetBridgeRuntime.managedNodePaths(home: home)
         if let explicit = env["NODE_BIN"], !explicit.isEmpty {
             candidates.append(explicit)
         }
@@ -1172,19 +1192,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     }
 
     nonisolated private static func isJobActivelyRunning(_ job: JobMeta) -> Bool {
-        guard job.status == "running" else { return false }
-        if let pid = job.pid, pid > 0 {
-            return isPidAlive(pid)
-        }
-        // When codex_app_server is binding a turn before pid is persisted, allow a brief 45s startup grace window
-        if let started = job.started_at {
-            let f1 = ISO8601DateFormatter()
-            f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let d = f1.date(from: started) ?? ISO8601DateFormatter().date(from: started) {
-                return Date().timeIntervalSince(d) <= 45.0
-            }
-        }
-        return false
+        FleetBridgeRuntime.isJobActivelyRunning(status: job.status, pid: job.pid.flatMap(Int32.init(exactly:)),
+                                              startedAt: job.started_at)
     }
 
     nonisolated private static func loadRecentJobs(stateDir: String, limit: Int = 12) -> (running: Int, recent: [JobMeta]) {
@@ -1232,7 +1241,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         )
     }
 
-    private func buildHostSlotPayload(from snapshot: StatusSnapshot) -> FleetHostSlotPayload {
+    func buildHostSlotPayload(from snapshot: StatusSnapshot) -> FleetHostSlotPayload {
         let dto = snapshot.fleetBridge
         let nodes: [FleetBridgeNodeItem] = (dto?.nodes ?? []).map { item in
             FleetBridgeNodeItem(
@@ -1337,6 +1346,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             remoteRunningJobs: dto?.remote_running_jobs ?? 0,
             nodes: nodes,
             recentDispatches: dispatches,
+            flowNeedsActionCount: dto?.flow_attention?.needs_action_count ?? 0,
+            flowBlockedCount: dto?.flow_attention?.blocked_count ?? 0,
             lastError: snapshot.lastError ?? warnFda
         )
     }
@@ -1657,8 +1668,16 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             if let existing = try? fm.destinationOfSymbolicLink(atPath: linkPath), existing == target {
                 continue
             }
-            try? fm.removeItem(atPath: linkPath)
-            try? fm.createSymbolicLink(atPath: linkPath, withDestinationPath: target)
+            let staged = "\(binDir)/.\(linkName).\(UUID().uuidString)"
+            do {
+                try fm.createSymbolicLink(atPath: staged, withDestinationPath: target)
+                if rename(staged, linkPath) != 0 {
+                    try? fm.removeItem(atPath: staged)
+                    NSLog("Fleet Host could not repair MCP link: %@", linkPath)
+                }
+            } catch {
+                NSLog("Fleet Host MCP link: %@", error.localizedDescription)
+            }
         }
     }
 

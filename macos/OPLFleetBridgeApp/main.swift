@@ -1,4 +1,6 @@
 import AppKit
+import ApplicationServices
+import ServiceManagement
 import Darwin
 import BridgePanels
 import OPLMacMenuBarKit
@@ -12,6 +14,13 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var state = FleetBridgeElection.evaluate(selfSlot: .bridge, slots: [:])
     @Published private(set) var pluginStatus: [FleetBridgePluginID: String] = [:]
     @Published private(set) var actionError: String?
+    @Published private(set) var actionMessage: String?
+    @Published private(set) var autoApproveEnabled = true
+    @Published private(set) var mcpPolicy = "unattended"
+    @Published private(set) var axTrusted = false
+    @Published private(set) var approvedCount = 0
+    @Published private(set) var launchAtLogin = false
+    @Published private(set) var provisioningMcp = false
     @Published var notificationsEnabled = FleetBridgeNotificationRouter.shared.notificationsEnabled
 
     private let popover = NSPopover()
@@ -29,6 +38,9 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     private var gatewayWindow: Process?
     private var identityWrite: Process?
     private var isQuitting = false
+    private var pendingDaemonRestart = false
+    private var restartingDaemonPIDs: (daemon: pid_t?, host: pid_t?)?
+    private var stoppingHelpers: [FleetBridgePluginID: pid_t] = [:]
     private let stateDir = ProcessInfo.processInfo.environment["OPL_BRIDGE_STATE_DIR"] ?? "/tmp/opl-gemini-companion"
     private let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
     private var resources: URL { contents.appendingPathComponent("Resources") }
@@ -38,23 +50,9 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         let bundled = contents.appendingPathComponent("Helpers/node")
         if fm.isExecutableFile(atPath: bundled.path) { return bundled }
 
-        let home = fm.homeDirectoryForCurrentUser
-        let managedPaths = [
-            "Library/Application Support/OPL/runtime/current/node/bin/node",
-            "Library/Application Support/opl-studio/runtime/current/node/bin/node",
-        ].map { home.appendingPathComponent($0).path }
-        let preferredPaths = [ProcessInfo.processInfo.environment["OPL_FLEET_BRIDGE_NODE_BIN"]]
-            .compactMap { $0 } + managedPaths
-        if let preferred = preferredPaths.first(where: { fm.isExecutableFile(atPath: $0) }) {
-            return URL(fileURLWithPath: preferred)
-        }
-
-        let toolchain = home.appendingPathComponent(".opl/toolchain", isDirectory: true)
-        let versions = (try? fm.contentsOfDirectory(atPath: toolchain.path)) ?? []
-        let installedPaths = versions.filter { $0.hasPrefix("node-v") }
-            .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
-            .map { toolchain.appendingPathComponent($0).appendingPathComponent("bin/node").path }
-        let candidates = installedPaths + ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
+        let managed = FleetBridgeRuntime.managedNodePaths(home: NSHomeDirectory())
+        let candidates = [ProcessInfo.processInfo.environment["OPL_FLEET_BRIDGE_NODE_BIN"]]
+            .compactMap { $0 } + managed + ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
         return candidates.first(where: { fm.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
     }
     private var gatewayExecutable: URL {
@@ -227,6 +225,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func tick() {
         publishHeartbeat()
+        refreshHostSettings()
         reconcile(bus.readPreferences())
         for command in bus.drainActions(for: .bridge) { send(command) }
         if !hasLegacyHost, state.enabledPlugins.contains(.fleetHost) {
@@ -239,30 +238,137 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             .filter { !$0.isTerminated && $0.executableURL?.lastPathComponent != "OPLFleetBridgeMigrator" }.isEmpty
     }
 
-    private func daemonIsAlive() -> Bool {
-        struct Metadata: Decodable { let pid: Int32 }
-        let url = URL(fileURLWithPath: stateDir).appendingPathComponent("daemon.json")
-        guard let data = try? Data(contentsOf: url),
-              let meta = try? JSONDecoder().decode(Metadata.self, from: data) else { return false }
-        return FleetBridgeBus.isProcessAlive(meta.pid)
+    private struct DaemonMetadata: Decodable {
+        let pid: Int32
+        let http_mcp_url: String?
     }
 
-    fileprivate func hasFullDiskAccess() -> Bool {
-        let fd = open("\(NSHomeDirectory())/Library/Application Support/com.apple.TCC/TCC.db", O_RDONLY)
-        guard fd >= 0 else { return false }
-        close(fd)
-        return true
+    private var daemonMetadata: DaemonMetadata? {
+        let url = URL(fileURLWithPath: stateDir).appendingPathComponent("daemon.json")
+        return (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(DaemonMetadata.self, from: $0) }
+    }
+
+    private func daemonIsAlive() -> Bool {
+        daemonMetadata.map { FleetBridgeBus.isProcessAlive($0.pid) } ?? false
+    }
+
+    fileprivate func hasFullDiskAccess() -> Bool { FleetBridgeRuntime.hasFullDiskAccess() }
+
+    private func daemonScript(pid: pid_t) -> String? {
+        guard let executable = FleetBridgeRuntime.executablePath(pid: pid),
+              URL(fileURLWithPath: executable).lastPathComponent == "node" else { return nil }
+        return FleetBridgeRuntime.arguments(pid: pid).dropFirst()
+            .first(where: { !$0.hasPrefix("-") })
+            .flatMap { $0.hasPrefix("/") && $0.hasSuffix("/agent-daemon.ts") ? $0 : nil }
+    }
+
+    private func helperPath(_ plugin: FleetBridgePluginID, pid: pid_t) -> String? {
+        guard let path = FleetBridgeRuntime.executablePath(pid: pid) else { return nil }
+        if let current = helpers[plugin], current.isRunning, current.processIdentifier == pid { return path }
+        switch plugin {
+        case .pulseFuel:
+            return path.hasSuffix("/Contents/Helpers/OPLPulseFuelPlugin") ? path : nil
+        case .fleetLink:
+            return path.hasSuffix("/Contents/Helpers/OPLFleetLinkPlugin") ? path : nil
+        case .fleetHost:
+            return path.hasSuffix("/Contents/Helpers/OPLFleetHostPlugin") ? path : nil
+        case .gateway:
+            guard path.hasSuffix("/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager"),
+                  FleetBridgeRuntime.arguments(pid: pid).contains("--bridge-worker") else { return nil }
+            return path
+        }
+    }
+
+    private func isOutdated(_ path: String) -> Bool {
+        FleetBridgeRuntime.isOutdatedUpgradePath(path, bundlePath: Bundle.main.bundleURL.path)
+    }
+
+    private func isOutdatedDaemon(pid: pid_t) -> Bool {
+        guard let script = daemonScript(pid: pid),
+              !script.hasPrefix(FleetBridgeRuntime.legacyHostPath) else { return false }
+        if isOutdated(script) { return true }
+        // After an atomic swap argv may retain the canonical path while the loaded Node binary moved.
+        return FleetBridgeRuntime.executablePath(pid: pid).map {
+            $0.hasSuffix("/Contents/Helpers/node") && isOutdated($0)
+        } ?? false
+    }
+
+    private func activeJobCount() -> Int {
+        struct Job: Decodable { let status: String; let pid: Int32?; let started_at: String? }
+        let jobs = URL(fileURLWithPath: stateDir).appendingPathComponent("jobs")
+        let files = (try? FileManager.default.contentsOfDirectory(at: jobs, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { file in
+            guard file.pathExtension == "json", let data = try? Data(contentsOf: file),
+                  let job = try? JSONDecoder().decode(Job.self, from: data) else { return false }
+            return FleetBridgeRuntime.isJobActivelyRunning(status: job.status, pid: job.pid, startedAt: job.started_at)
+        }.count
+    }
+
+    private func reconcileDaemonRestart(hostPid: pid_t?) -> String? {
+        if let stopping = restartingDaemonPIDs {
+            let daemonStopping = stopping.daemon.flatMap { daemonScript(pid: $0) } != nil
+            let hostStopping = stopping.host.flatMap { helperPath(.fleetHost, pid: $0) } != nil
+            guard !daemonStopping, !hostStopping else { return "正在重启宿主守护服务" }
+            restartingDaemonPIDs = nil
+            pendingDaemonRestart = false
+            retryAfter[.fleetHost] = nil
+            if helpers[.fleetHost]?.isRunning == false { helpers[.fleetHost] = nil }
+            start(.fleetHost)
+            actionMessage = nil
+            return "正在启动"
+        }
+        guard pendingDaemonRestart else { return nil }
+        guard activeJobCount() == 0 else { return "等待运行中任务完成后自动重启" }
+        let daemonPid = daemonMetadata?.pid
+        if let daemonPid, daemonScript(pid: daemonPid) != nil {
+            guard kill(daemonPid, SIGTERM) == 0 || errno == ESRCH else {
+                return "无法停止宿主守护服务"
+            }
+        }
+        if actionMessage != nil { actionMessage = "正在重启宿主守护服务" }
+        let oldHostPid = helpers[.fleetHost]?.processIdentifier ?? hostPid
+        stop(.fleetHost)
+        restartingDaemonPIDs = (daemonPid, oldHostPid)
+        return "正在重启宿主守护服务"
     }
 
     func reconcile(_ preferences: FleetBridgePreferences) {
-        let slots = bus.readActiveSlots()
+        var slots = bus.readActiveSlots()
         pendingLegacyExit = pendingLegacyExit.filter { FleetBridgeBus.isProcessAlive($0) }
         var summaries: [FleetBridgePluginID: String] = [:]
         let legacyHost = hasLegacyHost
         for plugin in FleetBridgePluginID.allCases {
             if !preferences.isPluginEnabled(plugin) {
                 stop(plugin)
+                if plugin == .fleetHost {
+                    pendingDaemonRestart = false
+                    restartingDaemonPIDs = nil
+                }
                 continue
+            }
+            if let pid = stoppingHelpers[plugin] {
+                if helperPath(plugin, pid: pid) != nil {
+                    summaries[plugin] = "正在等待旧版退出"
+                    continue
+                }
+                stoppingHelpers[plugin] = nil
+            }
+            let slotID = slot(for: plugin)
+            let activePid = slots[slotID]?.pid
+            let oldHelper = activePid.flatMap { helperPath(plugin, pid: $0) }.map(isOutdated) ?? false
+            if plugin == .fleetHost, !legacyHost {
+                if oldHelper || daemonMetadata.map({ isOutdatedDaemon(pid: $0.pid) }) == true {
+                    pendingDaemonRestart = true
+                }
+                if let summary = reconcileDaemonRestart(hostPid: activePid) {
+                    summaries[plugin] = summary
+                    continue
+                }
+            } else if helpers[plugin] == nil, oldHelper, let pid = activePid {
+                stop(plugin)
+                summaries[plugin] = "正在等待旧版退出"
+                slots.removeValue(forKey: slotID)
+                if helperPath(plugin, pid: pid) != nil { continue }
             }
             let managedHostPid = helpers[.fleetHost]?.processIdentifier
             if plugin == .fleetHost,
@@ -272,7 +378,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                    managedHostPid: managedHostPid
                )
             {
-                stop(.fleetHost)
+                if helpers[.fleetHost] != nil { stop(.fleetHost) }
                 helperErrors[.fleetHost] = nil
                 if slots[.host]?.host?.daemonAlive == true {
                     summaries[plugin] = hasFullDiskAccess() ? "正在复用运行中的守护进程" : "沿用现有守护进程的完全磁盘访问权限"
@@ -399,7 +505,15 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func stop(_ plugin: FleetBridgePluginID) {
-        if let process = helpers[plugin], process.isRunning { process.terminate() }
+        if let process = helpers[plugin] {
+            if process.isRunning { process.terminate() }
+            removeOwnedSlot(plugin, pid: process.processIdentifier)
+        } else if let pid = bus.readActiveSlots()[slot(for: plugin)]?.pid,
+                  helperPath(plugin, pid: pid) != nil,
+                  kill(pid, SIGTERM) == 0 || errno == ESRCH {
+            stoppingHelpers[plugin] = pid
+            removeOwnedSlot(plugin, pid: pid)
+        }
         if plugin == .gateway, let gatewayWindow, gatewayWindow.isRunning { gatewayWindow.terminate() }
         retryAfter[plugin] = nil
     }
@@ -423,6 +537,15 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     func send(_ command: FleetBridgeActionCommand) {
         actionError = nil
+        actionMessage = nil
+        switch command.action {
+        case "launch_agent_app": enablePlugin(.pulseFuel, tab: .fuel); return
+        case "launch_link_app": enablePlugin(.fleetLink, tab: .link); return
+        case "toggle_launch_at_login", "open_flow_dashboard":
+            handleHostAction(command)
+            return
+        default: break
+        }
         if command.action == "open_bridge_popover" {
             if let raw = command.arguments["tab"], let tab = FleetBridgeTab(rawValue: raw) {
                 openTab(tab)
@@ -453,20 +576,59 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         catch { actionError = error.localizedDescription }
     }
 
+    private func enablePlugin(_ plugin: FleetBridgePluginID, tab: FleetBridgeTab) {
+        var preferences = bus.readPreferences()
+        preferences.enabledPlugins.insert(plugin)
+        do {
+            try bus.writePreferences(preferences)
+            reconcile(preferences)
+            openTab(tab)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
     private func handleHostAction(_ command: FleetBridgeActionCommand) {
         switch command.action {
         case "open_matrix_wall":
             openMatrixViewport()
         case "restart_daemon":
-            stop(.fleetHost)
-            retryAfter[.fleetHost] = Date()
+            guard !hasLegacyHost else {
+                actionError = "当前由独立 OPL Fleet Host 管理守护服务"
+                return
+            }
+            pendingDaemonRestart = true
             reconcile(bus.readPreferences())
+            actionMessage = pluginStatus[.fleetHost]
         case "open_daemon_logs":
             let log = URL(fileURLWithPath: stateDir).appendingPathComponent("daemon.err.log")
             NSWorkspace.shared.open(FileManager.default.fileExists(atPath: log.path)
                 ? log : URL(fileURLWithPath: stateDir, isDirectory: true))
+        case "set_auto_approve":
+            switch (command.arguments["enabled"] ?? command.arguments["auto_approve_ui"])?.lowercased() {
+            case "true", "1", "on": updateMcpPolicy(["auto_approve_ui": true])
+            case "false", "0", "off": updateMcpPolicy(["auto_approve_ui": false])
+            default: break
+            }
+        case "prompt_accessibility", "open_accessibility_settings":
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+            _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+            openSettings("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
+            refreshHostSettings()
+        case "provision_mcp":
+            provisionMcp(policy: command.arguments["policy"] ?? command.arguments["approval_policy"] ?? mcpPolicy)
+        case "set_mcp_policy":
+            if let policy = command.arguments["policy"], ["unattended", "strict"].contains(policy) {
+                updateMcpPolicy(["approval_policy": policy])
+            }
+        case "copy_mcp_path":
+            copyMcpPath(command.arguments["kind"] ?? command.arguments["path"] ?? command.arguments["role"] ?? "fleet")
         case "copy_http_mcp_url":
-            copyHttpMcpURL()
+            copyMcpPath("http")
+        case "copy_fleet_mcp_path", "copy_desktop_mcp_path", "copy_runner_mcp_path", "copy_remote_mcp_path":
+            copyMcpPath(String(command.action.split(separator: "_")[1]))
+        case "toggle_launch_at_login":
+            toggleLaunchAtLogin()
         case "open_fda_settings":
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
                 NSWorkspace.shared.open(url)
@@ -507,16 +669,135 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
+    private var hostSettings: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/state/opl-fleet/host")
+    }
+
+    private func readMcpPolicy() -> [String: Any] {
+        let url = hostSettings.appendingPathComponent("mcp-policy.json")
+        guard let data = try? Data(contentsOf: url) else { return [:] }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    private func refreshHostSettings() {
+        let policy = readMcpPolicy()
+        let url = hostSettings.appendingPathComponent("auto-approver-state.json")
+        let summary = (try? Data(contentsOf: url)).flatMap {
+            try? JSONDecoder().decode(FleetAutoApproverState.self, from: $0)
+        }
+        let enabled = policy["auto_approve_ui"] as? Bool ?? summary?.isEnabled ?? true
+        let approvalPolicy = policy["approval_policy"] as? String ?? summary?.approvalPolicy ?? "unattended"
+        let trusted = AXIsProcessTrusted() || summary?.accessibilityTrusted == true
+        let count = summary?.approvedCount ?? 0
+        let login = SMAppService.mainApp.status == .enabled
+        if autoApproveEnabled != enabled { autoApproveEnabled = enabled }
+        if mcpPolicy != approvalPolicy { mcpPolicy = approvalPolicy }
+        if axTrusted != trusted { axTrusted = trusted }
+        if approvedCount != count { approvedCount = count }
+        if launchAtLogin != login { launchAtLogin = login }
+    }
+
+    private func updateMcpPolicy(_ changes: [String: Any]) {
+        var policy = readMcpPolicy()
+        policy["schema"] = "opl.fleet.host.mcp-policy.v1"
+        policy["approval_policy"] = mcpPolicy
+        policy["updated_at"] = ISO8601DateFormatter().string(from: Date())
+        policy.merge(changes) { _, latest in latest }
+        do {
+            try FileManager.default.createDirectory(at: hostSettings, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try JSONSerialization.data(withJSONObject: policy)
+                .write(to: hostSettings.appendingPathComponent("mcp-policy.json"), options: .atomic)
+            refreshHostSettings()
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
+    private func provisionMcp(policy: String) {
+        guard !provisioningMcp, ["unattended", "strict"].contains(policy) else { return }
+        guard let node = bundledNode else {
+            actionError = "找不到 Node.js，请安装 OPL 受管 Node"
+            return
+        }
+        struct ProvisioningSummary: Decodable {
+            struct Client: Decodable { let client: String; let status: String }
+            let clients: [Client]
+        }
+        let directory = companion
+        let script = directory.appendingPathComponent("bin/mcp-setup.ts").path
+        let environment = makeProcess(node, []).environment
+        provisioningMcp = true
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                EmbeddedLifecycle.captureProcessOutput(node, arguments: [script, "--policy", policy, "--json"],
+                                                       environment: environment, currentDirectoryURL: directory)
+            }.value
+            provisioningMcp = false
+            refreshHostSettings()
+            guard let result, result.terminationStatus == 0,
+                  let summary = try? JSONDecoder().decode(ProvisioningSummary.self, from: Data(result.stdout.utf8)) else {
+                actionError = result?.stderr.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "MCP 配置失败"
+                return
+            }
+            actionMessage = "MCP 配置 · " + summary.clients.map { "\($0.client) \($0.status)" }.joined(separator: " · ")
+        }
+    }
+
+    fileprivate static let mcpPaths = [
+        ("fleet", "Fleet 3合1"), ("http", "常驻 HTTP MCP 地址"), ("desktop", "Desktop Control"),
+        ("runner", "Agent Runner"), ("remote", "Remote Compute"),
+    ]
+
+    private func copyMcpPath(_ kind: String) {
+        let roles = ["fleet": "fleet", "desktop": "desktop", "runner": "agent-runner", "remote": "remote-compute"]
+        let value = kind == "http" ? daemonMetadata?.http_mcp_url : roles[kind].map {
+            "\(NSHomeDirectory())/.local/bin/opl-\($0)-mcp"
+        }
+        guard let value, !value.isEmpty else {
+            actionError = "MCP 路径或地址当前不可用"
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
+
+    private func openSettings(_ address: String) {
+        if let url = URL(string: address) { NSWorkspace.shared.open(url) }
+    }
+
+    private func toggleLaunchAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            switch service.status {
+            case .enabled: try service.unregister()
+            case .requiresApproval: SMAppService.openSystemSettingsLoginItems()
+            default: try service.register()
+            }
+            if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        } catch {
+            actionError = error.localizedDescription
+        }
+        refreshHostSettings()
+    }
+
+    fileprivate var accessibilityTitle: String {
+        "\(axTrusted ? "辅助功能已授权" : "授予辅助功能权限…") · 已放行 \(approvedCount) 次"
+    }
+
+    fileprivate var mcpPolicyTitle: String {
+        "MCP 注解策略 · \(mcpPolicy == "strict" ? "严格确认" : "免审")"
+    }
+
+    fileprivate func hostAction(_ action: String, _ arguments: [String: String] = [:]) {
+        send(FleetBridgeActionCommand(targetSlot: .host, action: action, arguments: arguments))
+    }
+
     private func openMatrixViewport() {
         if popover.isShown {
             popover.performClose(nil)
         }
-        struct DaemonMetadata: Decodable { let http_mcp_url: String? }
-        let metadataURL = URL(fileURLWithPath: stateDir).appendingPathComponent("daemon.json")
-        let metadata = (try? Data(contentsOf: metadataURL)).flatMap {
-            try? JSONDecoder().decode(DaemonMetadata.self, from: $0)
-        }
-        let port = metadata?.http_mcp_url.flatMap { URLComponents(string: $0)?.port } ?? 38_475
+        let port = daemonMetadata?.http_mcp_url.flatMap { URLComponents(string: $0)?.port } ?? 38_475
         let tokenPaths = [
             URL(fileURLWithPath: stateDir).appendingPathComponent("matrix-view.token"),
             URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/state/opl-fleet/host/matrix-view.token"),
@@ -533,37 +814,17 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         MatrixViewportWindowController.shared.show(url: url)
     }
 
-    private func copyHttpMcpURL() {
-        struct DaemonMetadata: Decodable { let http_mcp_url: String? }
-        let url = URL(fileURLWithPath: stateDir).appendingPathComponent("daemon.json")
-        guard let data = try? Data(contentsOf: url),
-              let metadata = try? JSONDecoder().decode(DaemonMetadata.self, from: data),
-              let endpoint = metadata.http_mcp_url, !endpoint.isEmpty else {
-            actionError = "常驻 HTTP MCP 地址当前不可用"
-            return
-        }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(endpoint, forType: .string)
-    }
-
     private func cleanupResidualHelpers() {
         guard let result = EmbeddedLifecycle.captureProcessOutput(
-            URL(fileURLWithPath: "/bin/ps"),
-            arguments: ["-axo", "pid=,ppid=,command="]
+            URL(fileURLWithPath: "/bin/ps"), arguments: ["-axo", "pid=,ppid="]
         ) else { return }
-        let text = result.stdout
-        let helperNames: Set<String> = ["OPLPulseFuelPlugin", "OPLFleetLinkPlugin", "OPLFleetHostPlugin"]
         let activeSlotPIDs = Set(bus.readActiveSlots().values.map(\.pid))
-        for line in text.split(whereSeparator: \.isNewline) {
-            let fields = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
-            guard fields.count == 3, let pid = Int32(fields[0]), let parent = Int32(fields[1]),
-                  pid != getpid(), parent != getpid() else { continue }
-            let command = String(fields[2])
-            let isKnownHelper = helperNames.contains { command.contains($0) }
-            let isGatewayWorker = command.contains("CodexModelManager") && command.contains("--bridge-worker")
-            if activeSlotPIDs.contains(pid) { continue }
-            guard isKnownHelper || isGatewayWorker else { continue }
-            _ = kill(pid, SIGTERM)
+        for line in result.stdout.split(whereSeparator: \.isNewline) {
+            let fields = line.split(whereSeparator: \.isWhitespace)
+            guard fields.count == 2, let pid = Int32(fields[0]), let parent = Int32(fields[1]),
+                  pid != getpid(), parent != getpid(), !activeSlotPIDs.contains(pid) else { continue }
+            let disposable: [FleetBridgePluginID] = [.pulseFuel, .fleetLink, .gateway]
+            if disposable.contains(where: { helperPath($0, pid: pid) != nil }) { _ = kill(pid, SIGTERM) }
         }
     }
 
@@ -628,7 +889,8 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func updateStatusItem() {
         guard let button = statusItem?.button else { return }
-        if let image = NSImage(systemSymbolName: state.statusSymbolName, accessibilityDescription: "OPL Fleet Bridge") {
+        let symbolName = state.hasAttentionWarning ? "exclamationmark.triangle.fill" : state.statusSymbolName
+        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "OPL Fleet Bridge") {
             image.isTemplate = true
             button.image = OPLMenuBarUpdateBadge.badgedImage(base: image, hasUpdate: updater.hasAvailableUpdate)
         }
@@ -648,14 +910,42 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func showStatusContextMenu() {
+        refreshHostSettings()
         let menu = NSMenu()
+        let hostEnabled = state.enabledPlugins.contains(.fleetHost)
         addMenuItem("打开舰桥总控面板", action: #selector(openPopoverFromMenu), to: menu)
-        addMenuItem("打开算力矩阵视窗（Matrix）", action: #selector(openMatrixFromMenu), key: "m", to: menu)
-        menu.items.last?.isEnabled = daemonIsAlive()
+        addHostMenuItem("打开算力矩阵视窗（Matrix）", "open_matrix_wall", key: "m",
+                        enabled: hostEnabled && daemonIsAlive(), to: menu)
+        addHostMenuItem("打开 OPL Flow 看板", "open_flow_dashboard", to: menu)
         addMenuItem("插件管理中心…", action: #selector(openPluginCenterFromMenu), to: menu)
         menu.addItem(.separator())
-        addMenuItem("重启宿主守护服务", action: #selector(restartHostFromMenu), key: "r", to: menu)
-        addMenuItem("查看守护进程日志", action: #selector(openLogsFromMenu), key: "l", to: menu)
+        addHostMenuItem("无人值守全自动放行（AX）", "set_auto_approve",
+                        arguments: ["enabled": String(!autoApproveEnabled)], checked: autoApproveEnabled,
+                        enabled: hostEnabled, to: menu)
+        addHostMenuItem(accessibilityTitle, "prompt_accessibility", enabled: hostEnabled, to: menu)
+        let policies = NSMenu()
+        for (policy, label) in [("unattended", "免审"), ("strict", "严格确认")] {
+            addHostMenuItem("\(policy) · \(label)", "set_mcp_policy", arguments: ["policy": policy],
+                            checked: mcpPolicy == policy, enabled: hostEnabled, to: policies)
+        }
+        policies.addItem(.separator())
+        addHostMenuItem("一键自动配置 Gemini 与本机 MCP", "provision_mcp",
+                        enabled: hostEnabled && !provisioningMcp, to: policies)
+        let policyItem = NSMenuItem(title: mcpPolicyTitle, action: nil, keyEquivalent: "")
+        policyItem.submenu = policies
+        menu.addItem(policyItem)
+        let paths = NSMenu()
+        for (kind, title) in Self.mcpPaths {
+            addHostMenuItem(title, "copy_mcp_path", arguments: ["kind": kind],
+                            enabled: hostEnabled && (kind != "http" || daemonIsAlive()), to: paths)
+        }
+        let copyItem = NSMenuItem(title: "复制 MCP 路径与地址", action: nil, keyEquivalent: "")
+        copyItem.submenu = paths
+        menu.addItem(copyItem)
+        addHostMenuItem("开机自动启动", "toggle_launch_at_login", checked: launchAtLogin, to: menu)
+        menu.addItem(.separator())
+        addHostMenuItem("重启宿主守护服务", "restart_daemon", key: "r", enabled: hostEnabled, to: menu)
+        addHostMenuItem("查看守护进程日志", "open_daemon_logs", key: "l", enabled: hostEnabled, to: menu)
         addMenuItem("检查更新…", action: #selector(checkForUpdatesFromMenu), key: "u", to: menu)
         menu.addItem(.separator())
         addMenuItem("退出 OPL Fleet Bridge", action: #selector(quitFromMenu), key: "q", to: menu)
@@ -664,16 +954,31 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         statusItem?.menu = nil
     }
 
-    private func addMenuItem(_ title: String, action: Selector, key: String = "", to menu: NSMenu) {
+    @discardableResult
+    private func addMenuItem(_ title: String, action: Selector, key: String = "", to menu: NSMenu) -> NSMenuItem {
+        menu.autoenablesItems = false
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
         item.target = self
         menu.addItem(item)
+        return item
+    }
+
+    private func addHostMenuItem(_ title: String, _ action: String, key: String = "",
+                                 arguments: [String: String] = [:], checked: Bool = false,
+                                 enabled: Bool = true, to menu: NSMenu) {
+        let item = addMenuItem(title, action: #selector(runHostMenuAction(_:)), key: key, to: menu)
+        item.representedObject = FleetBridgeActionCommand(targetSlot: .host, action: action, arguments: arguments)
+        item.state = checked ? .on : .off
+        item.isEnabled = enabled
+    }
+
+    @objc private func runHostMenuAction(_ item: NSMenuItem) {
+        guard let command = item.representedObject as? FleetBridgeActionCommand else { return }
+        send(command)
+        if actionError != nil || command.action == "provision_mcp" || command.action == "restart_daemon" { openPopover() }
     }
 
     @objc private func openPopoverFromMenu() { openPopover() }
-    @objc private func openMatrixFromMenu() { handleHostAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_matrix_wall")) }
-    @objc private func restartHostFromMenu() { handleHostAction(FleetBridgeActionCommand(targetSlot: .host, action: "restart_daemon")) }
-    @objc private func openLogsFromMenu() { handleHostAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_daemon_logs")) }
     @objc private func checkForUpdatesFromMenu() { updater.checkForUpdates() }
     @objc private func quitFromMenu() { NSApp.terminate(nil) }
     @objc private func openPluginCenterFromMenu() {
@@ -742,36 +1047,54 @@ struct BridgeView: View {
                 pluginStatus: app.pluginStatus,
                 onPluginsChanged: app.reconcile
             ) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Button("打开算力矩阵视窗（Matrix）") {
-                        app.send(FleetBridgeActionCommand(targetSlot: .host, action: "open_matrix_wall"))
-                    }
+                let hostEnabled = app.state.enabledPlugins.contains(.fleetHost)
+                Button("打开算力矩阵视窗（Matrix）") { app.hostAction("open_matrix_wall") }
                     .disabled(app.state.hostPayload?.daemonAlive != true)
-                    Button("重启宿主守护服务") {
-                        app.send(FleetBridgeActionCommand(targetSlot: .host, action: "restart_daemon"))
+                Divider()
+                Button("重启宿主守护服务") { app.hostAction("restart_daemon") }
+                    .disabled(!hostEnabled)
+                if hostEnabled {
+                    let hasAccess = app.hasFullDiskAccess()
+                    Button(hasAccess ? "✓ 完全磁盘访问：已授权" : "⚠ 授予完全磁盘访问权限…") {
+                        app.hostAction("open_fda_settings")
                     }
-                    if app.state.enabledPlugins.contains(.fleetHost) {
-                        let hasAccess = app.hasFullDiskAccess()
-                        HStack(spacing: 6) {
-                            Text("完全磁盘访问权限")
-                            Text(hasAccess ? "已授权" : "未授权")
-                                .foregroundStyle(hasAccess ? Color.teal : Color.orange)
-                            if !hasAccess {
-                                Button("前往设置") {
-                                    app.send(FleetBridgeActionCommand(targetSlot: .host, action: "open_fda_settings"))
-                                }
-                            }
-                        }
+                    .disabled(hasAccess)
+                }
+                Toggle("开机自动启动", isOn: Binding(get: { app.launchAtLogin }, set: { _ in
+                    app.hostAction("toggle_launch_at_login")
+                }))
+                Divider()
+                Toggle("无人值守全自动放行（AX）", isOn: Binding(get: { app.autoApproveEnabled }, set: {
+                    app.hostAction("set_auto_approve", ["enabled": String($0)])
+                }))
+                .disabled(!hostEnabled)
+                Button(app.accessibilityTitle) { app.hostAction("prompt_accessibility") }
+                    .disabled(!hostEnabled)
+                Menu(app.mcpPolicyTitle) {
+                    ForEach(["unattended", "strict"], id: \.self) { policy in
+                        Toggle(policy == "strict" ? "strict · 严格确认" : "unattended · 免审",
+                               isOn: Binding(get: { app.mcpPolicy == policy }, set: { _ in
+                            app.hostAction("set_mcp_policy", ["policy": policy])
+                        }))
                     }
-                    Button("复制常驻 HTTP MCP 地址") {
-                        app.send(FleetBridgeActionCommand(targetSlot: .host, action: "copy_http_mcp_url"))
-                    }
-                    .disabled(app.state.hostPayload?.daemonAlive != true)
-                    Button("查看守护进程日志") {
-                        app.send(FleetBridgeActionCommand(targetSlot: .host, action: "open_daemon_logs"))
+                    Divider()
+                    Button("一键自动配置 Gemini 与本机 MCP") { app.hostAction("provision_mcp") }
+                        .disabled(app.provisioningMcp)
+                }
+                .disabled(!hostEnabled)
+                Menu("复制 MCP 路径与地址") {
+                    ForEach(BridgeApp.mcpPaths, id: \.0) { kind, title in
+                        Button(title) { app.hostAction("copy_mcp_path", ["kind": kind]) }
+                            .disabled(kind == "http" && app.state.hostPayload?.daemonAlive != true)
                     }
                 }
-                .font(.caption)
+                .disabled(!hostEnabled)
+                Divider()
+                Button("查看守护进程日志") { app.hostAction("open_daemon_logs") }
+                    .disabled(!hostEnabled)
+            }
+            if let message = app.actionMessage {
+                OPLMenuBarErrorBanner(message: message, tint: .secondary)
             }
             if let error = app.actionError {
                 OPLMenuBarErrorBanner(message: error, tint: .red)

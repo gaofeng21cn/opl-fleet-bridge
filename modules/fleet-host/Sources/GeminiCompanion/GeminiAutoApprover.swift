@@ -1,3 +1,4 @@
+import BridgePanels
 import AppKit
 import ApplicationServices
 import Foundation
@@ -417,6 +418,7 @@ final class GeminiAutoApprover {
     private var promptedAccessibilityThisSession = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private let policyFilePath: String
+    private var publishedState: FleetAutoApproverState?
 
     nonisolated static let accessibilitySettingsURL =
         URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
@@ -449,12 +451,15 @@ final class GeminiAutoApprover {
 
     func start() {
         refreshTrustStatus()
+        publishState()
         installWorkspaceObservers()
         syncObserverForRunningGemini()
         requestAccessibilityPermissionIfNeeded(interactive: false)
         if sweepTimer == nil {
             sweepTimer = Timer.scheduledTimer(withTimeInterval: 1.25, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
+                    self?.reloadPolicyFromDisk()
+                    self?.refreshTrustStatus()
                     self?.scanAndApproveIfNeeded()
                 }
             }
@@ -472,6 +477,7 @@ final class GeminiAutoApprover {
     }
 
     func refreshTrustStatus() {
+        defer { publishState() }
         let trusted = AXIsProcessTrusted()
         if trusted != accessibilityTrusted {
             accessibilityTrusted = trusted
@@ -554,6 +560,7 @@ final class GeminiAutoApprover {
     }
 
     func setEnabled(_ enabled: Bool) {
+        defer { publishState() }
         isEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: Self.defaultsEnabledKey)
         persistPolicyState()
@@ -569,6 +576,7 @@ final class GeminiAutoApprover {
     }
 
     func setApprovalPolicy(_ policy: String) {
+        defer { publishState() }
         let normalized = (policy == "strict") ? "strict" : "unattended"
         approvalPolicy = normalized
         evaluator.allowAllNonDenylistedCards = (normalized != "strict")
@@ -577,10 +585,12 @@ final class GeminiAutoApprover {
     }
 
     func reloadPolicyFromDisk() {
+        defer { publishState() }
         guard let loaded = Self.readPolicyFile(at: policyFilePath) else { return }
         var changed = false
         if let autoUi = loaded.auto_approve_ui, autoUi != isEnabled {
             isEnabled = autoUi
+            if autoUi { syncObserverForRunningGemini() } else { detachAXObserver() }
             changed = true
         }
         if loaded.approval_policy != approvalPolicy && !loaded.approval_policy.isEmpty {
@@ -590,6 +600,21 @@ final class GeminiAutoApprover {
         }
         if changed {
             onStateChange?()
+        }
+    }
+
+    private func publishState() {
+        let state = FleetAutoApproverState(isEnabled: isEnabled, approvalPolicy: approvalPolicy,
+                                          accessibilityTrusted: accessibilityTrusted, approvedCount: approvedCount,
+                                          lastApprovedSummary: lastApprovedSummary)
+        guard state != publishedState else { return }
+        let url = URL(fileURLWithPath: policyFilePath).deletingLastPathComponent()
+            .appendingPathComponent("auto-approver-state.json")
+        do {
+            try state.write(to: url)
+            publishedState = state
+        } catch {
+            NSLog("Fleet Host AX summary: %@", error.localizedDescription)
         }
     }
 
@@ -765,6 +790,7 @@ final class GeminiAutoApprover {
                     recentSignatures[signature] = now
                     approvedCount += 1
                     lastApprovedSummary = "\(buttonTitle)（\(matchedRule)）"
+                    publishState()
                     onStateChange?()
                     return
                 }

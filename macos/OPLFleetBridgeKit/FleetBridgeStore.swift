@@ -400,7 +400,7 @@ public struct FleetBridgeBus: Sendable {
             let basePayload = FleetHostSlotPayload(
                 daemonAlive: true,
                 daemonVersion: meta.version,
-                fdaGranted: true,
+                fdaGranted: stateDir != nil || FleetBridgeRuntime.hasFullDiskAccess(),
                 localRunningJobs: 0,
                 remoteRunningJobs: dto?.remote_running_jobs ?? 0,
                 nodes: nodes,
@@ -729,7 +729,7 @@ public enum FleetBridgeElection {
             gateway: gateway
         )
 
-        let hasWarning = (host?.daemonAlive == false)
+        let hasWarning = (host?.daemonAlive == false) || (host?.fdaGranted == false)
             || ((host?.flowNeedsActionCount ?? 0) > 0)
             || ((host?.flowBlockedCount ?? 0) > 0)
 

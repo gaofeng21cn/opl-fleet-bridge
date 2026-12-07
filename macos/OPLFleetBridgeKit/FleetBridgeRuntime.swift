@@ -1,0 +1,70 @@
+import Darwin
+import Foundation
+
+public enum FleetBridgeRuntime {
+    public static let installedBundlePath = "/Applications/OPL Fleet Bridge.app"
+    public static let legacyHostPath = "/Applications/OPL Fleet Host.app/Contents/"
+
+    public static func isOutdatedUpgradePath(_ path: String, bundlePath: String) -> Bool {
+        guard !path.hasPrefix(legacyHostPath) else { return false }
+        return path.contains(".opl-fleet-bridge.") || path.contains("/previous.app/")
+            || (bundlePath == installedBundlePath && !path.hasPrefix(bundlePath + "/Contents/"))
+    }
+
+    public static func executablePath(pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return buffer.withUnsafeBufferPointer { String(validatingUTF8: $0.baseAddress!) }
+    }
+
+    // Read the kernel argument vector so paths with spaces retain their boundaries.
+    public static func arguments(pid: pid_t) -> [String] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard pid > 0, sysctl(&mib, 3, nil, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size else { return [] }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0,
+              size > MemoryLayout<Int32>.size else { return [] }
+        let count = buffer.withUnsafeBytes { Int($0.loadUnaligned(as: Int32.self)) }
+        guard count > 0 else { return [] }
+        let data = buffer.prefix(size).dropFirst(MemoryLayout<Int32>.size)
+        guard let endOfExecutable = data.firstIndex(of: 0),
+              let firstArgument = data[endOfExecutable...].firstIndex(where: { $0 != 0 }) else { return [] }
+        return data[firstArgument...].split(separator: 0, maxSplits: count, omittingEmptySubsequences: false)
+            .prefix(count).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    public static func isJobActivelyRunning(status: String?, pid: Int32?, startedAt: String?) -> Bool {
+        guard status == "running" else { return false }
+        if let pid, pid > 0 { return FleetBridgeBus.isProcessAlive(pid) }
+
+        // Codex app-server can take a short time to bind a turn and persist its PID.
+        guard let startedAt else { return false }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let date = fractional.date(from: startedAt) ?? ISO8601DateFormatter().date(from: startedAt) else {
+            return false
+        }
+        return Date().timeIntervalSince(date) <= 45
+    }
+
+    public static func hasFullDiskAccess() -> Bool {
+        let fd = open("\(NSHomeDirectory())/Library/Application Support/com.apple.TCC/TCC.db", O_RDONLY)
+        guard fd >= 0 else { return false }
+        close(fd)
+        return true
+    }
+
+    public static func managedNodePaths(home: String) -> [String] {
+        let toolchain = "\(home)/.opl/toolchain"
+        let versions = (try? FileManager.default.contentsOfDirectory(atPath: toolchain)) ?? []
+        return [
+            "\(home)/Library/Application Support/OPL/runtime/current/node/bin/node",
+            "\(home)/Library/Application Support/opl-studio/runtime/current/node/bin/node",
+        ] + versions.filter { $0.hasPrefix("node-v") }
+            .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+            .map { "\(toolchain)/\($0)/bin/node" }
+    }
+}

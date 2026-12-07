@@ -36,17 +36,16 @@ opl_resolve_node() {
   _home="${OPL_USER_HOME:-${HOME:-}}"
   _cmd_node="$(command -v node 2>/dev/null || true)"
 
-  for cand in \
-    "${REPO_DIR:+$REPO_DIR/../../Helpers/node}" \
-    "${OPL_FLEET_BRIDGE_NODE_BIN:-}" \
-    "${_home:+$_home/Library/Application Support/OPL/runtime/current/node/bin/node}" \
-    "${_home:+$_home/Library/Application Support/opl-studio/runtime/current/node/bin/node}" \
-    "${NODE_BIN:-}" \
-    "/opt/homebrew/bin/node" \
-    "/usr/local/bin/node" \
-    "$_cmd_node" \
-    "${_home:+$_home/.volta/bin/node}"
-  do
+  _managed_toolchain=""
+  if [ -n "$_home" ]; then
+    for _managed_candidate in "$_home"/.opl/toolchain/node-v*/bin/node; do
+      [ -x "$_managed_candidate" ] || continue
+      _managed_toolchain="${_managed_toolchain}${_managed_candidate}
+"
+    done
+  fi
+
+  while IFS= read -r cand; do
     [ -n "$cand" ] || continue
     rc=0
     _opl_check_node_cand "$cand" || rc=$?
@@ -57,7 +56,18 @@ opl_resolve_node() {
     elif [ "$rc" -eq 2 ] && [ -z "$fallback_bin" ]; then
       fallback_bin="$cand"
     fi
-  done
+  done <<EOF
+${REPO_DIR:+$REPO_DIR/../../Helpers/node}
+${OPL_FLEET_BRIDGE_NODE_BIN:-}
+${_home:+$_home/Library/Application Support/OPL/runtime/current/node/bin/node}
+${_home:+$_home/Library/Application Support/opl-studio/runtime/current/node/bin/node}
+$(printf '%s' "$_managed_toolchain" | sort -Vr)
+${NODE_BIN:-}
+/opt/homebrew/bin/node
+/usr/local/bin/node
+$_cmd_node
+${_home:+$_home/.volta/bin/node}
+EOF
 
   if [ -n "$_home" ] && [ -d "$_home/.nvm/versions/node" ]; then
     for cand in $(ls -d "$_home/.nvm/versions/node"/*/bin/node 2>/dev/null | sort -r || true); do
