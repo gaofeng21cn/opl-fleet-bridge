@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DesktopBridgeManager } from './desktop-daemon-bridge.ts';
+import { buildRunnerTools } from './agent-runner-mcp.ts';
+import { getRegisteredBackendIds } from './backends.ts';
 import { JobManager } from './job-store.ts';
 import { startCockpitMatrixRelay, type RunningCockpitMatrixRelay } from './cockpit-matrix-relay.ts';
 import { matrixBus } from './matrix-bus.ts';
@@ -25,6 +27,7 @@ import {
   probeFleetNodesForBridge,
   reapInflightRemoteJobsOnce,
   refreshFuelQuotaCacheOnce,
+  remoteTools,
 } from './remote-compute.ts';
 import { executeRunnerTool } from './runner-core.ts';
 import type { RunnerToolArgs } from './runner-core.ts';
@@ -67,6 +70,7 @@ export interface DaemonRpcRequest {
   id?: string | number | null;
   token?: string;
   action?: string;
+  profile?: 'remote' | 'runner' | 'fleet';
   name?: string;
   args?: RunnerToolArgs;
   session_id?: string;
@@ -377,6 +381,50 @@ export async function startAgentDaemon({
         },
       };
     }
+    if (req.action === 'list_tools') {
+      try {
+        const profile = req.profile === 'runner' || req.profile === 'remote' ? req.profile : 'fleet';
+        const policy = resolveMcpApprovalPolicy();
+        const tools: Array<Record<string, unknown>> = [];
+        const runnerToolNames: string[] = [];
+        const remoteToolNames: string[] = [];
+        if (profile === 'runner' || profile === 'fleet') {
+          const rTools = buildRunnerTools(getRegisteredBackendIds());
+          for (const t of rTools) {
+            runnerToolNames.push(t.name);
+            tools.push(t as unknown as Record<string, unknown>);
+          }
+        }
+        if (profile === 'remote' || profile === 'fleet') {
+          const inventory = (await executeRemoteComputeTool('list_remote_hosts', {}).catch(() => null)) as {
+            hosts?: Array<{ host_id: string; preferred_for?: string[] }>;
+          } | null;
+          const hosts = inventory?.hosts ?? [];
+          const hostIds = hosts.map((h) => h.host_id);
+          const preferTags = Array.from(
+            new Set(hosts.flatMap((h) => (Array.isArray(h.preferred_for) ? h.preferred_for : []))),
+          ).sort();
+          const remTools = remoteTools(hostIds, preferTags, policy);
+          for (const t of remTools) {
+            remoteToolNames.push(t.name);
+            tools.push(t as unknown as Record<string, unknown>);
+          }
+        }
+        return {
+          id: req.id ?? null,
+          ok: true,
+          result: {
+            tools,
+            version: DAEMON_VERSION,
+            runner_tool_names: runnerToolNames,
+            remote_tool_names: remoteToolNames,
+          },
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { id: req.id ?? null, ok: false, error: message };
+      }
+    }
     if (req.action === 'provision_mcp') {
       try {
         const summary = runAutoProvisionOnce({
@@ -464,6 +512,7 @@ export async function startAgentDaemon({
 
   let server: net.Server | null = null;
   let socketActive = false;
+  const activeUnixConns = new Set<net.Socket>();
   if (enableUnixSocket) {
     try {
       fs.rmSync(paths.socketPath, { force: true });
@@ -471,6 +520,10 @@ export async function startAgentDaemon({
       // ignore
     }
     const unixServer = net.createServer((conn) => {
+      activeUnixConns.add(conn);
+      conn.once('close', () => {
+        activeUnixConns.delete(conn);
+      });
       conn.setEncoding('utf8');
       conn.on('error', () => {
         // ignore broken client connections
@@ -743,9 +796,10 @@ export async function startAgentDaemon({
     fuelCacheTimer.unref();
   }
   if (process.env.OPL_DISABLE_REMOTE_JOB_REAPER !== '1') {
+    void reapInflightRemoteJobsOnce(paths.stateRoot).catch(() => {});
     remoteReaperTimer = setInterval(() => {
       void reapInflightRemoteJobsOnce(paths.stateRoot).catch(() => {});
-    }, 15_000);
+    }, 5_000);
     remoteReaperTimer.unref();
   }
 
@@ -774,7 +828,21 @@ export async function startAgentDaemon({
     }
     if (server) {
       const closingServer = server;
-      await new Promise<void>((resolve) => closingServer.close(() => resolve()));
+      for (const conn of activeUnixConns) {
+        try {
+          conn.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      activeUnixConns.clear();
+      await Promise.race([
+        new Promise<void>((resolve) => closingServer.close(() => resolve())),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 1500);
+          t.unref();
+        }),
+      ]);
     }
     try {
       await desktopBridge.shutdown();
@@ -788,10 +856,36 @@ export async function startAgentDaemon({
     } catch {
       // ignore
     }
-    for (const filePath of [paths.socketPath, paths.metaPath, paths.persistentMetaPath]) {
-      if (!filePath) continue;
+
+    const ownsDiskMetaFile = (metaFilePath: string | null): boolean => {
+      if (!metaFilePath) return false;
       try {
-        fs.rmSync(filePath, { force: true });
+        const raw = fs.readFileSync(metaFilePath, 'utf8');
+        const diskMeta = JSON.parse(raw) as { pid?: unknown };
+        if (typeof diskMeta?.pid === 'number' && diskMeta.pid !== process.pid) {
+          return false;
+        }
+      } catch {
+        // File missing or corrupt -> safe to clean up if owned
+      }
+      return true;
+    };
+
+    const canRemoveMeta = ownsDiskMetaFile(paths.metaPath);
+    const canRemovePersistentMeta = ownsDiskMetaFile(paths.persistentMetaPath);
+    if (canRemoveMeta) {
+      for (const filePath of [paths.socketPath, paths.metaPath]) {
+        if (!filePath) continue;
+        try {
+          fs.rmSync(filePath, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (canRemovePersistentMeta && paths.persistentMetaPath) {
+      try {
+        fs.rmSync(paths.persistentMetaPath, { force: true });
       } catch {
         // ignore
       }
@@ -819,7 +913,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 
   const shutdown = async (signal: string) => {
     process.stderr.write(`[opl-agent-daemon] received ${signal}, shutting down...\n`);
+    const forceExit = setTimeout(() => {
+      process.stderr.write(`[opl-agent-daemon] shutdown watchdog timed out, exiting cleanly.\n`);
+      process.exit(0);
+    }, 4000);
+    forceExit.unref();
     await daemon.stop();
+    clearTimeout(forceExit);
     process.exit(0);
   };
   process.once('SIGINT', () => void shutdown('SIGINT'));

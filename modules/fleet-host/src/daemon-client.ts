@@ -23,6 +23,7 @@ export interface DaemonRequestOptions {
   stateRoot?: string;
   timeoutMs?: number;
   forceTransport?: string;
+  connectRetryMs?: number;
 }
 
 export type DaemonRequestResult =
@@ -85,6 +86,50 @@ function readDaemonContext(stateRoot: string): DaemonContext | null {
     readTokenIfPresent(paths.persistentTokenPath);
   if (!meta?.pid || !token) return null;
   return { paths, meta, token };
+}
+
+function hasPersistedDaemonToken(paths: DaemonPaths): boolean {
+  return Boolean(readTokenIfPresent(paths.tokenPath) ?? readTokenIfPresent(paths.persistentTokenPath));
+}
+
+export function peekDaemonPid(
+  stateRoot: string = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion',
+): number | null {
+  const ctx = readDaemonContext(stateRoot);
+  const pid = ctx?.meta?.pid;
+  if (typeof pid !== 'number' || pid <= 0) return null;
+  return isPidDead(pid) ? null : pid;
+}
+
+function resolveEffectiveConnectRetryMs(
+  action: unknown,
+  timeoutMs: number,
+  explicitRetryMs?: number,
+): number {
+  let raw: number;
+  if (typeof explicitRetryMs === 'number' && Number.isFinite(explicitRetryMs)) {
+    raw = Math.max(0, Math.floor(explicitRetryMs));
+  } else if (process.env.OPL_DAEMON_CONNECT_RETRY_MS !== undefined) {
+    const parsed = Number(process.env.OPL_DAEMON_CONNECT_RETRY_MS);
+    raw = Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0;
+  } else if (action === 'ping') {
+    raw = 0;
+  } else {
+    raw = 3000;
+  }
+  const budgetCap = Math.max(0, Math.floor(timeoutMs * 0.5));
+  return Math.min(raw, budgetCap);
+}
+
+function isPidDead(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    // EPERM can mean the process exists outside this client's sandbox.
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
 }
 
 function sendViaUnixSocket(
@@ -217,66 +262,96 @@ export async function requestDaemon(
     stateRoot = process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion',
     timeoutMs = DEFAULT_TIMEOUT_MS,
     forceTransport = process.env.OPL_DAEMON_TRANSPORT || 'auto',
+    connectRetryMs,
   }: DaemonRequestOptions = {},
 ): Promise<DaemonRequestResult | null> {
-  const ctx = readDaemonContext(stateRoot);
-  if (!ctx) return null;
-  if (
+  const paths = getDaemonPaths(stateRoot);
+  const effectiveRetryMs = resolveEffectiveConnectRetryMs(payload.action, timeoutMs, connectRetryMs);
+  const allowRestartWait = effectiveRetryMs > 0 && hasPersistedDaemonToken(paths);
+  const retryDeadline = allowRestartWait ? Date.now() + effectiveRetryMs : 0;
+  const checkLiveness =
     payload.action === 'tool' ||
     payload.action === 'remote_tool' ||
     payload.action === 'ping' ||
+    payload.action === 'list_tools' ||
     payload.action === 'provision_mcp' ||
     payload.action === 'set_mcp_policy' ||
     payload.action === 'desktop_rpc' ||
     payload.action === 'desktop_notify' ||
-    payload.action === 'desktop_close'
-  ) {
-    try {
-      if (Number.isSafeInteger(ctx.meta.pid) && ctx.meta.pid > 0) process.kill(ctx.meta.pid, 0);
-    } catch (err) {
-      // EPERM can mean the process exists outside this client's sandbox.
-      if ((err as NodeJS.ErrnoException).code === 'ESRCH') return null;
-    }
-  }
-
-  const fullPayload = {
-    id: crypto.randomBytes(6).toString('hex'),
-    token: ctx.token,
-    ...payload,
-  };
+    payload.action === 'desktop_close';
 
   const tryUnix = forceTransport === 'auto' || forceTransport === 'unix_socket';
   const tryFile = forceTransport === 'auto' || forceTransport === 'file_ipc';
   let lastError: Error | null = null;
 
-  if (tryUnix && ctx.meta.socket_path) {
-    try {
-      const response = await sendViaUnixSocket(ctx.meta.socket_path, fullPayload, timeoutMs);
-      return { response, transport: 'unix_socket', daemonPid: ctx.meta.pid };
-    } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
-      const retryable = Boolean((err as SocketTransportError)?.retryableConnectError);
-      // Only fall through to file IPC when Unix socket itself was blocked/unreachable before sending.
-      // Never replay already-sent requests on timeout/disconnect to prevent duplicate job execution.
-      if (!retryable) {
-        return { unavailable: true, error: lastError.message, mayHaveRun: (lastError as SocketTransportError).mayHaveRun };
+  while (true) {
+    const ctx = readDaemonContext(stateRoot);
+    if (!ctx) {
+      if (allowRestartWait && Date.now() < retryDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        continue;
+      }
+      if (lastError) {
+        return { unavailable: true, error: lastError.message, mayHaveRun: false };
+      }
+      return null;
+    }
+
+    if (checkLiveness && isPidDead(ctx.meta.pid)) {
+      if (allowRestartWait && Date.now() < retryDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        continue;
+      }
+      if (lastError) {
+        return { unavailable: true, error: lastError.message, mayHaveRun: false };
+      }
+      return null;
+    }
+
+    const fullPayload = {
+      id: crypto.randomBytes(6).toString('hex'),
+      token: ctx.token,
+      ...payload,
+    };
+
+    let unixFailedRetryably = false;
+    if (tryUnix && ctx.meta.socket_path) {
+      try {
+        const response = await sendViaUnixSocket(ctx.meta.socket_path, fullPayload, timeoutMs);
+        return { response, transport: 'unix_socket', daemonPid: ctx.meta.pid };
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        const sockErr = err as SocketTransportError;
+        const retryable = Boolean(sockErr?.retryableConnectError);
+        // Never replay already-sent requests on timeout/disconnect to prevent duplicate job execution.
+        if (!retryable) {
+          return { unavailable: true, error: lastError.message, mayHaveRun: sockErr.mayHaveRun };
+        }
+        unixFailedRetryably = true;
       }
     }
-  }
 
-  if (tryFile && ctx.meta.ipc_dir) {
-    try {
-      const response = await sendViaFileIpc(ctx.paths, fullPayload, timeoutMs);
-      return { response, transport: 'file_ipc', daemonPid: ctx.meta.pid };
-    } catch (err) {
-      lastError = err instanceof Error ? err : new Error(String(err));
+    if (tryFile && ctx.meta.ipc_dir) {
+      try {
+        const response = await sendViaFileIpc(ctx.paths, fullPayload, timeoutMs);
+        return { response, transport: 'file_ipc', daemonPid: ctx.meta.pid };
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        const fileErr = err as SocketTransportError;
+        return { unavailable: true, error: lastError.message, mayHaveRun: fileErr.mayHaveRun };
+      }
     }
-  }
 
-  if (lastError) {
-    return { unavailable: true, error: lastError.message, mayHaveRun: (lastError as SocketTransportError).mayHaveRun };
+    if (unixFailedRetryably && allowRestartWait && Date.now() < retryDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      continue;
+    }
+
+    if (lastError) {
+      return { unavailable: true, error: lastError.message, mayHaveRun: (lastError as SocketTransportError).mayHaveRun };
+    }
+    return null;
   }
-  return null;
 }
 
 export async function pingDaemon(options: DaemonRequestOptions = {}): Promise<DaemonPingResult> {

@@ -29,8 +29,10 @@ async function call(name: string, args: Fields, forSchema = false) {
     : args;
   const mode = (process.env.OPL_DAEMON_MODE || 'auto').toLowerCase();
   if (mode !== 'off') {
+    const defaultExecCeiling =
+      (name === 'remote_exec' || name === 'remote_repo_run') && args.timeout_sec === undefined ? 210_000 : 0;
     const remote = await requestDaemon({ action: 'remote_tool', name, args: enrichedArgs }, {
-      timeoutMs: forSchema ? 1200 : remoteToolTimeout(name, args),
+      timeoutMs: forSchema ? 1200 : Math.max(remoteToolTimeout(name, args), defaultExecCeiling),
       forceTransport: process.env.OPL_DAEMON_TRANSPORT || 'file_ipc',
     });
     if (remote && !remote.unavailable) {
@@ -82,6 +84,23 @@ async function handle(line: string) {
     case 'ping':
       return send(id, {});
     case 'tools/list': {
+      const mode = (process.env.OPL_DAEMON_MODE || 'auto').toLowerCase();
+      if (mode !== 'off') {
+        const daemonTools = await requestDaemon(
+          { action: 'list_tools', profile: 'remote' },
+          {
+            timeoutMs: 3000,
+            connectRetryMs: 1500,
+            forceTransport: process.env.OPL_DAEMON_TRANSPORT || 'file_ipc',
+          },
+        ).catch(() => null);
+        if (daemonTools && !daemonTools.unavailable && daemonTools.response.ok) {
+          const payload = daemonTools.response.result as { tools?: unknown[] } | undefined;
+          if (Array.isArray(payload?.tools)) {
+            return send(id, { tools: payload.tools });
+          }
+        }
+      }
       const inventory = await call('list_remote_hosts', {}, true).catch(() => null) as {
         hosts?: { host_id: string; preferred_for?: string[] }[];
       } | null;

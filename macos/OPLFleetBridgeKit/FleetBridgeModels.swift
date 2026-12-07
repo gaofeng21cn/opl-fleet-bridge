@@ -800,6 +800,31 @@ public enum FleetDispatchStatus: String, Codable, Equatable, Sendable {
     }
 }
 
+public enum FleetTimeoutReason: String, Codable, Equatable, Sendable {
+    case execTimeout = "exec_timeout"
+    case idleTimeout = "idle_timeout"
+    case channelTimeout = "channel_timeout"
+
+    public var shortBadgeTitle: String {
+        switch self {
+        case .execTimeout: return "超时"
+        case .idleTimeout: return "静默超时"
+        case .channelTimeout: return "通道超时"
+        }
+    }
+
+    public var diagnosticExplanation: String {
+        switch self {
+        case .execTimeout:
+            return "命令达到总墙钟超时上限，已先发送 SIGTERM 宽限再终止进程组。"
+        case .idleTimeout:
+            return "命令连续无输出达到静默超时阈值，已自动中断进程组。"
+        case .channelTimeout:
+            return "外层 SSH 或进程通道响应超时（未收到远端终态回执），可能是网络半开或建连延迟。"
+        }
+    }
+}
+
 public struct FleetBridgeDispatchItem: Codable, Equatable, Identifiable, Sendable {
     public var id: String { runId }
     public var runId: String
@@ -816,6 +841,9 @@ public struct FleetBridgeDispatchItem: Codable, Equatable, Identifiable, Sendabl
     public var exitCode: Int?
     public var woken: Bool
     public var fallback: Bool
+    public var timeoutReason: FleetTimeoutReason?
+    public var failureExcerpt: String?
+    public var promotedJobId: String?
 
     public init(
         runId: String,
@@ -831,7 +859,10 @@ public struct FleetBridgeDispatchItem: Codable, Equatable, Identifiable, Sendabl
         durationMs: Int? = nil,
         exitCode: Int? = nil,
         woken: Bool = false,
-        fallback: Bool = false
+        fallback: Bool = false,
+        timeoutReason: FleetTimeoutReason? = nil,
+        failureExcerpt: String? = nil,
+        promotedJobId: String? = nil
     ) {
         self.runId = runId
         self.originNode = originNode
@@ -847,6 +878,60 @@ public struct FleetBridgeDispatchItem: Codable, Equatable, Identifiable, Sendabl
         self.exitCode = exitCode
         self.woken = woken
         self.fallback = fallback
+        self.timeoutReason = timeoutReason
+        self.failureExcerpt = failureExcerpt
+        self.promotedJobId = promotedJobId
+    }
+
+    public var inferredTimeoutReason: FleetTimeoutReason? {
+        guard status == .timedOut else { return nil }
+        if let timeoutReason { return timeoutReason }
+        let ch = (routeChannel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if exitCode == nil && !isLocalAgentRunnerJob && ch != "local" {
+            return .channelTimeout
+        }
+        return .execTimeout
+    }
+
+    public var formattedDurationText: String? {
+        guard let ms = durationMs, ms > 0 else { return nil }
+        if ms < 1000 { return "\(ms)ms" }
+        let sec = Double(ms) / 1000.0
+        if sec < 60 { return String(format: "%.1fs", sec) }
+        return String(format: "%.1fm", sec / 60.0)
+    }
+
+    public var compactTimeoutBadgeText: String {
+        let prefix = (inferredTimeoutReason ?? .execTimeout).shortBadgeTitle
+        if let dur = formattedDurationText {
+            return "\(prefix) · \(dur)"
+        }
+        return prefix
+    }
+
+    public var cleanedFailureExcerpt: String? {
+        guard let raw = failureExcerpt?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    public var diagnosticHeadline: String? {
+        switch status {
+        case .timedOut:
+            return inferredTimeoutReason?.diagnosticExplanation
+        case .failed:
+            return exitCode.map { "进程非零退出（退出码 \($0)）" } ?? "任务执行失败"
+        case .unknown:
+            return "远端任务状态未能回收确认"
+        case .started, .completed:
+            return nil
+        }
+    }
+
+    public var hasDiagnosticDetails: Bool {
+        guard status == .timedOut || status == .failed || status == .unknown else { return false }
+        return diagnosticHeadline != nil || cleanedFailureExcerpt != nil
     }
 
     public var isLocalAgentRunnerJob: Bool {

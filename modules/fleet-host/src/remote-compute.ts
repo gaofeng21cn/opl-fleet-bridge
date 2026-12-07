@@ -17,9 +17,12 @@ import { matrixBus } from './matrix-bus.ts';
 import { REMOTE_WORKER } from './remote-compute-worker.ts';
 import {
   classifyTaskCategory,
+  extractFailureExcerpt,
   extractWorkerMetricsTrailer,
   inferAdvisoryPrefer,
+  resolveDefaultExecTimeoutSec,
   WORKER_METRICS_TRAILER_PREFIX,
+  type TimeoutReason,
   type WorkerResourceMetrics,
 } from './task-telemetry.ts';
 import {
@@ -94,7 +97,23 @@ interface RunStreamHooks {
 const HOST_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/i;
 const SSH_ALIAS = /^[a-z0-9][a-z0-9._-]{0,119}$/i;
 const MAX_OUTPUT = 262_144;
-const SSH_FLAGS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'ConnectionAttempts=1', '-T'];
+const SSH_FLAGS = [
+  '-o',
+  'BatchMode=yes',
+  '-o',
+  'ConnectTimeout=8',
+  '-o',
+  'ConnectionAttempts=1',
+  '-o',
+  'ServerAliveInterval=10',
+  '-o',
+  'ServerAliveCountMax=3',
+  '-T',
+];
+
+function outerWorkerTimeoutMs(host: Host, innerTimeoutSec: number): number {
+  return innerTimeoutSec * 1000 + (host.isLocal ? 5_000 : 12_000);
+}
 
 function object(value: unknown): Fields {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
@@ -439,6 +458,9 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
     if (execRuntime === 'windows' && !hostSupportsWindowsRuntime(host)) {
       throw new Error(`目标主机 ${host.id} 不支持 runtime="windows"（需具备 windows / wsl 双轨能力）。`);
     }
+    if (args.auto_promote_to_job !== undefined && typeof args.auto_promote_to_job !== 'boolean') {
+      throw new Error('auto_promote_to_job 必须是布尔值。');
+    }
     const argv = commandArguments(args, blacklist, true, execRuntime);
     const isWinDriveCwd = execRuntime === 'windows' && cwd !== undefined && /^[A-Za-z]:[\\/]/.test(cwd);
     if (isWinDriveCwd) {
@@ -459,23 +481,47 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
             cwd === undefined && host.roots === undefined,
           )
         : undefined;
-    const timeout = integer(args.timeout_sec, 30, 1, 600, 'timeout_sec');
-    const limit = integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
     const rawSummary = redactRouteText(host, summarizeCommand(args));
     const summary = execRuntime === 'windows' ? `[win] ${rawSummary}` : rawSummary;
     const taskCategory = classifyTaskCategory(rawSummary, { argv, cwd, prefer, requires });
+    const hasExplicitTimeout = args.timeout_sec !== undefined;
+    const timeout = hasExplicitTimeout
+      ? integer(args.timeout_sec, 30, 1, 600, 'timeout_sec')
+      : resolveDefaultExecTimeoutSec(taskCategory);
+    const idleTimeout =
+      args.idle_timeout_sec === undefined
+        ? undefined
+        : integer(args.idle_timeout_sec, 60, 1, 600, 'idle_timeout_sec');
+    const promoteAfterExplicit =
+      args.promote_after_sec === undefined
+        ? undefined
+        : integer(args.promote_after_sec, 30, 1, 600, 'promote_after_sec');
+    const autoPromote =
+      args.auto_promote_to_job === true ||
+      (args.auto_promote_to_job === undefined && promoteAfterExplicit !== undefined);
+    const promoteAfterSec =
+      promoteAfterExplicit ?? (hasExplicitTimeout ? timeout : Math.min(30, timeout));
+    const promotedJobTimeout =
+      hasExplicitTimeout && timeout > promoteAfterSec ? timeout : undefined;
+    const limit = integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
+    const leaseDefaultTtl = autoPromote
+      ? Math.max(3600, (promotedJobTimeout ?? timeout) + 300)
+      : Math.max(300, timeout + 120);
     const leaseSetup = await maybeAcquireLease(
       host,
       args,
-      Math.max(300, timeout + 120),
+      leaseDefaultTtl,
       execRuntime === 'windows' ? 'rc-win-exec' : 'rc-exec',
+      autoPromote && Boolean(selection),
     );
     let leaseReleased: boolean | undefined;
+    let leaseRetainedByJob = false;
     const startedAt = new Date().toISOString();
     const execRunId = 'rc-exec-' + randomBytes(6).toString('hex');
     const prov = resolveOriginProvenance(args);
     const trimmedCmd = rawSummary.trim();
     const isQuickProbe =
+      !autoPromote &&
       execRuntime !== 'windows' &&
       (trimmedCmd === 'true' || trimmedCmd === 'pwd' || trimmedCmd === 'hostname' || trimmedCmd === 'uname -a' ||
         (trimmedCmd.startsWith('printf ') && /(-ok|job-done|probe|ping)/.test(trimmedCmd)));
@@ -529,6 +575,7 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
       );
     }
     let recordedTerminal = false;
+    let caughtExecErr: unknown;
     let stderrHold = '';
     const streamHooks: RunStreamHooks = {
       stderrLimit: limit + 4096,
@@ -555,6 +602,199 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
           }),
     };
     try {
+      if (autoPromote) {
+        const candidateJobId = Date.now() + '-' + randomBytes(8).toString('hex');
+        const streamLive = !isQuickProbe && matrixBus.subscriberCount > 0;
+        const { value: promoRes, channel } = await workerJsonWithChannel(
+          host,
+          'exec_or_promote',
+          {
+            id: candidateJobId,
+            argv,
+            cwd: workerCwd,
+            max_output_bytes: limit,
+            promote_after: promoteAfterSec,
+            started_at: startedAt,
+            summary,
+            stream_live: streamLive,
+            ...(execRuntime === 'windows' ? { runtime: 'windows', encoded_command: encodedCommand } : {}),
+            ...(leaseSetup.lease ? { lease: leaseSetup.lease } : {}),
+            ...(promotedJobTimeout !== undefined ? { job_timeout: promotedJobTimeout } : {}),
+            ...(idleTimeout !== undefined ? { idle_timeout: idleTimeout } : {}),
+          },
+          outerWorkerTimeoutMs(host, promoteAfterSec),
+          streamLive ? (chunk) => matrixBus.appendChunk(execRunId, 'stdout', chunk, hostSecrets) : undefined,
+        );
+        if (promoRes.promoted === true) {
+          const jobId = string(promoRes.job_id) || candidateJobId;
+          const nextOffset = typeof promoRes.next_offset === 'number' ? promoRes.next_offset : 0;
+          const stdoutSoFar = typeof promoRes.stdout === 'string' ? promoRes.stdout : '';
+          const stderrSoFar = typeof promoRes.stderr === 'string' ? promoRes.stderr : '';
+          leaseRetainedByJob = true;
+          const promotedAt = new Date().toISOString();
+          if (!isQuickProbe) {
+            unregisterInflightRemoteJob(execRunId);
+            matrixBus.removePane(execRunId);
+          }
+          matrixBus.startPane(
+            {
+              paneId: 'rc-job-' + jobId,
+              executedOn: host.id,
+              routeChannel: host.isLocal ? 'local' : 'job',
+              originCarrier: prov.originCarrier,
+              originContext: prov.originContext || (cwd ? cwdBasename(cwd) : null),
+              taskCategory,
+              commandSummary: summary,
+              startedAt,
+              woken: selection?.woken === true,
+            },
+            hostSecrets,
+          );
+          if (stdoutSoFar) matrixBus.appendChunk('rc-job-' + jobId, 'stdout', stdoutSoFar, hostSecrets);
+          if (stderrSoFar) matrixBus.appendChunk('rc-job-' + jobId, 'stderr', stderrSoFar, hostSecrets);
+          trackMatrixBackgroundJob(jobId, host.id, nextOffset);
+          registerInflightRemoteJob({
+            job_id: jobId,
+            run_id: 'rc-job-' + jobId,
+            kind: 'job',
+            host_id: host.id,
+            started_at: startedAt,
+            summary,
+            cwd,
+            origin_node: prov.originNode,
+            origin_carrier: prov.originCarrier,
+            origin_context: prov.originContext ?? undefined,
+            route_channel: channel,
+            woken: selection?.woken === true,
+          });
+          recordedTerminal = true;
+          await recordFleetRunHistory(host, {
+            runId: 'rc-job-' + jobId,
+            status: 'started',
+            summary,
+            cwd,
+            exitCode: null,
+            timedOut: false,
+            startedAt,
+            finishedAt: promotedAt,
+            dispatchId: leaseSetup.lease?.lease_id,
+            score: selection?.score,
+            requires,
+            prefer,
+            autoPreferApplied,
+            taskCategory,
+            originNode: prov.originNode,
+            originCarrier: prov.originCarrier,
+            originContext: prov.originContext ?? undefined,
+            routeChannel: channel,
+            woken: selection?.woken === true,
+            wakeMs: selection?.wake_ms,
+            isBackgroundOrRepoJob: true,
+            promotedJobId: jobId,
+            removeRunId: execRunId,
+          });
+          return {
+            host_id: host.id,
+            channel,
+            ...(args.runtime !== undefined || execRuntime === 'windows' ? { runtime: execRuntime } : {}),
+            status: 'promoted_to_job',
+            promoted_to_job: true,
+            job_id: jobId,
+            pid: typeof promoRes.pid === 'number' ? promoRes.pid : null,
+            exit_code: null,
+            timed_out: false,
+            stdout: stdoutSoFar,
+            stderr: stderrSoFar,
+            next_offset: nextOffset,
+            hint: `命令在 ${promoteAfterSec}s 同步窗口内仍在运行，已无缝转为后台任务 ${jobId}；请使用 remote_job_status(host="${host.id}", job_id="${jobId}") 轮询后续输出与终态。`,
+            ...(selection ? { selection } : {}),
+            ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id, lease_retained_by_job: true } : {}),
+            ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
+          };
+        }
+        const finishedAt = new Date().toISOString();
+        const exitCode = typeof promoRes.exit_code === 'number' ? promoRes.exit_code : 1;
+        const timedOut = promoRes.timed_out === true;
+        const timeoutReason = timedOut
+          ? ((string(promoRes.timeout_reason) as TimeoutReason | undefined) ?? 'exec_timeout')
+          : undefined;
+        const finalStatus = timedOut ? 'timed_out' : exitCode === 0 ? 'completed' : 'failed';
+        const stdoutStr = typeof promoRes.stdout === 'string' ? promoRes.stdout : '';
+        const stderrStr = typeof promoRes.stderr === 'string' ? promoRes.stderr : '';
+        const stdoutTrunc = promoRes.stdout_truncated === true;
+        const stderrTrunc = promoRes.stderr_truncated === true;
+        const rawMetrics = object(promoRes.metrics);
+        const promoMetrics: WorkerResourceMetrics = {
+          ...(typeof rawMetrics.exec_ms === 'number' ? { exec_ms: rawMetrics.exec_ms } : {}),
+          ...(typeof rawMetrics.peak_rss_mb === 'number' ? { peak_rss_mb: rawMetrics.peak_rss_mb } : {}),
+          ...(typeof rawMetrics.cpu_user_ms === 'number' ? { cpu_user_ms: rawMetrics.cpu_user_ms } : {}),
+          ...(typeof rawMetrics.cpu_sys_ms === 'number' ? { cpu_sys_ms: rawMetrics.cpu_sys_ms } : {}),
+          ...(typeof rawMetrics.load_1m === 'number' ? { load_1m: rawMetrics.load_1m } : {}),
+          ...(typeof rawMetrics.worker_timed_out === 'boolean' ? { worker_timed_out: rawMetrics.worker_timed_out } : {}),
+          ...(timeoutReason ? { timeout_reason: timeoutReason } : {}),
+        };
+        if (!isQuickProbe) {
+          if (!streamLive) {
+            if (stdoutStr) matrixBus.appendChunk(execRunId, 'stdout', stdoutStr, hostSecrets);
+            if (stderrStr) matrixBus.appendChunk(execRunId, 'stderr', stderrStr, hostSecrets);
+          }
+          unregisterInflightRemoteJob(execRunId);
+          matrixBus.completePane({
+            paneId: execRunId,
+            status: finalStatus,
+            exitCode,
+            finishedAt,
+            peakRssMb: promoMetrics.peak_rss_mb ?? null,
+          });
+        }
+        recordedTerminal = true;
+        const failureExcerpt =
+          finalStatus === 'completed' ? null : extractFailureExcerpt(stderrStr, stdoutStr, hostSecrets);
+        await recordFleetRunHistory(host, {
+          runId: execRunId,
+          status: finalStatus,
+          summary,
+          cwd,
+          exitCode,
+          timedOut,
+          timeoutReason,
+          failureExcerpt,
+          startedAt,
+          finishedAt,
+          dispatchId: leaseSetup.lease?.lease_id,
+          score: selection?.score,
+          requires,
+          prefer,
+          autoPreferApplied,
+          taskCategory,
+          originNode: prov.originNode,
+          originCarrier: prov.originCarrier,
+          originContext: prov.originContext ?? undefined,
+          routeChannel: channel,
+          woken: selection?.woken === true,
+          wakeMs: selection?.wake_ms,
+          metrics: promoMetrics,
+          isBackgroundOrRepoJob: false,
+        });
+        return {
+          host_id: host.id,
+          channel,
+          exit_code: exitCode,
+          ...(args.runtime !== undefined || execRuntime === 'windows' ? { runtime: execRuntime } : {}),
+          promoted_to_job: false,
+          timed_out: timedOut,
+          ...(timeoutReason ? { timeout_reason: timeoutReason } : {}),
+          stdout: stdoutStr,
+          stderr: stderrStr,
+          stdout_truncated: stdoutTrunc,
+          stderr_truncated: stderrTrunc,
+          ...(selection ? { selection } : {}),
+          ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
+          ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
+          ...(leaseSetup.lease ? { lease_released: (leaseReleased = await releaseFleetLease(leaseSetup.lease)) } : {}),
+        };
+      }
+
       const { result, channel } = await runWorker(
         host,
         'exec',
@@ -562,10 +802,11 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
           argv,
           cwd: workerCwd,
           timeout,
+          ...(idleTimeout !== undefined ? { idle_timeout: idleTimeout } : {}),
           emit_metrics: true,
           ...(execRuntime === 'windows' ? { runtime: 'windows', encoded_command: encodedCommand } : {}),
         },
-        timeout * 1000 + 500,
+        outerWorkerTimeoutMs(host, timeout),
         limit,
         undefined,
         streamHooks,
@@ -574,14 +815,40 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
         matrixBus.appendChunk(execRunId, 'stderr', stderrHold, hostSecrets);
       }
       const rawFullStderr = result.stderr.toString('utf8');
-      const { cleanStderr: strippedStderrStr, metrics } = extractWorkerMetricsTrailer(rawFullStderr);
+      const { cleanStderr: strippedStderrStr, metrics, hasTrailer } =
+        extractWorkerMetricsTrailer(rawFullStderr);
       const strippedStderrBuf = Buffer.from(strippedStderrStr, 'utf8');
       const stderrTruncated = strippedStderrBuf.length > limit;
       const boundedStderrBuf = stderrTruncated ? strippedStderrBuf.subarray(0, limit) : strippedStderrBuf;
 
       const finishedAt = new Date().toISOString();
-      const timedOut = result.timedOut || result.code === 124;
+      let timedOut = false;
+      let timeoutReason: TimeoutReason | undefined;
+      if (result.timedOut) {
+        timedOut = true;
+        timeoutReason = 'channel_timeout';
+      } else if (hasTrailer) {
+        if (metrics.worker_timed_out === true) {
+          timedOut = true;
+          timeoutReason = metrics.timeout_reason ?? 'exec_timeout';
+        }
+      } else if (result.code === 124) {
+        timedOut = true;
+        timeoutReason = 'exec_timeout';
+      }
       const finalStatus = timedOut ? 'timed_out' : result.code === 0 ? 'completed' : 'failed';
+      const stdoutStr = redactRouteText(host, textOutput(result.stdout, result.stdoutTruncated));
+      const stderrStr =
+        result.code === 255
+          ? transportDiagnostic(host, boundedStderrBuf)
+          : redactRouteText(host, textOutput(boundedStderrBuf, stderrTruncated));
+      const failureExcerpt =
+        finalStatus === 'completed'
+          ? null
+          : extractFailureExcerpt(stderrStr, stdoutStr, hostSecrets) ??
+            (timedOut && timeoutReason === 'channel_timeout'
+              ? '外层 SSH/进程通道响应超时，远端未在宽限窗口内回传终态。'
+              : null);
       if (!isQuickProbe) {
         unregisterInflightRemoteJob(execRunId);
         matrixBus.completePane({
@@ -600,6 +867,8 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
         cwd,
         exitCode: result.code,
         timedOut,
+        timeoutReason,
+        failureExcerpt,
         startedAt,
         finishedAt,
         dispatchId: leaseSetup.lease?.lease_id,
@@ -618,23 +887,38 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
         isBackgroundOrRepoJob: false,
       });
       return {
-        host_id: host.id, channel, exit_code: result.code,
+        host_id: host.id,
+        channel,
+        exit_code: result.code,
         ...(args.runtime !== undefined || execRuntime === 'windows' ? { runtime: execRuntime } : {}),
         timed_out: timedOut,
-        stdout: redactRouteText(host, textOutput(result.stdout, result.stdoutTruncated)),
-        stderr: result.code === 255 ? transportDiagnostic(host, boundedStderrBuf)
-          : redactRouteText(host, textOutput(boundedStderrBuf, stderrTruncated)),
-        stdout_truncated: result.stdoutTruncated, stderr_truncated: stderrTruncated,
+        ...(timeoutReason ? { timeout_reason: timeoutReason } : {}),
+        stdout: stdoutStr,
+        stderr: stderrStr,
+        stdout_truncated: result.stdoutTruncated,
+        stderr_truncated: stderrTruncated,
         ...(selection ? { selection } : {}),
         ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
         ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
-        ...(leaseSetup.lease ? { lease_released: leaseReleased = await releaseFleetLease(leaseSetup.lease) } : {}),
+        ...(leaseSetup.lease ? { lease_released: (leaseReleased = await releaseFleetLease(leaseSetup.lease)) } : {}),
       };
+    } catch (err) {
+      caughtExecErr = err;
+      throw err;
     } finally {
       if (!isQuickProbe && !recordedTerminal) {
         unregisterInflightRemoteJob(execRunId);
         const failAt = new Date().toISOString();
-        matrixBus.completePane({ paneId: execRunId, status: 'failed', exitCode: 1, finishedAt: failAt });
+        const errMsg = caughtExecErr instanceof Error ? caughtExecErr.message : String(caughtExecErr ?? '');
+        const isOuterTimeout = /远端操作超时/.test(errMsg);
+        const failStatus = isOuterTimeout ? 'timed_out' : 'failed';
+        const failReason: TimeoutReason | undefined = isOuterTimeout ? 'channel_timeout' : undefined;
+        matrixBus.completePane({
+          paneId: execRunId,
+          status: failStatus,
+          exitCode: isOuterTimeout ? null : 1,
+          finishedAt: failAt,
+        });
         recordBridgeDispatchAndNotify(
           {
             run_id: execRunId,
@@ -644,18 +928,20 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
             executed_on: host.id,
             route_channel: host.isLocal ? 'local' : null,
             command_summary: summary,
-            status: 'failed',
+            status: failStatus,
             started_at: startedAt,
             finished_at: failAt,
             duration_ms: Math.max(0, Date.parse(failAt) - Date.parse(startedAt)) || 0,
-            exit_code: 1,
+            exit_code: isOuterTimeout ? null : 1,
             woken: selection?.woken === true,
             fallback: false,
+            ...(failReason ? { timeout_reason: failReason } : {}),
+            failure_excerpt: extractFailureExcerpt(errMsg, '', hostSecrets),
           },
           { isBackgroundOrRepoJob: false },
         );
       }
-      if (leaseSetup.lease && leaseReleased === undefined) {
+      if (leaseSetup.lease && !leaseRetainedByJob && leaseReleased === undefined) {
         await releaseFleetLease(leaseSetup.lease);
       }
     }
@@ -666,13 +952,31 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
     const startedAt = new Date().toISOString();
     const summary = redactRouteText(host, summarizeCommand(args));
     const taskCategory = classifyTaskCategory(summary, { argv, cwd, prefer, requires });
-    const leaseSetup = await maybeAcquireLease(host, args, 3600, 'rc-job-' + id, Boolean(selection));
+    const jobTimeoutSec =
+      args.timeout_sec === undefined
+        ? undefined
+        : integer(args.timeout_sec, 3600, 1, 86_400, 'timeout_sec');
+    const jobIdleTimeoutSec =
+      args.idle_timeout_sec === undefined
+        ? undefined
+        : integer(args.idle_timeout_sec, 600, 5, 86_400, 'idle_timeout_sec');
+    const defaultLeaseTtl = jobTimeoutSec ? Math.min(86_400, Math.max(3600, jobTimeoutSec + 300)) : 3600;
+    const leaseSetup = await maybeAcquireLease(host, args, defaultLeaseTtl, 'rc-job-' + id, Boolean(selection));
     let response: Fields;
+    let channel: 'local' | 'lan' | 'tailscale_or_ssh' | null = host.isLocal ? 'local' : null;
     try {
-      response = await workerJson(host, 'start', {
-        id, argv, cwd, started_at: startedAt, summary,
+      const started = await workerJsonWithChannel(host, 'start', {
+        id,
+        argv,
+        cwd,
+        started_at: startedAt,
+        summary,
         ...(leaseSetup.lease ? { lease: leaseSetup.lease } : {}),
+        ...(jobTimeoutSec !== undefined ? { timeout: jobTimeoutSec } : {}),
+        ...(jobIdleTimeoutSec !== undefined ? { idle_timeout: jobIdleTimeoutSec } : {}),
       });
+      response = started.value;
+      channel = started.channel;
     } catch (err) {
       if (leaseSetup.lease) await releaseFleetLease(leaseSetup.lease);
       throw err;
@@ -695,12 +999,16 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
     trackMatrixBackgroundJob(id, host.id);
     registerInflightRemoteJob({
       job_id: id,
+      run_id: 'rc-job-' + id,
+      kind: 'job',
       host_id: host.id,
       started_at: startedAt,
       summary,
       cwd,
+      origin_node: prov.originNode,
       origin_carrier: prov.originCarrier,
       origin_context: prov.originContext ?? undefined,
+      route_channel: channel,
       woken: selection?.woken === true,
     });
     await recordFleetRunHistory(host, {
@@ -721,6 +1029,7 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
       originNode: prov.originNode,
       originCarrier: prov.originCarrier,
       originContext: prov.originContext ?? undefined,
+      routeChannel: channel,
       woken: selection?.woken === true,
       wakeMs: selection?.wake_ms,
       isBackgroundOrRepoJob: true,
@@ -728,6 +1037,8 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
     return {
       ...response,
       host_id: host.id,
+      ...(jobTimeoutSec !== undefined ? { timeout_sec: jobTimeoutSec } : {}),
+      ...(jobIdleTimeoutSec !== undefined ? { idle_timeout_sec: jobIdleTimeoutSec } : {}),
       ...(selection ? { selection } : {}),
       ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
       ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
@@ -983,9 +1294,13 @@ async function runWorker(
   hooks?: RunStreamHooks,
 ) {
   const options = JSON.stringify({ ...fields, roots: host.roots });
+  const needsWorkerSource =
+    action === 'start' ||
+    action === 'exec_or_promote' ||
+    (action === 'repo_run' && fields.mode === 'job');
   if (host.isLocal) {
     const args = ['-c', REMOTE_WORKER, action, options];
-    if (action === 'start' || (action === 'repo_run' && fields.mode === 'job')) args.push(REMOTE_WORKER);
+    if (needsWorkerSource) args.push(REMOTE_WORKER);
     const localHome = home();
     const result = await run(
       localPythonExecutable(),
@@ -1003,7 +1318,7 @@ async function runWorker(
   const route = await selectRoute(host);
   if (!route.alias) throw new Error('该主机没有可用的 SSH 路由。');
   const script = ['python3', '-c', quote(REMOTE_WORKER), quote(action), quote(options)];
-  if (action === 'start' || (action === 'repo_run' && fields.mode === 'job')) script.push(quote(REMOTE_WORKER));
+  if (needsWorkerSource) script.push(quote(REMOTE_WORKER));
   const command = script.join(' ');
   if (Buffer.byteLength(command) > 120_000) throw new Error('编码后的远端参数过长。');
   const result = await ssh(route.alias, command, timeoutMs, limit, input, hooks);
@@ -1029,17 +1344,17 @@ function checkWorkerResult(host: Host, result: ProcessResult): void {
   }
 }
 
-async function workerJson(
+async function workerJsonWithChannel(
   host: Host,
   action: string,
   fields: Fields,
   timeoutMs = 30_000,
   onLiveChunk?: (chunk: string) => void,
-) {
+): Promise<{ value: Fields; channel: 'local' | 'lan' | 'tailscale_or_ssh' | null }> {
   // JSON escapes can take up to six bytes per log byte, for each of two streams.
   const limit = action === 'status'
     ? Number(fields.tail) * 12 + 4096
-    : action === 'repo_run' && fields.mode === 'sync'
+    : (action === 'repo_run' && fields.mode === 'sync') || action === 'exec_or_promote'
       ? Number(fields.max_output_bytes || 32768) * 12 + 8192
       : 32_768;
   let liveBuf = '';
@@ -1059,7 +1374,7 @@ async function workerJson(
         },
       }
     : undefined;
-  const { result } = await runWorker(host, action, fields, timeoutMs, limit, undefined, hooks);
+  const { result, channel } = await runWorker(host, action, fields, timeoutMs, limit, undefined, hooks);
   if (onLiveChunk && liveBuf.startsWith('__OPL_LIVE__:')) {
     onLiveChunk(liveBuf.slice('__OPL_LIVE__:'.length));
   }
@@ -1079,6 +1394,17 @@ async function workerJson(
   for (const field of ['output', 'stdout', 'stderr']) {
     if (typeof value[field] === 'string') value[field] = redactRouteText(host, value[field]);
   }
+  return { value, channel };
+}
+
+async function workerJson(
+  host: Host,
+  action: string,
+  fields: Fields,
+  timeoutMs = 30_000,
+  onLiveChunk?: (chunk: string) => void,
+): Promise<Fields> {
+  const { value } = await workerJsonWithChannel(host, action, fields, timeoutMs, onLiveChunk);
   return value;
 }
 
@@ -1134,6 +1460,11 @@ async function recordFleetRunHistory(host: Host, entry: {
   cwd?: string;
   exitCode: number | null;
   timedOut: boolean;
+  timeoutReason?: TimeoutReason;
+  failureExcerpt?: string | null;
+  promotedJobId?: string | null;
+  removeRunId?: string;
+  stateRoot?: string;
   startedAt: string;
   finishedAt: string;
   dispatchId?: string;
@@ -1169,8 +1500,15 @@ async function recordFleetRunHistory(host: Host, entry: {
       exit_code: entry.exitCode,
       woken: entry.woken === true,
       fallback: false,
+      ...(entry.timeoutReason ? { timeout_reason: entry.timeoutReason } : {}),
+      ...(entry.failureExcerpt ? { failure_excerpt: entry.failureExcerpt } : {}),
+      ...(entry.promotedJobId ? { promoted_job_id: entry.promotedJobId } : {}),
     },
-    { isBackgroundOrRepoJob: entry.isBackgroundOrRepoJob },
+    {
+      stateRoot: entry.stateRoot,
+      isBackgroundOrRepoJob: entry.isBackgroundOrRepoJob,
+      removeRunId: entry.removeRunId,
+    },
   );
   if (host.source === 'companion_config' || process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY === '0') return;
   const executable = fleetExecutable();
@@ -1397,7 +1735,12 @@ function parseLeaseHandle(raw: unknown): LeaseHandle | undefined {
   return { node_id: nodeId, lease_id: leaseId, generation, nonce, owner_task: ownerTask };
 }
 
-async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: Fields): Promise<Fields> {
+async function finalizeJobTerminalResponse(
+  host: Host,
+  id: string,
+  rawResponse: Fields,
+  stateRoot?: string,
+): Promise<Fields> {
   const response: Fields = { ...rawResponse, host_id: host.id };
   const activeLease = parseLeaseHandle(response._active_lease);
   delete response._active_lease;
@@ -1424,13 +1767,34 @@ async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: 
     }
     return response;
   }
-  const inflight = unregisterInflightRemoteJob(id);
+  const inflight = unregisterInflightRemoteJob(id, stateRoot);
   const finishedAt = string(terminalEvent.finished_at) ?? new Date().toISOString();
   const startedAt = string(terminalEvent.started_at) ?? inflight?.started_at ?? finishedAt;
   const summary = string(terminalEvent.summary) ?? inflight?.summary ?? `remote-job ${id}`;
   const cwd = string(terminalEvent.cwd) ?? inflight?.cwd;
   const exitCode = typeof response.exit_code === 'number' && Number.isInteger(response.exit_code)
     ? response.exit_code : null;
+  const isTimedOut = response.status === 'timed_out' || response.timed_out === true;
+  const terminalStatus: 'completed' | 'failed' | 'timed_out' =
+    response.status === 'completed' ? 'completed' : isTimedOut ? 'timed_out' : 'failed';
+  const timeoutReason: TimeoutReason | undefined = isTimedOut
+    ? (((string(terminalEvent.timeout_reason) ?? string(response.timeout_reason)) as TimeoutReason | undefined) ??
+      'exec_timeout')
+    : undefined;
+  if (timeoutReason && response.timeout_reason === undefined) {
+    response.timeout_reason = timeoutReason;
+  }
+  if (isTimedOut && response.timed_out === undefined) {
+    response.timed_out = true;
+  }
+  const failureExcerpt =
+    terminalStatus === 'completed'
+      ? null
+      : extractFailureExcerpt(
+          typeof response.stderr === 'string' ? response.stderr : '',
+          typeof response.output === 'string' ? response.output : '',
+          hostSecrets,
+        );
   const lease = parseLeaseHandle(terminalEvent.lease);
   const rawMetrics = object(terminalEvent.metrics);
   const jobMetrics: WorkerResourceMetrics = {
@@ -1439,26 +1803,32 @@ async function finalizeJobTerminalResponse(host: Host, id: string, rawResponse: 
     ...(typeof rawMetrics.cpu_user_ms === 'number' ? { cpu_user_ms: rawMetrics.cpu_user_ms } : {}),
     ...(typeof rawMetrics.cpu_sys_ms === 'number' ? { cpu_sys_ms: rawMetrics.cpu_sys_ms } : {}),
     ...(typeof rawMetrics.load_1m === 'number' ? { load_1m: rawMetrics.load_1m } : {}),
+    ...(typeof rawMetrics.worker_timed_out === 'boolean' ? { worker_timed_out: rawMetrics.worker_timed_out } : {}),
+    ...(timeoutReason ? { timeout_reason: timeoutReason } : {}),
   };
   untrackMatrixBackgroundJob(id);
   matrixBus.completePane({
     paneId,
-    status: response.status === 'completed' ? 'completed' : 'failed',
+    status: terminalStatus,
     exitCode,
     finishedAt,
     peakRssMb: jobMetrics.peak_rss_mb ?? null,
   });
   await recordFleetRunHistory(host, {
     runId: 'rc-job-' + id,
-    status: response.status === 'completed' ? 'completed' : 'failed',
+    status: terminalStatus,
     summary,
     cwd,
     exitCode,
-    timedOut: false,
+    timedOut: isTimedOut,
+    timeoutReason,
+    failureExcerpt,
+    stateRoot,
     startedAt,
     finishedAt,
     dispatchId: lease?.lease_id,
     taskCategory: classifyTaskCategory(summary, { cwd }),
+    originNode: inflight?.origin_node,
     originCarrier: inflight?.origin_carrier,
     originContext: inflight?.origin_context,
     routeChannel: inflight?.route_channel ?? null,
@@ -1635,12 +2005,27 @@ async function executeRepoRun(
   const keepWorktree = args.keep_worktree === true;
   const workspaceRoot = optionalString(args.cwd, 'cwd');
   const argv = commandArguments(args, blacklist, true);
-  const timeout = integer(args.timeout_sec, 120, 1, 600, 'timeout_sec');
+  const timeout = mode === 'sync' ? integer(args.timeout_sec, 120, 1, 600, 'timeout_sec') : 120;
+  const jobTimeoutSec =
+    mode === 'job' && args.timeout_sec !== undefined
+      ? integer(args.timeout_sec, 3600, 1, 86_400, 'timeout_sec')
+      : undefined;
+  const idleTimeout =
+    args.idle_timeout_sec === undefined
+      ? undefined
+      : mode === 'job'
+        ? integer(args.idle_timeout_sec, 600, 5, 86_400, 'idle_timeout_sec')
+        : integer(args.idle_timeout_sec, 60, 1, 600, 'idle_timeout_sec');
   const limit = integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
   const summary = redactRouteText(host, `${repoName}: ${summarizeCommand(args)}`);
   const startedAt = new Date().toISOString();
   const jobId = Date.now() + '-' + randomBytes(8).toString('hex');
-  const defaultTtl = mode === 'job' ? 3600 : Math.max(300, timeout + 180);
+  const defaultTtl =
+    mode === 'job'
+      ? jobTimeoutSec
+        ? Math.min(86_400, Math.max(3600, jobTimeoutSec + 300))
+        : 3600
+      : Math.max(300, timeout + 180);
   const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
   const explicitPrefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
   const prefer = explicitPrefer.length ? explicitPrefer : (selection?.effective_prefer ?? []);
@@ -1705,7 +2090,7 @@ async function executeRepoRun(
 
   try {
     const streamLive = mode === 'sync' && matrixBus.subscriberCount > 0;
-    const response = await workerJson(
+    const { value: response, channel } = await workerJsonWithChannel(
       host,
       'repo_run',
       {
@@ -1718,6 +2103,8 @@ async function executeRepoRun(
         id: jobId,
         argv,
         timeout,
+        ...(jobTimeoutSec !== undefined ? { job_timeout: jobTimeoutSec } : {}),
+        ...(idleTimeout !== undefined ? { idle_timeout: idleTimeout } : {}),
         max_output_bytes: limit,
         started_at: startedAt,
         summary,
@@ -1747,12 +2134,16 @@ async function executeRepoRun(
       trackMatrixBackgroundJob(jobId, host.id);
       registerInflightRemoteJob({
         job_id: jobId,
+        run_id: 'rc-job-' + jobId,
+        kind: 'repo_job',
         host_id: host.id,
         started_at: startedAt,
         summary,
         cwd: repoName,
+        origin_node: prov.originNode,
         origin_carrier: prov.originCarrier,
         origin_context: prov.originContext ?? undefined,
+        route_channel: channel,
         woken: selection?.woken === true,
       });
       await recordFleetRunHistory(host, {
@@ -1783,12 +2174,19 @@ async function executeRepoRun(
         host_id: host.id,
         repo_name: repoName,
         mode,
+        ...(jobTimeoutSec !== undefined ? { timeout_sec: jobTimeoutSec } : {}),
+        ...(idleTimeout !== undefined ? { idle_timeout_sec: idleTimeout } : {}),
         ...(selection ? { selection } : {}),
         ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
         ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
       };
     }
-    const timedOut = response.timed_out === true || response.exit_code === 124;
+    const timedOut =
+      response.timed_out === true ||
+      (response.worker_timed_out === undefined && response.exit_code === 124);
+    const timeoutReason: TimeoutReason | undefined = timedOut
+      ? ((string(response.timeout_reason) as TimeoutReason | undefined) ?? 'exec_timeout')
+      : undefined;
     const exitCode = typeof response.exit_code === 'number' ? response.exit_code : null;
     const finalStatus = timedOut ? 'timed_out' : exitCode === 0 ? 'completed' : 'failed';
     if (!streamLive) {
@@ -1806,7 +2204,17 @@ async function executeRepoRun(
       ...(typeof response.cpu_user_ms === 'number' ? { cpu_user_ms: response.cpu_user_ms } : {}),
       ...(typeof response.cpu_sys_ms === 'number' ? { cpu_sys_ms: response.cpu_sys_ms } : {}),
       ...(typeof response.load_1m === 'number' ? { load_1m: response.load_1m } : {}),
+      ...(typeof response.worker_timed_out === 'boolean' ? { worker_timed_out: response.worker_timed_out } : {}),
+      ...(timeoutReason ? { timeout_reason: timeoutReason } : {}),
     };
+    const failureExcerpt =
+      finalStatus === 'completed'
+        ? null
+        : extractFailureExcerpt(
+            typeof response.stderr === 'string' ? response.stderr : '',
+            typeof response.stdout === 'string' ? response.stdout : '',
+            hostSecrets,
+          );
     unregisterInflightRemoteJob(syncRepoRunId);
     matrixBus.completePane({
       paneId: syncRepoRunId,
@@ -1823,6 +2231,8 @@ async function executeRepoRun(
       cwd: repoName,
       exitCode,
       timedOut,
+      timeoutReason,
+      failureExcerpt,
       startedAt,
       finishedAt,
       dispatchId: leaseSetup.lease?.lease_id,
@@ -1847,6 +2257,7 @@ async function executeRepoRun(
       host_id: host.id,
       repo_name: repoName,
       mode,
+      ...(timeoutReason && response.timeout_reason === undefined ? { timeout_reason: timeoutReason } : {}),
       ...(selection ? { selection } : {}),
       ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id, lease_released: leaseReleased } : {}),
       ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
@@ -1855,7 +2266,16 @@ async function executeRepoRun(
     if (mode === 'sync' && !repoSyncRecorded) {
       unregisterInflightRemoteJob(syncRepoRunId);
       const failAt = new Date().toISOString();
-      matrixBus.completePane({ paneId: syncRepoRunId, status: 'failed', exitCode: 1, finishedAt: failAt });
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isOuterTimeout = /远端操作超时/.test(errMsg);
+      const failStatus = isOuterTimeout ? 'timed_out' : 'failed';
+      const failReason: TimeoutReason | undefined = isOuterTimeout ? 'channel_timeout' : undefined;
+      matrixBus.completePane({
+        paneId: syncRepoRunId,
+        status: failStatus,
+        exitCode: isOuterTimeout ? null : 1,
+        finishedAt: failAt,
+      });
       recordBridgeDispatchAndNotify(
         {
           run_id: syncRepoRunId,
@@ -1865,13 +2285,15 @@ async function executeRepoRun(
           executed_on: host.id,
           route_channel: host.isLocal ? 'local' : null,
           command_summary: summary,
-          status: 'failed',
+          status: failStatus,
           started_at: startedAt,
           finished_at: failAt,
           duration_ms: Math.max(0, Date.parse(failAt) - Date.parse(startedAt)) || 0,
-          exit_code: 1,
+          exit_code: isOuterTimeout ? null : 1,
           woken: selection?.woken === true,
           fallback: false,
+          ...(failReason ? { timeout_reason: failReason } : {}),
+          failure_excerpt: extractFailureExcerpt(errMsg, '', hostSecrets),
         },
         { isBackgroundOrRepoJob: true },
       );
@@ -2044,8 +2466,8 @@ const matrixJobOffsets = new Map<string, { hostId: string; offset: number }>();
 let matrixJobTailTimer: ReturnType<typeof setInterval> | null = null;
 let matrixTailInFlight = false;
 
-function trackMatrixBackgroundJob(jobId: string, hostId: string): void {
-  matrixJobOffsets.set(jobId, { hostId, offset: 0 });
+function trackMatrixBackgroundJob(jobId: string, hostId: string, initialOffset = 0): void {
+  matrixJobOffsets.set(jobId, { hostId, offset: Math.max(0, initialOffset) });
   syncMatrixJobTailer();
 }
 
@@ -2338,7 +2760,41 @@ export function remoteToolTimeout(name: string, args: Fields): number {
   const autoLease = (name === 'remote_repo_run' || name === 'remote_job_start')
     && args.host === 'auto' && args.acquire_lease !== false;
   const leaseExtra = (args.acquire_lease === true || autoLease) ? 35_000 : 0;
-  if (name === 'remote_exec') return (integer(args.timeout_sec, 30, 1, 600, 'timeout_sec') + 15) * 1000 + wakeExtra + leaseExtra;
+  if (name === 'remote_exec') {
+    if (
+      args.auto_promote_to_job === true ||
+      (args.auto_promote_to_job === undefined && args.promote_after_sec !== undefined)
+    ) {
+      const hasExplicitTimeout = args.timeout_sec !== undefined;
+      const explicitTimeout = hasExplicitTimeout
+        ? integer(args.timeout_sec, 30, 1, 600, 'timeout_sec')
+        : 90;
+      const promoteAfter =
+        args.promote_after_sec !== undefined
+          ? integer(args.promote_after_sec, 30, 1, 600, 'promote_after_sec')
+          : hasExplicitTimeout
+            ? explicitTimeout
+            : Math.min(30, explicitTimeout);
+      const autoPromoteLease = args.host === 'auto' && args.acquire_lease !== false ? 35_000 : 0;
+      return (promoteAfter + 20) * 1000 + wakeExtra + Math.max(leaseExtra, autoPromoteLease);
+    }
+    const hasCmdOrArgv = args.command !== undefined || Array.isArray(args.argv);
+    if (!hasCmdOrArgv) {
+      return (integer(args.timeout_sec, 30, 1, 600, 'timeout_sec') + 15) * 1000 + wakeExtra + leaseExtra;
+    }
+    const effectiveSec =
+      args.timeout_sec !== undefined
+        ? integer(args.timeout_sec, 30, 1, 600, 'timeout_sec')
+        : resolveDefaultExecTimeoutSec(
+            classifyTaskCategory(summarizeCommand(args), {
+              argv: strings(args.argv),
+              cwd: string(args.cwd),
+              prefer: Array.isArray(args.prefer) ? strings(args.prefer) : undefined,
+              requires: Array.isArray(args.requires) ? strings(args.requires) : undefined,
+            }),
+          );
+    return (effectiveSec + 20) * 1000 + wakeExtra + leaseExtra;
+  }
   if (name === 'remote_repo_run') {
     const mode = args.mode === 'job' ? 'job' : 'sync';
     const base = mode === 'job' ? 105_000 : (integer(args.timeout_sec, 120, 1, 600, 'timeout_sec') + 75) * 1000;
@@ -2440,12 +2896,27 @@ export function remoteTools(
         wait_sec: { type: 'integer', minimum: 0, maximum: 600, default: 90, description: '唤醒后等待 SSH 就绪的秒数（省略时优先使用节点 wake_timeout_seconds，WoL 默认 90s）。' },
         force: { type: 'boolean', description: '仅在确需同时唤醒多台 WoL 主机时传 true；默认 false 会在前一台 WoL 主机冷启动窗口或刚上线时阻止并行唤醒备用机。' },
       }, ['host', 'action']),
-    tool('remote_exec', '在已批准目标节点运行短命令（远端经 SSH，本机节点直接在宿主机执行；Windows+WSL2 主机可通过 runtime="windows" 经 WSLInterop 调用原生 PowerShell 并共享单机租约）。提供 argv（推荐）或 command（二选一），支持 host="auto" 一键选机与 allow_wake=true 自动唤醒。',
-      false, true, { command: { type: 'string', description: commandDesc }, argv: argvProp, runtime: runtimeProp, cwd: text,
-        timeout_sec: numeric(1, 600, 30), max_output_bytes: numeric(1, MAX_OUTPUT, 32768), ...selectionProps }, ['host'],
-      {}, true),
-    tool('remote_job_start', '启动可在断连后继续运行的远端后台任务。支持 host="auto" 一键选机（默认自动申请并在结束/终止后释放 Fleet 租约）；显式指定 host 亦支持 allow_wake=true 自动唤醒。', false, true,
-      { command: { type: 'string', description: '要在后台启动的 shell 命令字符串。' }, cwd: text, ...selectionProps }, ['host', 'command'], {}, true),
+    tool('remote_exec', '在已批准目标节点运行短命令（远端经 SSH，本机节点直接在宿主机执行；Windows+WSL2 主机可通过 runtime="windows" 经 WSLInterop 调用原生 PowerShell 并共享单机租约）。提供 argv（推荐）或 command（二选一），支持自适应超时、idle_timeout_sec 输出保活、auto_promote_to_job 超时自动转后台、host="auto" 一键选机与 allow_wake=true 自动唤醒。',
+      false, true, {
+        command: { type: 'string', description: commandDesc },
+        argv: argvProp,
+        runtime: runtimeProp,
+        cwd: text,
+        timeout_sec: { type: 'integer', minimum: 1, maximum: 600, description: '总墙钟超时秒数（省略时按任务类型自适应：探针/git 30s、常规/静态检查 90s、测试/构建/容器/部署 120s、GPU/媒体渲染 180s）。' },
+        idle_timeout_sec: { type: 'integer', minimum: 1, maximum: 600, description: '可选静默超时秒数：stdout/stderr 持续有新输出期间自动续命，连续无输出达到该秒数才判定 idle_timeout（受 timeout_sec 总上限约束）。' },
+        auto_promote_to_job: { type: 'boolean', description: '设为 true 时，若命令在同步等待窗口（promote_after_sec）内仍未结束，不强杀进程，而是无缝转为持久后台任务并返回 job_id。' },
+        promote_after_sec: { type: 'integer', minimum: 1, maximum: 600, description: '配合 auto_promote_to_job 的同步等待秒数（到期未完自动转后台，省略时默认 min(30, timeout_sec)）。' },
+        max_output_bytes: numeric(1, MAX_OUTPUT, 32768),
+        ...selectionProps,
+      }, ['host'], {}, true),
+    tool('remote_job_start', '启动可在断连后继续运行的远端后台任务。支持可选 timeout_sec / idle_timeout_sec、host="auto" 一键选机（默认自动申请并在结束/终止后释放 Fleet 租约）与 allow_wake=true 自动唤醒。', false, true,
+      {
+        command: { type: 'string', description: '要在后台启动的 shell 命令字符串。' },
+        cwd: text,
+        timeout_sec: { type: 'integer', minimum: 1, maximum: 86400, description: '可选后台任务总墙钟超时秒数（省略则不限总时长）。' },
+        idle_timeout_sec: { type: 'integer', minimum: 5, maximum: 86400, description: '可选后台任务静默无输出超时秒数（日志持续增长期间自动续命）。' },
+        ...selectionProps,
+      }, ['host', 'command'], {}, true),
     tool('remote_repo_run', '在远端隔离 git worktree 中执行指定 Git 引用的代码切片任务（fetch + detached worktree + sync 执行并自动清理，或 mode="job" 转后台任务）；提供 argv（推荐）或 command（二选一），host="auto" 时默认自动申请并在完成后释放 Fleet 租约，显式 host 亦支持 allow_wake=true 自动唤醒。',
       false, true, {
         repo_name: text,
@@ -2456,7 +2927,8 @@ export function remoteTools(
         command: { type: 'string', description: commandDesc },
         argv: argvProp,
         cwd: text,
-        timeout_sec: numeric(1, 600, 120),
+        timeout_sec: numeric(1, 86400, 120),
+        idle_timeout_sec: { type: 'integer', minimum: 1, maximum: 86400, description: '可选静默无输出超时秒数（sync 模式 1–600，job 模式 5–86400）。' },
         max_output_bytes: numeric(1, MAX_OUTPUT, 32768),
         ...selectionProps,
       }, ['host', 'repo_name'], {}, true),
@@ -2730,35 +3202,92 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
  * Background reaper for started remote jobs (`remote_job_start` / `remote_repo_run(mode="job")`).
  * Zero network traffic when no in-flight jobs exist.
  */
+const activeReaperStateRoots = new Set<string>();
+const STALE_UNRESOLVABLE_JOB_TTL_MS = 24 * 60 * 60 * 1000;
+
+function closeUnresolvableInflightJob(
+  item: ReturnType<typeof readInflightRemoteJobs>[number],
+  reasonExcerpt: string,
+  stateRoot?: string,
+): void {
+  unregisterInflightRemoteJob(item.job_id, stateRoot);
+  untrackMatrixBackgroundJob(item.job_id);
+  const runId = item.run_id || `rc-job-${item.job_id}`;
+  const finishedAt = new Date().toISOString();
+  matrixBus.completePane({
+    paneId: runId,
+    status: 'failed',
+    exitCode: null,
+    finishedAt,
+  });
+  recordBridgeDispatchAndNotify(
+    {
+      run_id: runId,
+      origin_node: item.origin_node || os.hostname().split('.')[0] || 'local',
+      origin_carrier: item.origin_carrier || 'mcp',
+      origin_context: item.origin_context ?? (item.cwd ? cwdBasename(item.cwd) : null),
+      executed_on: item.host_id,
+      route_channel: item.route_channel ?? null,
+      command_summary: item.summary,
+      status: 'unknown',
+      started_at: item.started_at,
+      finished_at: finishedAt,
+      duration_ms: Math.max(0, Date.parse(finishedAt) - Date.parse(item.started_at)) || 0,
+      exit_code: null,
+      woken: Boolean(item.woken),
+      fallback: false,
+      failure_excerpt: reasonExcerpt,
+    },
+    { stateRoot, isBackgroundOrRepoJob: true },
+  );
+}
+
 export async function reapInflightRemoteJobsOnce(stateRoot?: string): Promise<number> {
   const jobs = readInflightRemoteJobs(stateRoot);
   if (!jobs.length) return 0;
-  const { hosts } = loadRegistry();
-  let reaped = 0;
-  const nowMs = Date.now();
-  for (const item of jobs) {
-    if (item.kind === 'exec' || item.kind === 'repo_sync') {
-      if (nowMs - Date.parse(item.started_at) > 12 * 60_000) {
-        unregisterInflightRemoteJob(item.job_id, stateRoot);
+  const lockKey = path.resolve(stateRoot || process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion');
+  if (activeReaperStateRoots.has(lockKey)) return 0;
+  activeReaperStateRoots.add(lockKey);
+  try {
+    const { hosts } = loadRegistry();
+    let reaped = 0;
+    const nowMs = Date.now();
+    for (const item of jobs) {
+      if (item.kind === 'exec' || item.kind === 'repo_sync') {
+        if (nowMs - Date.parse(item.started_at) > 12 * 60_000) {
+          unregisterInflightRemoteJob(item.job_id, stateRoot);
+        }
+        continue;
       }
-      continue;
-    }
-    const host = hosts.get(item.host_id);
-    if (!host) {
-      unregisterInflightRemoteJob(item.job_id, stateRoot);
-      continue;
-    }
-    try {
-      const raw = await workerJson(host, 'status', { id: item.job_id, tail: 1024 }, 12_000);
-      const finalized = await finalizeJobTerminalResponse(host, item.job_id, raw);
-      if (finalized.status !== 'running') {
+      const host = hosts.get(item.host_id);
+      if (!host) {
+        closeUnresolvableInflightJob(item, '目标主机已从注册表移除或禁用，无法继续回收终态。', stateRoot);
         reaped += 1;
+        continue;
       }
-    } catch {
-      // Transient network hiccup; keep tracking until host responds or TTL expires.
+      try {
+        const raw = await workerJson(host, 'status', { id: item.job_id, tail: 2048 }, 12_000);
+        const finalized = await finalizeJobTerminalResponse(host, item.job_id, raw, stateRoot);
+        if (finalized.status !== 'running') {
+          reaped += 1;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const ageMs = nowMs - Date.parse(item.started_at);
+        if (/找不到该远端任务/.test(msg)) {
+          closeUnresolvableInflightJob(item, '远端任务目录已被清理，无法确认最终退出码。', stateRoot);
+          reaped += 1;
+        } else if (Number.isFinite(ageMs) && ageMs > STALE_UNRESOLVABLE_JOB_TTL_MS) {
+          closeUnresolvableInflightJob(item, '远端后台任务失联超过 24 小时，已自动收口。', stateRoot);
+          reaped += 1;
+        }
+        // Transient network hiccup within TTL; keep tracking until host responds.
+      }
     }
+    return reaped;
+  } finally {
+    activeReaperStateRoots.delete(lockKey);
   }
-  return reaped;
 }
 
 /**

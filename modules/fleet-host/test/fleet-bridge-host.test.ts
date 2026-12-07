@@ -57,9 +57,11 @@ test('tracks caller provenance, enforces graded L0/L1 notifications, probes with
   fs.writeFileSync(path.join(bin, 'ssh'), [
     '#!/bin/sh',
     'set -eu',
-    'printf "ssh %s\\n" "$8" >> "$OPL_TEST_LOG"',
+    '[ "$1" = "-o" ] && [ "$2" = "BatchMode=yes" ] && [ "$8" = "ServerAliveInterval=10" ] && [ "${10}" = "ServerAliveCountMax=3" ] || exit 97',
+    'shift $(( $# - 2 ))',
+    'printf "ssh %s\\n" "$1" >> "$OPL_TEST_LOG"',
     'cd "$OPL_REMOTE_HOME"',
-    'exec /usr/bin/env HOME="$OPL_REMOTE_HOME" /bin/sh -c "$9"',
+    'exec /usr/bin/env HOME="$OPL_REMOTE_HOME" /bin/sh -c "$2"',
   ].join('\n'), { mode: 0o700 });
   fs.writeFileSync(path.join(bin, 'tailscale'), [
     '#!/bin/sh',

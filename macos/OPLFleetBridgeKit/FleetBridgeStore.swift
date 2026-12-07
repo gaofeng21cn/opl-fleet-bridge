@@ -303,6 +303,9 @@ public struct FleetBridgeBus: Sendable {
         let exit_code: Int?
         let woken: Bool?
         let fallback: Bool?
+        let timeout_reason: String?
+        let failure_excerpt: String?
+        let promoted_job_id: String?
     }
 
     private struct LocalHostFlowAttentionFile: Decodable {
@@ -387,7 +390,10 @@ public struct FleetBridgeBus: Sendable {
                     durationMs: d.duration_ms,
                     exitCode: d.exit_code,
                     woken: d.woken ?? false,
-                    fallback: d.fallback ?? false
+                    fallback: d.fallback ?? false,
+                    timeoutReason: d.timeout_reason.flatMap(FleetTimeoutReason.init(rawValue:)),
+                    failureExcerpt: d.failure_excerpt,
+                    promotedJobId: d.promoted_job_id
                 )
             }
 
