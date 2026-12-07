@@ -13,6 +13,7 @@ import {
   extractAntigravityQuotaSidecar,
   extractCodexOAuthQuotaSidecar,
   mergeFuelQuotaEntries,
+  parseGeminiWebGraphQLResponse,
   parseSafariBinaryCookiesForDomains,
   reapInflightRemoteJobsOnce,
   refreshFuelQuotaCacheOnce,
@@ -1884,5 +1885,42 @@ exit 1
   assert.equal(written.provider, 'antigravity');
   assert.ok(Math.abs(written.primary.usedPercent - 20) < 0.01);
   assert.ok(Math.abs(written.secondary.usedPercent - 30) < 0.01);
+
+  // 5. parseGeminiWebGraphQLResponse handles )]}' JSON array, poolType, retry_next_account (7/16), and signed_out
+  const gqlOkBody = `)]}'\n${JSON.stringify([
+    {
+      data: {
+        viewer: {
+          rpcs: {
+            getUsageInfo: {
+              subscriptionTier: 'TIER1',
+              pools: [
+                { poolType: 'GXU_FIVE_HOURLY', percentageUsed: 0.24, gxu: { windowRefreshesAt: '2026-12-07T11:00:00Z' } },
+                { poolType: 'GXU_WEEKLY', percentageUsed: 0.54, gxu: { windowRefreshesAt: '2026-12-13T00:00:00Z' } },
+              ],
+            },
+          },
+        },
+      },
+    },
+  ])}`;
+  const parsedOk = parseGeminiWebGraphQLResponse(gqlOkBody, '2026-12-07T09:00:00Z');
+  assert.equal(parsedOk.status, 'ok');
+  if (parsedOk.status === 'ok') {
+    assert.equal(parsedOk.payload.provider, 'gemini_app');
+    assert.ok(Math.abs((parsedOk.payload.primary as { usedPercent: number }).usedPercent - 24) < 0.01);
+    assert.ok(Math.abs((parsedOk.payload.secondary as { usedPercent: number }).usedPercent - 54) < 0.01);
+  }
+
+  const gqlRetryBody = `)]}'\n${JSON.stringify([
+    {
+      data: { viewer: { rpcs: { getUsageInfo: null } } },
+      errors: [{ path: ['viewer', 'rpcs', 'getUsageInfo'], extensions: { status: { code: 7 } } }],
+    },
+  ])}`;
+  assert.equal(parseGeminiWebGraphQLResponse(gqlRetryBody).status, 'retry_next_account');
+
+  const gqlSignedOutBody = `)]}'\n${JSON.stringify([{ data: { viewer: null } }])}`;
+  assert.equal(parseGeminiWebGraphQLResponse(gqlSignedOutBody).status, 'signed_out');
 });
 

@@ -73,52 +73,78 @@ def main() -> int:
 
     params = urllib.parse.urlencode(
         {
-            "queryId": QUERY_ID,
+            "query_signature": QUERY_ID,
             "variables": json.dumps(VARIABLES, separators=(",", ":")),
         }
     )
-    req = urllib.request.Request(
-        f"{ENDPOINT}?{params}",
-        headers={
-            "Cookie": raw_header,
-            "Accept": "application/json",
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15",
-        },
-        method="GET",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            if resp.status < 200 or resp.status >= 300:
-                return 0
-            body = resp.read().decode("utf-8", errors="replace")
-    except Exception:
-        return 0
-
-    for line in body.splitlines():
-        candidate = line.strip()
-        if not candidate.startswith("{"):
-            continue
-        try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        pools = (
-            parsed.get("data", {})
-            .get("viewer", {})
-            .get("rpcs", {})
-            .get("getUsageInfo", {})
-            .get("pools")
+    for prefix in ("", "/u/1", "/u/2", "/u/3"):
+        url = (
+            f"https://gemini.google.com{prefix}"
+            f"/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?{params}"
         )
-        if isinstance(pools, list) and pools:
-            now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            out_payload = {
-                "schema": "opl.fleet.fuel.sidecar.v1",
-                "provider": "gemini_app",
-                "updatedAt": now_iso,
-                "pools": pools,
-            }
-            atomic_write_0600(resolve_output_dir() / "gemini_app.json", out_payload)
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Cookie": raw_header,
+                "Accept": "application/json",
+                "Referer": "https://gemini.google.com/usage",
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15",
+            },
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                if resp.status < 200 or resp.status >= 300:
+                    return 0
+                body = resp.read().decode("utf-8", errors="replace")
+        except Exception:
             return 0
+
+        cleaned = body.lstrip()
+        if cleaned.startswith(")]}'"):
+            cleaned = cleaned[4:].lstrip()
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError:
+            return 0
+
+        candidates = parsed if isinstance(parsed, list) else [parsed]
+        retry_next = False
+        for entry in candidates:
+            if not isinstance(entry, dict):
+                continue
+            data = entry.get("data")
+            if not isinstance(data, dict) or "viewer" not in data:
+                continue
+            viewer = data.get("viewer")
+            if viewer is None:
+                return 0
+            usage_info = viewer.get("rpcs", {}).get("getUsageInfo") if isinstance(viewer, dict) else None
+            if usage_info is None:
+                errors = entry.get("errors") or []
+                usage_errs = [
+                    e for e in errors
+                    if isinstance(e, dict) and e.get("path") == ["viewer", "rpcs", "getUsageInfo"]
+                ]
+                if usage_errs and all(
+                    (e.get("extensions", {}).get("status", {}) or {}).get("code") in (7, 16)
+                    for e in usage_errs
+                ):
+                    retry_next = True
+                break
+            pools = usage_info.get("pools") if isinstance(usage_info, dict) else None
+            if isinstance(pools, list) and pools:
+                now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                out_payload = {
+                    "schema": "opl.fleet.fuel.sidecar.v1",
+                    "provider": "gemini_app",
+                    "updatedAt": now_iso,
+                    "pools": pools,
+                }
+                atomic_write_0600(resolve_output_dir() / "gemini_app.json", out_payload)
+                return 0
+        if not retry_next:
+            break
     return 0
 
 
