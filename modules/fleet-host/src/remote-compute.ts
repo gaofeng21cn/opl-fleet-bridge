@@ -3522,7 +3522,11 @@ export function extractCodexOAuthQuotaSidecar(raw: unknown, nowISO = new Date().
   return out;
 }
 
-export function parseSafariBinaryCookiesForDomains(buf: Buffer, domainSuffixes: string[]): string | null {
+export function parseSafariBinaryCookiesForDomains(
+  buf: Buffer,
+  domainSuffixes: string[],
+  nowEpochSec = Date.now() / 1000,
+): string | null {
   if (!Buffer.isBuffer(buf) || buf.length < 8) return null;
   if (buf.subarray(0, 4).toString('ascii') !== 'cook') return null;
 
@@ -3553,7 +3557,8 @@ export function parseSafariBinaryCookiesForDomains(buf: Buffer, domainSuffixes: 
     return bestScore;
   };
 
-  const selected = new Map<string, { score: number; value: string }>();
+  const MAC_EPOCH_OFFSET_SEC = 978_307_200;
+  const selected = new Map<string, { score: number; createdMac: number; value: string }>();
   let cursor = 8 + numPages * 4;
 
   for (let p = 0; p < numPages; p += 1) {
@@ -3574,21 +3579,42 @@ export function parseSafariBinaryCookiesForDomains(buf: Buffer, domainSuffixes: 
       const cookieSize = buf.readUInt32LE(co);
       const cookieEnd = cookieSize >= 56 && co + cookieSize <= pageEnd ? co + cookieSize : pageEnd;
 
+      const expMac = buf.readDoubleLE(co + 40);
+      if (Number.isFinite(expMac) && expMac > 0 && expMac + MAC_EPOCH_OFFSET_SEC < nowEpochSec) {
+        continue;
+      }
+      const rawCreatedMac = buf.readDoubleLE(co + 48);
+      const createdMac = Number.isFinite(rawCreatedMac) && rawCreatedMac > 0 ? rawCreatedMac : 0;
+
       const urlOff = co + buf.readUInt32LE(co + 16);
       const nameOff = co + buf.readUInt32LE(co + 20);
+      const rawPathOff = buf.readUInt32LE(co + 24);
       const valueOff = co + buf.readUInt32LE(co + 28);
 
       const domain = readCString(urlOff, cookieEnd);
       const score = domainMatches(domain);
       if (score < 0) continue;
 
+      const cookiePath =
+        rawPathOff >= 56 && co + rawPathOff < cookieEnd
+          ? readCString(co + rawPathOff, cookieEnd).trim()
+          : '';
+      if (
+        cookiePath &&
+        cookiePath !== '/' &&
+        !cookiePath.startsWith('/_') &&
+        !cookiePath.startsWith('/usage')
+      ) {
+        continue;
+      }
+
       const name = readCString(nameOff, cookieEnd).trim();
       const value = readCString(valueOff, cookieEnd);
       if (!name || /[\r\n;=]/.test(name) || /[\r\n;]/.test(value)) continue;
 
       const prev = selected.get(name);
-      if (!prev || score >= prev.score) {
-        selected.set(name, { score, value });
+      if (!prev || score > prev.score || (score === prev.score && createdMac >= prev.createdMac)) {
+        selected.set(name, { score, createdMac, value });
       }
     }
   }
@@ -3862,9 +3888,15 @@ async function syncGeminiAppNativeSidecar(
           fs.readFileSync(safariCookiesPath),
           ['google.com', 'gemini.google.com'],
         );
+        if (!cookieHeader) {
+          console.error('[fuel-sync] gemini_app: no_safari_google_session');
+        }
       }
-    } catch {
-      // fail-open when Safari cookies are missing or inaccessible
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code && code !== 'ENOENT') {
+        console.error(`[fuel-sync] gemini_app: safari_read_${code}`);
+      }
     }
   }
   if (!cookieHeader) return false;
@@ -3885,14 +3917,23 @@ async function syncGeminiAppNativeSidecar(
       headers: {
         Cookie: cookieHeader,
         Accept: 'application/json',
+        Referer: 'https://gemini.google.com/usage',
+        Origin: 'https://gemini.google.com',
+        'X-Same-Domain': '1',
         'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15',
       },
       signal: AbortSignal.timeout(10_000),
     });
-    if (!resp.ok) return false;
+    if (!resp.ok) {
+      console.error(`[fuel-sync] gemini_app: http_${resp.status}`);
+      return false;
+    }
     const body = await resp.text();
-    for (const line of body.split(/\r?\n/)) {
-      const trimmed = line.trim();
+    for (const rawLine of body.split(/\r?\n/)) {
+      let trimmed = rawLine.trim();
+      if (trimmed.startsWith(")]}'")) {
+        trimmed = trimmed.slice(4).trim();
+      }
       if (!trimmed.startsWith('{')) continue;
       try {
         const parsed = object(JSON.parse(trimmed));
@@ -3909,8 +3950,10 @@ async function syncGeminiAppNativeSidecar(
         // inspect next JSON line
       }
     }
+    console.error('[fuel-sync] gemini_app: no_pools');
     return false;
-  } catch {
+  } catch (err) {
+    console.error(`[fuel-sync] gemini_app: fetch_${(err as Error)?.name || 'error'}`);
     return false;
   }
 }
