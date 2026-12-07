@@ -1,0 +1,74 @@
+name: Verify macOS Release
+run-name: Verify macOS Release ${{ github.event.release.tag_name }}
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify published assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(/usr/bin/plutil -extract version raw product-version.json)"
+          test "$RELEASE_TAG" = "v$version"
+          build="$(awk -F. '{ print $1 * 1000000 + $2 * 10000 + $3 * 100 }' <<< "$version")"
+          dmg=OPL-Fleet-Bridge.dmg
+          zip="OPL-Fleet-Bridge-$RELEASE_TAG.zip"
+          archive=OPL-Fleet-Bridge-Embedded.tar.zst
+          manifest=OPL-Fleet-Bridge-Embedded.manifest.json
+          assets=(appcast.xml)
+          for asset in "$dmg" "$zip" "$archive" "$manifest"; do
+            assets+=("$asset" "$asset.sha256")
+          done
+          cd "$(mktemp -d)"
+          patterns=()
+          for asset in "${assets[@]}"; do patterns+=(--pattern "$asset"); done
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${patterns[@]}"
+          shasum -a 256 -c "$dmg.sha256" "$zip.sha256" "$archive.sha256" "$manifest.sha256"
+          jq -e --arg version "$version" --arg build "$build" --arg archive "$archive" \
+            --arg sha "$(shasum -a 256 "$archive" | cut -d ' ' -f 1)" \
+            --argjson size "$(stat -f %z "$archive")" \
+            '.version == $version and .build == $build and .archive_name == $archive
+              and .sha256 == $sha and .size_bytes == $size' "$manifest"
+          python3 - "$version" "$build" "$dmg" <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          version, build, dmg = sys.argv[1:]
+          namespace = {"sparkle": "http://www.andymatuschak.org/xml-namespaces/sparkle"}
+          item = ET.parse("appcast.xml").find("./channel/item")
+          enclosure = item.find("enclosure")
+          url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{version}/{dmg}"
+          assert item.findtext("sparkle:shortVersionString", namespaces=namespace) == version
+          assert item.findtext("sparkle:version", namespaces=namespace) == build
+          assert enclosure.get("url") == url
+          assert enclosure.get("length") == str(os.path.getsize(dmg))
+          assert enclosure.get(f"{{{namespace['sparkle']}}}edSignature")
+          PY
+
+          /usr/bin/codesign --verify --strict "$dmg"
+          xcrun stapler validate "$dmg"
+          /usr/bin/ditto -x -k "$zip" standalone
+          mkdir embedded
+          tar -xf "$archive" -C embedded
+          for app in {standalone,embedded}/"OPL Fleet Bridge.app"; do
+            test "$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+            test "$(/usr/bin/plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = "$build"
+            /usr/bin/codesign --verify --deep --strict "$app"
+            xcrun stapler validate "$app"
+          done

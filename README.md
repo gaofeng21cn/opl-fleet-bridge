@@ -46,7 +46,7 @@ Run the commands from the repository root. [Package.swift](Package.swift) define
 
 ### macOS
 
-Use macOS 14+, a Swift 6 toolchain, Node.js 24+, and `zstd`. The build signs the self-contained DMG and the embedded app with Developer ID and writes the archive and its SHA-256 manifest to `dist/`. Set `OPL_CODESIGN_IDENTITY` to select the signing identity and `OPL_NOTARY_PROFILE` to submit and staple notarization.
+Use macOS 14+, a Swift 6 toolchain, Node.js 24+, and `zstd`. The build signs the self-contained DMG and the embedded app with Developer ID and writes the archive and its SHA-256 manifest to `dist/`. Set `OPL_CODESIGN_IDENTITY` to select the signing identity and `OPL_NOTARY_PROFILE` to submit and staple notarization. For a formal release, also set `OPL_BRIDGE_RELEASE=1` to generate asset checksums and a signed Sparkle appcast using the `opl-fleet-bridge` Keychain account. Publish the assets together on the matching GitHub Release to run release verification.
 
 ```bash
 swift build --build-system native

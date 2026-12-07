@@ -46,7 +46,7 @@ macOS 原位继承已有状态，手机免重新扫码，网关免重新登录�
 
 ### macOS
 
-使用 macOS 14+、Swift 6 工具链、Node.js 24+ 和 `zstd`。构建使用 Developer ID 签名独立 DMG 和轻量随附应用，并将归档及 SHA-256 清单写入 `dist/`。通过 `OPL_CODESIGN_IDENTITY` 指定签名身份，通过 `OPL_NOTARY_PROFILE` 提交公证并附加公证票据。
+使用 macOS 14+、Swift 6 工具链、Node.js 24+ 和 `zstd`。构建使用 Developer ID 签名独立 DMG 和轻量随附应用，并将归档及 SHA-256 清单写入 `dist/`。通过 `OPL_CODESIGN_IDENTITY` 指定签名身份，通过 `OPL_NOTARY_PROFILE` 提交公证并附加公证票据。正式发布时同时设置 `OPL_BRIDGE_RELEASE=1`，生成资产校验文件，并使用钥匙串中的 `opl-fleet-bridge` 账户签署 Sparkle appcast。将这些资产一并上传到对应版本的 GitHub Release，发布后会自动校验。
 
 ```bash
 swift build --build-system native
