@@ -1789,13 +1789,26 @@ test('native quota extractors, Safari cookie parser, and refreshFuelQuotaCacheOn
   assert.equal((fromCodex.secondary as { windowMinutes: number }).windowMinutes, 10_080);
   assert.equal((fromCodex.secondary as { usedPercent: number }).usedPercent, 34);
 
-  // 3. parseSafariBinaryCookiesForDomains filters target domains & requires session cookies
-  const buildCookieRecord = (domain: string, name: string, value: string): Buffer => {
+  // 3. parseSafariBinaryCookiesForDomains filters target domains, path, expiry & picks newest creationDate
+  const MAC_EPOCH_OFFSET_SEC = 978_307_200;
+  const fixedNowUnix = 1_796_632_000;
+  const buildCookieRecord = (
+    domain: string,
+    name: string,
+    value: string,
+    opts?: { cookiePath?: string; expUnix?: number; createdUnix?: number },
+  ): Buffer => {
     const header = Buffer.alloc(56);
     header.writeUInt32LE(0, 8);
+    if (opts?.expUnix !== undefined) {
+      header.writeDoubleLE(opts.expUnix - MAC_EPOCH_OFFSET_SEC, 40);
+    }
+    if (opts?.createdUnix !== undefined) {
+      header.writeDoubleLE(opts.createdUnix - MAC_EPOCH_OFFSET_SEC, 48);
+    }
     const domainBuf = Buffer.from(`${domain}\0`, 'utf8');
     const nameBuf = Buffer.from(`${name}\0`, 'utf8');
-    const pathBuf = Buffer.from('/\0', 'utf8');
+    const pathBuf = Buffer.from(`${opts?.cookiePath ?? '/'}\0`, 'utf8');
     const valueBuf = Buffer.from(`${value}\0`, 'utf8');
     const urlOff = 56;
     const nameOff = urlOff + domainBuf.length;
@@ -1821,8 +1834,11 @@ test('native quota extractors, Safari cookie parser, and refreshFuelQuotaCacheOn
     return Buffer.concat([hdr, ...records, Buffer.alloc(4)]);
   };
   const page = buildPage([
-    buildCookieRecord('.google.com', 'SID', 'sid-val'),
-    buildCookieRecord('gemini.google.com', '__Secure-1PSID', 'psid-val'),
+    buildCookieRecord('.google.com', 'SID', 'sid-old', { expUnix: fixedNowUnix + 3600, createdUnix: fixedNowUnix - 200 }),
+    buildCookieRecord('.google.com', 'SID', 'sid-val', { expUnix: fixedNowUnix + 3600, createdUnix: fixedNowUnix - 50 }),
+    buildCookieRecord('.google.com', 'SID', 'sid-expired', { expUnix: fixedNowUnix - 10, createdUnix: fixedNowUnix + 100 }),
+    buildCookieRecord('.google.com', 'SID', 'sid-accounts', { cookiePath: '/accounts', expUnix: fixedNowUnix + 3600, createdUnix: fixedNowUnix + 200 }),
+    buildCookieRecord('gemini.google.com', '__Secure-1PSID', 'psid-val', { cookiePath: '/usage' }),
     buildCookieRecord('.example.com', 'TRACKING', 'nope'),
   ]);
   const binaryCookies = Buffer.concat([
@@ -1836,10 +1852,10 @@ test('native quota extractors, Safari cookie parser, and refreshFuelQuotaCacheOn
     page,
   ]);
   assert.equal(
-    parseSafariBinaryCookiesForDomains(binaryCookies, ['google.com', 'gemini.google.com']),
+    parseSafariBinaryCookiesForDomains(binaryCookies, ['google.com', 'gemini.google.com'], fixedNowUnix),
     'SID=sid-val; __Secure-1PSID=psid-val',
   );
-  assert.equal(parseSafariBinaryCookiesForDomains(binaryCookies, ['unmatched.org']), null);
+  assert.equal(parseSafariBinaryCookiesForDomains(binaryCookies, ['unmatched.org'], fixedNowUnix), null);
 
   // 4. refreshFuelQuotaCacheOnce succeeds without `codexbar` using `~/.local/bin/agy` mock
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-fuel-native-'));
