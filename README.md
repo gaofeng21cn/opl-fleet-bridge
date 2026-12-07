@@ -1,8 +1,26 @@
-[English](README.md) · [简体中文](README.zh-CN.md)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-fleet-bridge-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-fleet-bridge-logo.png" />
+    <img src="assets/branding/opl-fleet-bridge-logo.png" alt="OPL Fleet Bridge logo" width="132" />
+  </picture>
+</p>
 
-# OPL Fleet Bridge
+<p align="center"><strong>English</strong> | <a href="./README.zh-CN.md">简体中文</a></p>
+
+<h1 align="center">OPL Fleet Bridge</h1>
+
+<p align="center"><strong>Unified cross-platform fleet companion for local fuel, OPL Link, Gateway, and Host compute.</strong></p>
 
 OPL Fleet Bridge is the single cross-platform home for the One Person Lab fleet companion. It brings local activity and fuel, OPL Link remote control, model gateway configuration, and fleet compute into one product. The repository provides a native macOS menu bar app, a Windows system tray host, and a headless Linux host.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-fleet-bridge-overview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-fleet-bridge-overview.png" />
+    <img src="assets/branding/opl-fleet-bridge-overview.png" alt="OPL Fleet Bridge architecture overview" width="100%" />
+  </picture>
+</p>
 
 ## Install and update
 

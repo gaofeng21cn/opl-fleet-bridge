@@ -1,8 +1,26 @@
-[English](README.md) · [简体中文](README.zh-CN.md)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-fleet-bridge-logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-fleet-bridge-logo.png" />
+    <img src="assets/branding/opl-fleet-bridge-logo.png" alt="OPL Fleet Bridge 标志" width="132" />
+  </picture>
+</p>
 
-# OPL Fleet Bridge
+<p align="center"><a href="./README.md">English</a> | <strong>简体中文</strong></p>
+
+<h1 align="center">OPL Fleet Bridge</h1>
+
+<p align="center"><strong>融合本机脉搏燃料、OPL Link 手机远控、模型网关与多机舰队算力的跨平台统一伴侣。</strong></p>
 
 OPL Fleet Bridge 是 One Person Lab 舰队伴侣唯一的跨平台主仓。它将本机活动与燃料、OPL Link 远控、模型网关配置和舰队算力集成到同一个产品。本仓提供 macOS 原生菜单栏应用、Windows 系统托盘宿主和 Linux 无头宿主。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/branding/opl-fleet-bridge-overview-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/branding/opl-fleet-bridge-overview.png" />
+    <img src="assets/branding/opl-fleet-bridge-overview.png" alt="OPL Fleet Bridge 架构总览" width="100%" />
+  </picture>
+</p>
 
 ## 安装与更新
 
