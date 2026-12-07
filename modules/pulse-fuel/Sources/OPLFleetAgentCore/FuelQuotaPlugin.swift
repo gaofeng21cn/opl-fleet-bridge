@@ -1,5 +1,11 @@
 import Foundation
 
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#endif
+
 public enum FuelProviderID {
   public static let codex = "codex"
   public static let antigravity = "antigravity"
@@ -69,28 +75,36 @@ public struct CodexSessionQuotaPlugin: FuelQuotaPlugin {
       return nil
     }
 
-    var newestFile: (url: URL, mtime: Date)?
+    var recentFiles: [(url: URL, mtime: Date)] = []
     for case let fileURL as URL in enumerator where fileURL.pathExtension == "jsonl" {
       guard
         let vals = try? fileURL.resourceValues(forKeys: [
           .contentModificationDateKey, .isRegularFileKey,
         ]),
         vals.isRegularFile == true,
-        let mtime = vals.contentModificationDate
+        let mtime = vals.contentModificationDate,
+        now.timeIntervalSince(mtime) <= snapshotTTL
       else {
         continue
       }
-      if newestFile == nil || mtime > newestFile!.mtime {
-        newestFile = (fileURL, mtime)
+      recentFiles.append((fileURL, mtime))
+    }
+
+    recentFiles.sort { $0.mtime > $1.mtime }
+    for candidate in recentFiles.prefix(12) {
+      if let snap = readRateLimits(from: candidate.url, mtime: candidate.mtime, now: now) {
+        return snap
       }
     }
+    return nil
+  }
 
-    guard let newest = newestFile else { return nil }
-    if now.timeIntervalSince(newest.mtime) > snapshotTTL {
-      return nil
-    }
-
-    guard let handle = try? FileHandle(forReadingFrom: newest.url) else {
+  private func readRateLimits(
+    from fileURL: URL,
+    mtime: Date,
+    now: Date
+  ) -> FuelQuotaPluginSnapshot? {
+    guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
       return nil
     }
     defer { try? handle.close() }
@@ -136,7 +150,7 @@ public struct CodexSessionQuotaPlugin: FuelQuotaPlugin {
           pluginID: pluginID,
           primaryWindow: primary,
           secondaryWindow: secondary,
-          observedAt: newest.mtime
+          observedAt: mtime
         )
       }
     }
@@ -172,15 +186,21 @@ public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
   public let pluginID = "antigravity-local-server"
   public let supportedProviderIDs: Set<String> = [FuelProviderID.antigravity]
 
+  public let homeDirectory: URL
   private let customProbe: (@Sendable (Date) -> FuelQuotaPluginSnapshot?)?
+  private let customAgyCLIRunner: (@Sendable () -> Data?)?
   private let enableLiveProcessProbe: Bool
   private let cache = ProbeMemoCache()
 
   public init(
+    homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
     enableLiveProcessProbe: Bool = true,
+    customAgyCLIRunner: (@Sendable () -> Data?)? = nil,
     customProbe: (@Sendable (Date) -> FuelQuotaPluginSnapshot?)? = nil
   ) {
+    self.homeDirectory = homeDirectory
     self.enableLiveProcessProbe = enableLiveProcessProbe
+    self.customAgyCLIRunner = customAgyCLIRunner
     self.customProbe = customProbe
   }
 
@@ -189,11 +209,15 @@ public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
     if let customProbe {
       return customProbe(now)
     }
+    if let customAgyCLIRunner {
+      guard let data = customAgyCLIRunner() else { return nil }
+      return Self.parseQuotaResponseData(data, pluginID: "agy-cli", now: now)
+    }
     guard enableLiveProcessProbe else { return nil }
     if let cached = cache.lookup(now: now) {
       return cached.snapshot
     }
-    let probed = Self.probeRunningLocalServers(now: now)
+    let probed = Self.probeRunningLocalServers(homeDirectory: homeDirectory, now: now)
     cache.store(snapshot: probed, now: now)
     return probed
   }
@@ -219,7 +243,10 @@ public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
     pluginID: String,
     now: Date
   ) -> FuelQuotaPluginSnapshot? {
-    let container = (root["response"] as? [String: Any]) ?? root
+    let container =
+      (root["response"] as? [String: Any])
+      ?? ((root["command"] as? [String: Any])?["data"] as? [String: Any])
+      ?? root
     guard let groups = container["groups"] as? [[String: Any]], !groups.isEmpty else {
       return nil
     }
@@ -235,20 +262,23 @@ public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
 
     var buckets: [ParsedBucket] = []
     for group in groups {
-      let groupName = (group["displayName"] as? String) ?? ""
+      let groupName = (group["displayName"] as? String) ?? (group["name"] as? String) ?? ""
       guard let rawBuckets = group["buckets"] as? [[String: Any]] else { continue }
       for b in rawBuckets {
         let fraction =
           (b["remainingFraction"] as? NSNumber)?.doubleValue
+          ?? (b["remaining_fraction"] as? NSNumber)?.doubleValue
           ?? ((b["remaining"] as? [String: Any])?["remainingFraction"] as? NSNumber)?.doubleValue
+          ?? ((b["remaining"] as? [String: Any])?["remaining_fraction"] as? NSNumber)?.doubleValue
         guard let fraction, fraction.isFinite else { continue }
         let clampedRemaining = min(1.0, max(0.0, fraction))
         let usedPercent = min(100.0, max(0.0, (1.0 - clampedRemaining) * 100.0))
 
-        let bucketID = ((b["bucketId"] as? String) ?? "").lowercased()
-        let display = (b["displayName"] as? String) ?? ""
+        let bucketID = ((b["bucketId"] as? String) ?? (b["id"] as? String) ?? "").lowercased()
+        let display = (b["displayName"] as? String) ?? (b["name"] as? String) ?? ""
         let rawWindow = ((b["window"] as? String) ?? "").lowercased()
-        let resetsAt = parseTimestamp(b["resetTime"] ?? b["resetsAt"])
+        let resetsAt = parseTimestamp(
+          b["resetTime"] ?? b["reset_time"] ?? b["resetsAt"] ?? b["resets_at"])
 
         let cadence: String
         if rawWindow == "5h" || rawWindow == "five_hour" || bucketID.contains("5h")
@@ -419,30 +449,107 @@ public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
     return ports
   }
 
-  // MARK: Private Best-Effort Local Probe
+  // MARK: Daemon Hub Discovery & Private Best-Effort Local Probe
 
-  private static func probeRunningLocalServers(now: Date) -> FuelQuotaPluginSnapshot? {
-    #if os(macOS)
-      guard let psOut = runBoundedCommand("/bin/ps", arguments: ["-ax", "-o", "pid=,command="])
+  public static func isProcessAlive(_ pid: Int32) -> Bool {
+    guard pid > 0 else { return false }
+    if kill(pid, 0) == 0 { return true }
+    return errno == EPERM
+  }
+
+  public static func discoverDaemonHubCandidates(
+    homeDirectory: URL,
+    pidChecker: (Int32) -> Bool = Self.isProcessAlive
+  ) -> [AntigravityLocalServerCandidate] {
+    let dirs = [
+      homeDirectory.appendingPathComponent(".gemini/antigravity/daemon", isDirectory: true),
+      homeDirectory.appendingPathComponent(".gemini/antigravity-ide/daemon", isDirectory: true),
+    ]
+    var hubFiles: [(url: URL, mtime: Date)] = []
+    for dir in dirs {
+      guard
+        let entries = try? FileManager.default.contentsOfDirectory(
+          at: dir,
+          includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
+          options: [.skipsHiddenFiles]
+        )
       else {
-        return nil
+        continue
       }
-      let initial = parseProcessList(psOut)
-      guard !initial.isEmpty else { return nil }
-
-      let session = makeLoopbackSession()
-      defer { session.finishTasksAndInvalidate() }
-
-      for candidate in initial.prefix(4) {
-        var ports: [Int] = []
-        if let lsofOut = runBoundedCommand(
-          "/usr/sbin/lsof",
-          arguments: ["-Pan", "-p", "\(candidate.pid)", "-iTCP", "-sTCP:LISTEN"]
-        ) {
-          ports.append(contentsOf: parseListeningLoopbackPorts(lsofOut))
+      for fileURL in entries {
+        let name = fileURL.lastPathComponent
+        guard name.hasPrefix("hub_"), name.hasSuffix(".json"),
+          let vals = try? fileURL.resourceValues(forKeys: [
+            .isRegularFileKey, .contentModificationDateKey, .fileSizeKey,
+          ]),
+          vals.isRegularFile == true,
+          (vals.fileSize ?? 0) <= 65_536
+        else {
+          continue
         }
-        if let extPort = candidate.extensionServerPort, !ports.contains(extPort) {
-          ports.append(extPort)
+        hubFiles.append((fileURL, vals.contentModificationDate ?? .distantPast))
+      }
+    }
+
+    hubFiles.sort { $0.mtime > $1.mtime }
+    var candidates: [AntigravityLocalServerCandidate] = []
+    for entry in hubFiles {
+      guard let data = try? Data(contentsOf: entry.url, options: [.mappedIfSafe]),
+        data.count <= 65_536,
+        let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+        let pidVal = (dict["pid"] as? NSNumber)?.int32Value,
+        pidVal > 0,
+        pidChecker(pidVal)
+      else {
+        continue
+      }
+
+      let httpsPort = (dict["httpsPort"] as? NSNumber)?.intValue
+      let httpPort = (dict["httpPort"] as? NSNumber)?.intValue
+      var ports: [Int] = []
+      if let httpsPort, (1...65_535).contains(httpsPort) {
+        ports.append(httpsPort)
+      }
+      if let httpPort, (1...65_535).contains(httpPort), !ports.contains(httpPort) {
+        ports.append(httpPort)
+      }
+      guard !ports.isEmpty else { continue }
+
+      let rawCsrf = (dict["csrfToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let csrf = (rawCsrf?.isEmpty == false) ? rawCsrf : nil
+      let extPort = (httpPort.flatMap { (1...65_535).contains($0) ? $0 : nil })
+      candidates.append(
+        AntigravityLocalServerCandidate(
+          pid: pidVal,
+          ports: ports,
+          csrfToken: csrf,
+          extensionServerPort: extPort,
+          extensionCsrfToken: csrf
+        )
+      )
+    }
+    return candidates
+  }
+
+  private static func probeCandidatePorts(
+    _ candidates: [AntigravityLocalServerCandidate],
+    session: URLSession,
+    useLsofFallback: Bool,
+    now: Date
+  ) -> FuelQuotaPluginSnapshot? {
+    #if os(macOS)
+      for candidate in candidates.prefix(4) {
+        var ports = candidate.ports
+        if ports.isEmpty && useLsofFallback {
+          if let lsofOut = runBoundedCommand(
+            "/usr/sbin/lsof",
+            arguments: ["-Pan", "-p", "\(candidate.pid)", "-iTCP", "-sTCP:LISTEN"]
+          ) {
+            ports.append(contentsOf: parseListeningLoopbackPorts(lsofOut))
+          }
+          if let extPort = candidate.extensionServerPort, !ports.contains(extPort) {
+            ports.append(extPort)
+          }
         }
         for port in ports.prefix(4) {
           let schemes = (port == candidate.extensionServerPort) ? ["http", "https"] : ["https", "http"]
@@ -472,6 +579,107 @@ public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
           }
         }
       }
+      return nil
+    #else
+      return nil
+    #endif
+  }
+
+  private static func invokeAgyCLI(homeDirectory: URL) -> Data? {
+    #if os(macOS)
+      let appRoot = "/" + "Applications"
+      let candidates = [
+        homeDirectory.appendingPathComponent(".local/bin/agy").path,
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+        "\(appRoot)/Antigravity.app/Contents/Resources/app/bin/agy",
+      ]
+      guard let executable = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+        return nil
+      }
+
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: executable)
+      proc.arguments = ["usage", "--json"]
+      var env = ProcessInfo.processInfo.environment
+      env["HOME"] = homeDirectory.path
+      env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+      let existingPath = env["PATH"] ?? "/usr/bin:/bin"
+      if !existingPath.contains("/opt/homebrew/bin") {
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(existingPath)"
+      }
+      proc.environment = env
+
+      let outPipe = Pipe()
+      proc.standardOutput = outPipe
+      proc.standardError = FileHandle.nullDevice
+
+      let outBox = DataResultBox()
+      let readGroup = DispatchGroup()
+      readGroup.enter()
+      DispatchQueue.global(qos: .utility).async {
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        if !data.isEmpty, data.count <= 1_048_576 {
+          outBox.store(data)
+        }
+        readGroup.leave()
+      }
+
+      let termSema = DispatchSemaphore(value: 0)
+      proc.terminationHandler = { _ in termSema.signal() }
+      do {
+        try proc.run()
+      } catch {
+        try? outPipe.fileHandleForReading.close()
+        return nil
+      }
+
+      if termSema.wait(timeout: .now() + 6.0) == .timedOut {
+        proc.terminate()
+        _ = readGroup.wait(timeout: .now() + 0.5)
+        return nil
+      }
+      _ = readGroup.wait(timeout: .now() + 1.0)
+      guard proc.terminationStatus == 0 else { return nil }
+      return outBox.load()
+    #else
+      return nil
+    #endif
+  }
+
+  private static func probeRunningLocalServers(
+    homeDirectory: URL,
+    now: Date
+  ) -> FuelQuotaPluginSnapshot? {
+    #if os(macOS)
+      let session = makeLoopbackSession()
+      defer { session.finishTasksAndInvalidate() }
+
+      // 1. Antigravity 2.38+ daemon hub metadata (`~/.gemini/antigravity*/daemon/hub_*.json`)
+      let hubCandidates = discoverDaemonHubCandidates(homeDirectory: homeDirectory)
+      if !hubCandidates.isEmpty,
+        let hubSnap = probeCandidatePorts(hubCandidates, session: session, useLsofFallback: false, now: now)
+      {
+        return hubSnap
+      }
+
+      // 2. Legacy language_server `--csrf_token` + `lsof` fallback
+      if let psOut = runBoundedCommand("/bin/ps", arguments: ["-ax", "-o", "pid=,command="]) {
+        let initial = parseProcessList(psOut)
+        if !initial.isEmpty,
+          let psSnap = probeCandidatePorts(initial, session: session, useLsofFallback: true, now: now)
+        {
+          return psSnap
+        }
+      }
+
+      // 3. Official `agy usage --json` CLI fallback
+      if let agyData = invokeAgyCLI(homeDirectory: homeDirectory),
+        let cliSnap = parseQuotaResponseData(agyData, pluginID: "agy-cli", now: now)
+      {
+        return cliSnap
+      }
+
       return nil
     #else
       return nil
@@ -573,6 +781,14 @@ public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
     resetsAt: Date?,
     now: Date
   ) -> SubscriptionRateWindow {
+    if let resetsAt, resetsAt.timeIntervalSince1970 <= 86_400 {
+      return SubscriptionRateWindow(
+        label: label,
+        usedPercent: usedPercent,
+        resetsAt: nil,
+        resetHint: usedPercent <= 0.001 ? "未消耗 · 按需起算" : nil
+      )
+    }
     if let resetsAt, resetsAt <= now {
       return SubscriptionRateWindow(
         label: label, usedPercent: 0, resetsAt: resetsAt, resetHint: "已重置")
@@ -855,7 +1071,7 @@ public struct CodexBarQuotaPlugin: FuelQuotaPlugin {
     return [:]
   }
 
-  private static func hasNoProviderError(_ dict: [String: Any]) -> Bool {
+  fileprivate static func hasNoProviderError(_ dict: [String: Any]) -> Bool {
     guard let err = dict["error"] else { return true }
     if err is NSNull { return true }
     if let str = err as? String, str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1196,6 +1412,204 @@ private final class CodexBarCLIMemoCache: @unchecked Sendable {
   }
 }
 
+// MARK: - 3B. Native Codex OAuth Usage Plugin (Read-Only auth.json -> wham/usage, Fail-Open)
+
+public struct CodexOAuthQuotaPlugin: FuelQuotaPlugin {
+  public let pluginID = "codex-oauth"
+  public let supportedProviderIDs: Set<String> = [FuelProviderID.codex]
+
+  public let codexHome: URL
+  public let refreshInterval: TimeInterval
+  public let enableLiveNetworkProbe: Bool
+  private let customFetcher: (@Sendable (_ accessToken: String, _ accountID: String?) -> Data?)?
+
+  public init(
+    codexHome: URL,
+    refreshInterval: TimeInterval = 180,
+    enableLiveNetworkProbe: Bool? = nil,
+    customFetcher: (@Sendable (_ accessToken: String, _ accountID: String?) -> Data?)? = nil
+  ) {
+    self.codexHome = codexHome
+    self.refreshInterval = max(30, refreshInterval)
+    let defaultCodexHome = FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent(".codex", isDirectory: true)
+      .standardizedFileURL
+    self.enableLiveNetworkProbe =
+      enableLiveNetworkProbe ?? (codexHome.standardizedFileURL == defaultCodexHome)
+    self.customFetcher = customFetcher
+  }
+
+  public func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    guard providerID == FuelProviderID.codex else { return nil }
+    guard customFetcher != nil || enableLiveNetworkProbe else { return nil }
+
+    let authURL = codexHome.appendingPathComponent("auth.json", isDirectory: false)
+    guard FileManager.default.fileExists(atPath: authURL.path),
+      let authData = try? Data(contentsOf: authURL, options: [.mappedIfSafe]),
+      authData.count <= 262_144,
+      let authDict = (try? JSONSerialization.jsonObject(with: authData)) as? [String: Any],
+      let tokens = authDict["tokens"] as? [String: Any],
+      let rawAccess = (tokens["access_token"] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+      !rawAccess.isEmpty
+    else {
+      return nil
+    }
+
+    let rawAccountID = (tokens["account_id"] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let accountID = (rawAccountID?.isEmpty == false) ? rawAccountID : nil
+
+    let mtimeEpoch =
+      (try? authURL.resourceValues(forKeys: [.contentModificationDateKey]))?
+      .contentModificationDate?.timeIntervalSince1970 ?? 0
+    let cacheKey = "\(codexHome.standardizedFileURL.path)#\(mtimeEpoch)"
+
+    if let cached = CodexOAuthMemoCache.shared.lookup(key: cacheKey, now: now) {
+      return cached.snapshot
+    }
+
+    let responseData: Data?
+    if let customFetcher {
+      responseData = customFetcher(rawAccess, accountID)
+    } else {
+      responseData = Self.fetchWhamUsage(accessToken: rawAccess, accountID: accountID)
+    }
+
+    let snapshot = responseData.flatMap {
+      Self.parseUsageResponseData($0, pluginID: pluginID, now: now)
+    }
+    CodexOAuthMemoCache.shared.store(
+      key: cacheKey,
+      snapshot: snapshot,
+      ttl: (snapshot?.hasWindows == true) ? refreshInterval : 60,
+      now: now
+    )
+    return snapshot
+  }
+
+  public static func parseUsageResponseData(
+    _ data: Data,
+    pluginID: String = "codex-oauth",
+    now: Date = Date()
+  ) -> FuelQuotaPluginSnapshot? {
+    guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      CodexBarQuotaPlugin.hasNoProviderError(root)
+    else {
+      return nil
+    }
+
+    let rateLimit =
+      (root["rate_limit"] as? [String: Any])
+      ?? (root["rateLimit"] as? [String: Any])
+      ?? root
+
+    let rawPrimary =
+      (rateLimit["primary_window"] as? [String: Any])
+      ?? (rateLimit["primaryWindow"] as? [String: Any])
+      ?? (rateLimit["primary"] as? [String: Any])
+    let rawSecondary =
+      (rateLimit["secondary_window"] as? [String: Any])
+      ?? (rateLimit["secondaryWindow"] as? [String: Any])
+      ?? (rateLimit["secondary"] as? [String: Any])
+
+    let primary = DualTrackFuelCollector.parseRateWindow(
+      rawPrimary,
+      defaultLabel: "5h 会话窗口",
+      now: now
+    )
+    let secondary = DualTrackFuelCollector.parseRateWindow(
+      rawSecondary,
+      defaultLabel: "7d 周限额",
+      now: now
+    )
+    guard primary != nil || secondary != nil else { return nil }
+
+    return FuelQuotaPluginSnapshot(
+      pluginID: pluginID,
+      primaryWindow: primary,
+      secondaryWindow: secondary,
+      observedAt: now,
+      accountHint: (root["plan_type"] as? String) ?? (root["planType"] as? String)
+    )
+  }
+
+  private static func fetchWhamUsage(accessToken: String, accountID: String?) -> Data? {
+    #if os(macOS)
+      guard let url = URL(string: "https://chatgpt.com/backend-api/wham/usage") else {
+        return nil
+      }
+      var request = URLRequest(url: url, timeoutInterval: 4.0)
+      request.httpMethod = "GET"
+      request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+      request.setValue("application/json", forHTTPHeaderField: "Accept")
+      request.setValue("codex-cli", forHTTPHeaderField: "User-Agent")
+      if let accountID, !accountID.isEmpty {
+        request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id")
+      }
+
+      let config = URLSessionConfiguration.ephemeral
+      config.timeoutIntervalForRequest = 4.0
+      config.timeoutIntervalForResource = 4.5
+      config.waitsForConnectivity = false
+      let session = URLSession(configuration: config)
+      defer { session.finishTasksAndInvalidate() }
+
+      let box = DataResultBox()
+      let sema = DispatchSemaphore(value: 0)
+      let task = session.dataTask(with: request) { data, response, _ in
+        if let http = response as? HTTPURLResponse,
+          (200...299).contains(http.statusCode),
+          let data,
+          !data.isEmpty,
+          data.count <= 1_048_576
+        {
+          box.store(data)
+        }
+        sema.signal()
+      }
+      task.resume()
+      if sema.wait(timeout: .now() + 4.5) == .timedOut {
+        task.cancel()
+        return nil
+      }
+      return box.load()
+    #else
+      return nil
+    #endif
+  }
+}
+
+private final class CodexOAuthMemoCache: @unchecked Sendable {
+  static let shared = CodexOAuthMemoCache()
+
+  private struct Entry {
+    let snapshot: FuelQuotaPluginSnapshot?
+    let expiresAt: Date
+  }
+
+  private let lock = NSLock()
+  private var entries: [String: Entry] = [:]
+
+  func lookup(key: String, now: Date) -> (snapshot: FuelQuotaPluginSnapshot?, hit: Bool)? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let entry = entries[key], now < entry.expiresAt else { return nil }
+    return (entry.snapshot, true)
+  }
+
+  func store(
+    key: String,
+    snapshot: FuelQuotaPluginSnapshot?,
+    ttl: TimeInterval,
+    now: Date
+  ) {
+    lock.lock()
+    entries[key] = Entry(snapshot: snapshot, expiresAt: now.addingTimeInterval(ttl))
+    lock.unlock()
+  }
+}
+
 // MARK: - 4. OPL Sidecar Fuel Plugin Directory (`~/.local/state/opl-fleet/fuel-plugins/*.json`)
 
 /// Reads optional per-provider sidecar quota files (including raw Gemini App `GXU_FIVE_HOURLY` / `GXU_WEEKLY` pools).
@@ -1271,7 +1685,7 @@ public struct SidecarDirectoryQuotaPlugin: FuelQuotaPlugin {
     now: Date = Date()
   ) -> FuelQuotaPluginSnapshot? {
     guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-      root["error"] == nil
+      CodexBarQuotaPlugin.hasNoProviderError(root)
     else {
       return nil
     }
@@ -1290,6 +1704,14 @@ public struct SidecarDirectoryQuotaPlugin: FuelQuotaPlugin {
 
     if providerID == FuelProviderID.geminiApp {
       return parseGeminiAppPools(root, pluginID: pluginID, observedAt: observedAt, now: now)
+    }
+    if providerID == FuelProviderID.antigravity {
+      return AntigravityLocalServerQuotaPlugin.parseQuotaResponseData(
+        data, pluginID: pluginID, now: now)
+    }
+    if providerID == FuelProviderID.codex {
+      return CodexOAuthQuotaPlugin.parseUsageResponseData(
+        data, pluginID: pluginID, now: now)
     }
     return nil
   }

@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import http from 'node:http';
+import https from 'node:https';
 import { isIP } from 'node:net';
 import net from 'node:net';
 import fs from 'node:fs';
@@ -3348,13 +3350,590 @@ export function mergeFuelQuotaEntries(
   return merged;
 }
 
+function parseIsoOrEpochToIso(raw: unknown): string | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    const ms = raw > 10_000_000_000 ? raw : raw * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const d = new Date(trimmed);
+    return Number.isNaN(d.getTime()) ? undefined : d.toISOString();
+  }
+  return undefined;
+}
+
+export function extractAntigravityQuotaSidecar(raw: unknown, nowISO = new Date().toISOString()): Fields | null {
+  const root = object(raw);
+  const responseObj = object(root.response);
+  const commandData = object(object(root.command).data);
+  const groupsRaw = Array.isArray(responseObj.groups)
+    ? responseObj.groups
+    : Array.isArray(commandData.groups)
+      ? commandData.groups
+      : Array.isArray(root.groups)
+        ? root.groups
+        : null;
+  if (!groupsRaw || groupsRaw.length === 0) return null;
+
+  interface ParsedBucket {
+    groupName: string;
+    bucketID: string;
+    cadence: string;
+    usedPercent: number;
+    resetsAt?: string;
+  }
+
+  const buckets: ParsedBucket[] = [];
+  for (const rawGroup of groupsRaw) {
+    const group = object(rawGroup);
+    const groupName = string(group.displayName) || string(group.name) || '';
+    const rawBuckets = Array.isArray(group.buckets) ? group.buckets : [];
+    for (const item of rawBuckets) {
+      const b = object(item);
+      const nestedRemaining = object(b.remaining);
+      const rawFrac =
+        b.remainingFraction ??
+        b.remaining_fraction ??
+        nestedRemaining.remainingFraction ??
+        nestedRemaining.remaining_fraction;
+      if (typeof rawFrac !== 'number' || !Number.isFinite(rawFrac)) continue;
+
+      const clampedRemaining = Math.min(1, Math.max(0, rawFrac));
+      const usedPercent = Math.min(100, Math.max(0, (1 - clampedRemaining) * 100));
+      const bucketID = (string(b.bucketId) || string(b.id) || '').toLowerCase();
+      const displayName = string(b.displayName) || string(b.name) || '';
+      const rawWindow = (string(b.window) || '').toLowerCase();
+
+      let cadence = rawWindow;
+      if (
+        rawWindow === '5h' ||
+        rawWindow === 'five_hour' ||
+        bucketID.includes('5h') ||
+        /five hour|5 hour|session/i.test(displayName)
+      ) {
+        cadence = '5h';
+      } else if (
+        rawWindow === 'weekly' ||
+        rawWindow === '7d' ||
+        bucketID.includes('weekly') ||
+        /weekly/i.test(displayName)
+      ) {
+        cadence = 'weekly';
+      }
+
+      const resetsAt = parseIsoOrEpochToIso(
+        b.resetTime ?? b.reset_time ?? b.resetsAt ?? b.resets_at,
+      );
+      buckets.push({ groupName, bucketID, cadence, usedPercent, resetsAt });
+    }
+  }
+  if (buckets.length === 0) return null;
+
+  const pickBest = (cadence: string, preferredID: string): ParsedBucket | undefined => {
+    const matching = buckets.filter((b) => b.cadence === cadence);
+    if (matching.length === 0) return undefined;
+    const exact = matching.find((b) => b.bucketID === preferredID);
+    if (exact) return exact;
+    const geminiPool = matching.filter(
+      (b) => /gemini/i.test(b.groupName) || b.bucketID.includes('gemini'),
+    );
+    const pool = geminiPool.length > 0 ? geminiPool : matching;
+    return pool.reduce((best, cur) => (cur.usedPercent > best.usedPercent ? cur : best));
+  };
+
+  const fiveHour = pickBest('5h', 'gemini-5h');
+  const weekly = pickBest('weekly', 'gemini-weekly');
+  if (!fiveHour && !weekly) return null;
+
+  const toWindow = (bucket: ParsedBucket, windowMinutes: number): Fields => ({
+    windowMinutes,
+    usedPercent: bucket.usedPercent,
+    ...(bucket.resetsAt ? { resetsAt: bucket.resetsAt } : {}),
+  });
+
+  const out: Fields = {
+    schema: 'opl.fleet.fuel.sidecar.v1',
+    provider: 'antigravity',
+    updatedAt: nowISO,
+  };
+  if (fiveHour) out.primary = toWindow(fiveHour, 300);
+  if (weekly) out.secondary = toWindow(weekly, 10_080);
+  return out;
+}
+
+export function extractCodexOAuthQuotaSidecar(raw: unknown, nowISO = new Date().toISOString()): Fields | null {
+  const root = object(raw);
+  if (root.error !== undefined && root.error !== null && root.error !== '') return null;
+  const rateLimitRaw = object(root.rate_limit ?? root.rateLimit);
+  const rateLimit = Object.keys(rateLimitRaw).length > 0 ? rateLimitRaw : root;
+  const nowMs = Date.parse(nowISO);
+
+  const convertWindow = (winRaw: unknown, fallbackMinutes: number): Fields | undefined => {
+    const w = object(winRaw);
+    const used = w.used_percent ?? w.usedPercent;
+    if (typeof used !== 'number' || !Number.isFinite(used)) return undefined;
+
+    const rawSecs = w.limit_window_seconds ?? w.limitWindowSeconds;
+    const rawMins = w.window_minutes ?? w.windowMinutes;
+    const windowMinutes =
+      typeof rawMins === 'number' && Number.isFinite(rawMins) && rawMins > 0
+        ? Math.round(rawMins)
+        : typeof rawSecs === 'number' && Number.isFinite(rawSecs) && rawSecs > 0
+          ? Math.max(1, Math.round(rawSecs / 60))
+          : fallbackMinutes;
+
+    let resetsAt = parseIsoOrEpochToIso(w.resets_at ?? w.resetsAt ?? w.reset_at ?? w.resetAt);
+    if (!resetsAt) {
+      const afterSecs = w.resets_in_seconds ?? w.reset_after_seconds ?? w.resetAfterSeconds;
+      if (typeof afterSecs === 'number' && Number.isFinite(afterSecs) && Number.isFinite(nowMs)) {
+        resetsAt = new Date(nowMs + afterSecs * 1000).toISOString();
+      }
+    }
+
+    return {
+      windowMinutes,
+      usedPercent: Math.min(100, Math.max(0, used)),
+      ...(resetsAt ? { resetsAt } : {}),
+    };
+  };
+
+  const primary = convertWindow(
+    rateLimit.primary_window ?? rateLimit.primaryWindow ?? rateLimit.primary,
+    300,
+  );
+  const secondary = convertWindow(
+    rateLimit.secondary_window ?? rateLimit.secondaryWindow ?? rateLimit.secondary,
+    10_080,
+  );
+  if (!primary && !secondary) return null;
+
+  const planType = string(root.plan_type) || string(root.planType);
+  const out: Fields = {
+    schema: 'opl.fleet.fuel.sidecar.v1',
+    provider: 'codex',
+    updatedAt: nowISO,
+  };
+  if (planType) out.planType = planType;
+  if (primary) out.primary = primary;
+  if (secondary) out.secondary = secondary;
+  return out;
+}
+
+export function parseSafariBinaryCookiesForDomains(buf: Buffer, domainSuffixes: string[]): string | null {
+  if (!Buffer.isBuffer(buf) || buf.length < 8) return null;
+  if (buf.subarray(0, 4).toString('ascii') !== 'cook') return null;
+
+  const numPages = buf.readUInt32BE(4);
+  if (numPages === 0 || numPages > 4096 || 8 + numPages * 4 > buf.length) return null;
+
+  const normalizedSuffixes = domainSuffixes
+    .map((s) => s.trim().toLowerCase().replace(/^\.+/, ''))
+    .filter(Boolean);
+  if (normalizedSuffixes.length === 0) return null;
+
+  const readCString = (start: number, limit: number): string => {
+    if (start < 0 || start >= limit) return '';
+    const end = buf.indexOf(0, start);
+    const stop = end === -1 || end > limit ? limit : end;
+    return buf.subarray(start, stop).toString('utf8');
+  };
+
+  const domainMatches = (rawDomain: string): number => {
+    const norm = rawDomain.trim().toLowerCase().replace(/^\.+/, '');
+    if (!norm) return -1;
+    let bestScore = -1;
+    for (const suffix of normalizedSuffixes) {
+      if (norm === suffix || norm.endsWith(`.${suffix}`)) {
+        bestScore = Math.max(bestScore, norm.length);
+      }
+    }
+    return bestScore;
+  };
+
+  const selected = new Map<string, { score: number; value: string }>();
+  let cursor = 8 + numPages * 4;
+
+  for (let p = 0; p < numPages; p += 1) {
+    const pageSize = buf.readUInt32BE(8 + p * 4);
+    const pageStart = cursor;
+    const pageEnd = pageStart + pageSize;
+    cursor = pageEnd;
+    if (pageSize < 8 || pageEnd > buf.length) return null;
+
+    const numCookies = buf.readUInt32LE(pageStart + 4);
+    if (numCookies > 8192 || 8 + numCookies * 4 > pageSize) continue;
+
+    for (let c = 0; c < numCookies; c += 1) {
+      const relOffset = buf.readUInt32LE(pageStart + 8 + c * 4);
+      const co = pageStart + relOffset;
+      if (co < pageStart || co + 56 > pageEnd) continue;
+
+      const cookieSize = buf.readUInt32LE(co);
+      const cookieEnd = cookieSize >= 56 && co + cookieSize <= pageEnd ? co + cookieSize : pageEnd;
+
+      const urlOff = co + buf.readUInt32LE(co + 16);
+      const nameOff = co + buf.readUInt32LE(co + 20);
+      const valueOff = co + buf.readUInt32LE(co + 28);
+
+      const domain = readCString(urlOff, cookieEnd);
+      const score = domainMatches(domain);
+      if (score < 0) continue;
+
+      const name = readCString(nameOff, cookieEnd).trim();
+      const value = readCString(valueOff, cookieEnd);
+      if (!name || /[\r\n;=]/.test(name) || /[\r\n;]/.test(value)) continue;
+
+      const prev = selected.get(name);
+      if (!prev || score >= prev.score) {
+        selected.set(name, { score, value });
+      }
+    }
+  }
+
+  if (!selected.has('__Secure-1PSID') && !selected.has('SID')) {
+    return null;
+  }
+
+  return Array.from(selected.entries())
+    .map(([name, entry]) => `${name}=${entry.value}`)
+    .join('; ');
+}
+
+function isLocalPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+function writeFuelSidecarAtomically(cacheDir: string, fileName: string, payload: unknown): boolean {
+  try {
+    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(cacheDir, 0o700);
+    } catch {
+      // ignore on restricted filesystems
+    }
+    const targetPath = path.join(cacheDir, fileName);
+    const tmpPath = path.join(
+      cacheDir,
+      `.${fileName}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`,
+    );
+    fs.writeFileSync(tmpPath, JSON.stringify(payload), { mode: 0o600 });
+    fs.renameSync(tmpPath, targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function queryLoopbackQuotaJson(
+  scheme: 'http' | 'https',
+  port: number,
+  csrfToken: string | undefined,
+  timeoutMs = 2000,
+): Promise<unknown> {
+  return new Promise((resolve) => {
+    const body = JSON.stringify({
+      metadata: { ideName: 'antigravity', extensionName: 'antigravity', locale: 'en' },
+    });
+    const headers: Record<string, string | number> = {
+      'Content-Type': 'application/json',
+      'Connect-Protocol-Version': '1',
+      'Content-Length': Buffer.byteLength(body),
+    };
+    if (csrfToken) headers['X-Codeium-Csrf-Token'] = csrfToken;
+
+    const req =
+      scheme === 'https'
+        ? https.request(
+            {
+              host: '127.0.0.1',
+              port,
+              path: '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary',
+              method: 'POST',
+              headers,
+              rejectUnauthorized: false,
+              timeout: timeoutMs,
+            },
+            handleResponse,
+          )
+        : http.request(
+            {
+              host: '127.0.0.1',
+              port,
+              path: '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary',
+              method: 'POST',
+              headers,
+              timeout: timeoutMs,
+            },
+            handleResponse,
+          );
+
+    function handleResponse(res: http.IncomingMessage) {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on('data', (chunk: Buffer) => {
+        total += chunk.length;
+        if (total <= 1024 * 1024) chunks.push(chunk);
+      });
+      res.on('end', () => {
+        if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
+          resolve(null);
+          return;
+        }
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch {
+          resolve(null);
+        }
+      });
+      res.on('error', () => resolve(null));
+    }
+
+    req.on('timeout', () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+    req.end(body);
+  });
+}
+
+async function syncAntigravityNativeSidecar(userHome: string, cacheDir: string): Promise<boolean> {
+  const daemonDirs = [
+    path.join(userHome, '.gemini/antigravity/daemon'),
+    path.join(userHome, '.gemini/antigravity-ide/daemon'),
+  ];
+  const hubEntries: Array<{ filePath: string; mtimeMs: number }> = [];
+  for (const dir of daemonDirs) {
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (!name.startsWith('hub_') || !name.endsWith('.json')) continue;
+        const filePath = path.join(dir, name);
+        const st = fs.statSync(filePath);
+        if (st.isFile() && st.size <= 65_536) {
+          hubEntries.push({ filePath, mtimeMs: st.mtimeMs });
+        }
+      }
+    } catch {
+      // directory absent
+    }
+  }
+  hubEntries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const nowISO = new Date().toISOString();
+  for (const entry of hubEntries.slice(0, 4)) {
+    try {
+      const meta = object(JSON.parse(fs.readFileSync(entry.filePath, 'utf8')));
+      const pid = typeof meta.pid === 'number' ? meta.pid : -1;
+      if (!isLocalPidAlive(pid)) continue;
+      const csrf = string(meta.csrfToken);
+      const attempts: Array<{ scheme: 'https' | 'http'; port: number }> = [];
+      if (typeof meta.httpsPort === 'number' && meta.httpsPort >= 1 && meta.httpsPort <= 65_535) {
+        attempts.push({ scheme: 'https', port: meta.httpsPort });
+      }
+      if (typeof meta.httpPort === 'number' && meta.httpPort >= 1 && meta.httpPort <= 65_535) {
+        attempts.push({ scheme: 'http', port: meta.httpPort });
+      }
+      for (const target of attempts) {
+        const raw = await queryLoopbackQuotaJson(target.scheme, target.port, csrf);
+        const sidecar = raw ? extractAntigravityQuotaSidecar(raw, nowISO) : null;
+        if (sidecar && writeFuelSidecarAtomically(cacheDir, 'antigravity.json', sidecar)) {
+          return true;
+        }
+      }
+    } catch {
+      // try next hub candidate
+    }
+  }
+
+  const agyCandidates = [
+    path.join(userHome, '.local/bin/agy'),
+    '/opt/homebrew/bin/agy',
+    '/usr/local/bin/agy',
+    '/Applications/Antigravity.app/Contents/Resources/app/bin/agy',
+  ];
+  let agyBin: string | undefined;
+  for (const candidate of agyCandidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) {
+        agyBin = candidate;
+        break;
+      }
+    } catch {
+      // try next
+    }
+  }
+  if (!agyBin) return false;
+
+  const res = await run(
+    agyBin,
+    ['usage', '--json'],
+    8_000,
+    1024 * 1024,
+    undefined,
+    { ...commandEnv(), HOME: userHome, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+    userHome,
+  ).catch(() => null);
+  if (!res || res.code !== 0 || res.timedOut || res.stdoutTruncated || !res.stdout.length) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(res.stdout.toString('utf8'));
+    const sidecar = extractAntigravityQuotaSidecar(parsed, new Date().toISOString());
+    return sidecar ? writeFuelSidecarAtomically(cacheDir, 'antigravity.json', sidecar) : false;
+  } catch {
+    return false;
+  }
+}
+
+async function syncCodexOAuthNativeSidecar(userHome: string, cacheDir: string): Promise<boolean> {
+  const authPath = path.join(userHome, '.codex/auth.json');
+  let accessToken: string | undefined;
+  let accountId: string | undefined;
+  try {
+    const st = fs.statSync(authPath);
+    if (!st.isFile() || st.size > 262_144) return false;
+    const auth = object(JSON.parse(fs.readFileSync(authPath, 'utf8')));
+    const tokens = object(auth.tokens);
+    accessToken = string(tokens.access_token);
+    accountId = string(tokens.account_id);
+  } catch {
+    return false;
+  }
+  if (!accessToken) return false;
+
+  try {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: 'application/json',
+      'User-Agent': 'codex-cli',
+    };
+    if (accountId) headers['ChatGPT-Account-Id'] = accountId;
+
+    const resp = await fetch('https://chatgpt.com/backend-api/wham/usage', {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!resp.ok) return false;
+    const raw = await resp.json();
+    const sidecar = extractCodexOAuthQuotaSidecar(raw, new Date().toISOString());
+    return sidecar ? writeFuelSidecarAtomically(cacheDir, 'codex.json', sidecar) : false;
+  } catch {
+    return false;
+  }
+}
+
+async function syncGeminiAppNativeSidecar(
+  userHome: string,
+  cacheDir: string,
+  fdaGranted: boolean,
+): Promise<boolean> {
+  const explicitHeaderFile = process.env.OPL_GEMINI_APP_HEADER_FILE?.trim();
+  const headerPath = explicitHeaderFile || path.join(userHome, '.config/opl-fleet/gemini-app-header.txt');
+  let cookieHeader: string | null = null;
+  try {
+    if (fs.existsSync(headerPath) && fs.statSync(headerPath).isFile()) {
+      const text = fs.readFileSync(headerPath, 'utf8').trim();
+      if (text) cookieHeader = text;
+    }
+  } catch {
+    // ignore unreadable optional header file
+  }
+
+  if (!cookieHeader && fdaGranted) {
+    const safariCookiesPath = path.join(
+      userHome,
+      'Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies',
+    );
+    try {
+      const st = fs.statSync(safariCookiesPath);
+      if (st.isFile() && st.size <= 16 * 1024 * 1024) {
+        cookieHeader = parseSafariBinaryCookiesForDomains(
+          fs.readFileSync(safariCookiesPath),
+          ['google.com', 'gemini.google.com'],
+        );
+      }
+    } catch {
+      // fail-open when Safari cookies are missing or inaccessible
+    }
+  }
+  if (!cookieHeader) return false;
+
+  const queryId = '2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g=';
+  const variables = JSON.stringify({
+    g1Request: { entrypoints: ['GEMINI_USAGE_SETTINGS_UPGRADE_BANNER'] },
+    workspaceRequest: { recommendationsForSurfaceRequests: [] },
+  });
+  const url = `https://gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?${new URLSearchParams({
+    queryId,
+    variables,
+  }).toString()}`;
+
+  try {
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Cookie: cookieHeader,
+        Accept: 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15',
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!resp.ok) return false;
+    const body = await resp.text();
+    for (const line of body.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('{')) continue;
+      try {
+        const parsed = object(JSON.parse(trimmed));
+        const pools = object(object(object(object(parsed.data).viewer).rpcs).getUsageInfo).pools;
+        if (Array.isArray(pools) && pools.length > 0) {
+          return writeFuelSidecarAtomically(cacheDir, 'gemini_app.json', {
+            schema: 'opl.fleet.fuel.sidecar.v1',
+            provider: 'gemini_app',
+            updatedAt: new Date().toISOString(),
+            pools,
+          });
+        }
+      } catch {
+        // inspect next JSON line
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Fail-open background sync for `~/.local/state/opl-fleet/fuel-plugins/.codexbar-cli-cache.json`.
- * Queries explicit non-TCC providers (`codex`, `antigravity`, and `gemini` only when FDA is granted)
- * instead of bare `codexbar usage`, preventing macOS cross-app AppData prompts.
+ * Fail-open background sync for `~/.local/state/opl-fleet/fuel-plugins/{antigravity,codex,gemini_app}.json`
+ * (native protocol collectors first, with optional `codexbar` cache merge fallback).
  */
-export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
-  const userHome = home();
+export async function refreshFuelQuotaCacheOnce(userHome = home()): Promise<boolean> {
+  const cacheDir = path.join(userHome, '.local/state/opl-fleet/fuel-plugins');
+  const fdaGranted = hasLocalFullDiskAccess(userHome);
+
+  const [agyOk, codexOk, geminiOk] = await Promise.all([
+    syncAntigravityNativeSidecar(userHome, cacheDir).catch(() => false),
+    syncCodexOAuthNativeSidecar(userHome, cacheDir).catch(() => false),
+    syncGeminiAppNativeSidecar(userHome, cacheDir, fdaGranted).catch(() => false),
+  ]);
+
+  const nativeSucceeded = new Set<string>();
+  if (agyOk) nativeSucceeded.add('antigravity');
+  if (codexOk) nativeSucceeded.add('codex');
+  if (geminiOk) nativeSucceeded.add('gemini_app');
+
   const candidates = [
     '/opt/homebrew/bin/codexbar',
     '/usr/local/bin/codexbar',
@@ -3373,12 +3952,19 @@ export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
       // try next candidate
     }
   }
-  if (!codexbarBin) return false;
+  if (!codexbarBin) {
+    return nativeSucceeded.size > 0;
+  }
 
-  const fdaGranted = hasLocalFullDiskAccess(userHome);
-  const providers = fdaGranted ? ['codex', 'antigravity', 'gemini'] : ['codex', 'antigravity'];
+  const providers: string[] = [];
+  if (!nativeSucceeded.has('codex')) providers.push('codex');
+  if (!nativeSucceeded.has('antigravity')) providers.push('antigravity');
+  if (fdaGranted && !nativeSucceeded.has('gemini_app')) providers.push('gemini');
+  if (providers.length === 0) {
+    return nativeSucceeded.size > 0;
+  }
+
   const freshEntries: Fields[] = [];
-
   for (const provider of providers) {
     const timeoutMs = provider === 'gemini' ? 22_000 : 12_000;
     const res = await run(
@@ -3407,9 +3993,10 @@ export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
       // ignore invalid provider JSON output
     }
   }
-  if (freshEntries.length === 0) return false;
+  if (freshEntries.length === 0) {
+    return nativeSucceeded.size > 0;
+  }
 
-  const cacheDir = path.join(userHome, '.local/state/opl-fleet/fuel-plugins');
   const cachePath = path.join(cacheDir, '.codexbar-cli-cache.json');
   let mergedEntries = freshEntries;
   try {
@@ -3423,15 +4010,8 @@ export async function refreshFuelQuotaCacheOnce(): Promise<boolean> {
     // ignore missing or unreadable prior cache
   }
 
-  try {
-    fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
-    const tmpPath = path.join(cacheDir, `.codexbar-cli-cache.${process.pid}.${randomBytes(4).toString('hex')}.tmp`);
-    fs.writeFileSync(tmpPath, JSON.stringify(mergedEntries), { mode: 0o600 });
-    fs.renameSync(tmpPath, cachePath);
-    return true;
-  } catch {
-    return false;
-  }
+  const codexbarWritten = writeFuelSidecarAtomically(cacheDir, '.codexbar-cli-cache.json', mergedEntries);
+  return nativeSucceeded.size > 0 || codexbarWritten;
 }
 
 const CANONICAL_NODE_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/;

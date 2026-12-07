@@ -92,6 +92,9 @@ public struct DualTrackFuelCollector: Sendable {
     let resolvedSidecarDir =
       sidecarDirectoryURL
       ?? SidecarDirectoryQuotaPlugin.defaultDirectoryURL(homeDirectory: homeDirectory)
+    let isDefaultUserHome =
+      homeDirectory.standardizedFileURL
+      == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
     self.homeDirectory = homeDirectory
     self.codexHome = resolvedCodexHome
     self.claudeHome = resolvedClaudeHome
@@ -99,7 +102,14 @@ public struct DualTrackFuelCollector: Sendable {
     self.plugins =
       plugins ?? [
         SidecarDirectoryQuotaPlugin(directoryURL: resolvedSidecarDir, snapshotTTL: snapshotTTL),
-        AntigravityLocalServerQuotaPlugin(enableLiveProcessProbe: enableLiveAntigravityServerProbe),
+        AntigravityLocalServerQuotaPlugin(
+          homeDirectory: homeDirectory,
+          enableLiveProcessProbe: enableLiveAntigravityServerProbe
+        ),
+        CodexOAuthQuotaPlugin(
+          codexHome: resolvedCodexHome,
+          enableLiveNetworkProbe: enableLiveAntigravityServerProbe && isDefaultUserHome
+        ),
         CodexBarQuotaPlugin(
           homeDirectory: homeDirectory,
           explicitCacheURL: codexBarCacheURL,
@@ -437,6 +447,8 @@ public struct DualTrackFuelCollector: Sendable {
     let windowMinutes =
       (dict["window_minutes"] as? NSNumber)?.intValue
       ?? (dict["windowMinutes"] as? NSNumber)?.intValue
+      ?? ((dict["limit_window_seconds"] as? NSNumber)?.intValue
+        ?? (dict["limitWindowSeconds"] as? NSNumber)?.intValue).map { max(1, $0 / 60) }
     let label: String
     if let explicit = dict["label"] as? String, !explicit.isEmpty,
       explicit.lowercased() != "primary", explicit.lowercased() != "secondary"
@@ -457,13 +469,22 @@ public struct DualTrackFuelCollector: Sendable {
     var resetsDate: Date?
     if let epoch = (dict["resets_at"] as? NSNumber)?.doubleValue
       ?? (dict["resetsAt"] as? NSNumber)?.doubleValue
+      ?? (dict["reset_at"] as? NSNumber)?.doubleValue
+      ?? (dict["resetAt"] as? NSNumber)?.doubleValue
     {
       resetsDate = Date(timeIntervalSince1970: epoch > 10_000_000_000 ? epoch / 1000.0 : epoch)
-    } else if let iso = (dict["resets_at"] as? String) ?? (dict["resetsAt"] as? String) {
+    } else if let iso = (dict["resets_at"] as? String)
+      ?? (dict["resetsAt"] as? String)
+      ?? (dict["reset_at"] as? String)
+      ?? (dict["resetAt"] as? String)
+    {
       let frac = ISO8601DateFormatter()
       frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
       resetsDate = frac.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
-    } else if let sec = (dict["resets_in_seconds"] as? NSNumber)?.doubleValue {
+    } else if let sec = (dict["resets_in_seconds"] as? NSNumber)?.doubleValue
+      ?? (dict["reset_after_seconds"] as? NSNumber)?.doubleValue
+      ?? (dict["resetAfterSeconds"] as? NSNumber)?.doubleValue
+    {
       resetsDate = now.addingTimeInterval(sec)
     }
 
