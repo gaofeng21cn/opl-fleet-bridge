@@ -77,4 +77,12 @@ final class MatrixViewportHostPolicyTests: XCTestCase {
         XCTAssertEqual(laptopFrame.height, 910 * 0.84, accuracy: 0.01)
         XCTAssertTrue(laptopVisible.contains(laptopFrame))
     }
+
+    func testLegacyBridgeFallbackScriptContainsRequiredHooks() {
+        let script = MatrixViewportHostPolicy.legacyBridgeFallbackScript
+        XCTAssertTrue(script.contains("__oplMatrixSetFullscreenState"))
+        XCTAssertTrue(script.contains("matrixHost"))
+        XCTAssertTrue(script.contains("toggleFullscreen"))
+        XCTAssertTrue(script.contains("exitFullscreen"))
+    }
 }
