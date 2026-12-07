@@ -17,6 +17,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
     private var pendingURLTab: FleetBridgeTab?
+    private var pendingOpenMatrix = false
     private var timer: Timer?
     private var signalSource: DispatchSourceSignal?
     private var directoryWatcher: FleetBridgeDirectoryWatcher?
@@ -89,6 +90,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             openTab(pendingURLTab)
             self.pendingURLTab = nil
         }
+        if pendingOpenMatrix {
+            pendingOpenMatrix = false
+            openMatrixViewport()
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -96,6 +101,14 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
+            if url.scheme?.lowercased() == "opl-fleet-bridge", url.host?.lowercased() == "matrix" {
+                if statusItem == nil {
+                    pendingOpenMatrix = true
+                } else {
+                    openMatrixViewport()
+                }
+                continue
+            }
             let tab: FleetBridgeTab?
             switch (url.scheme?.lowercased(), url.host?.lowercased()) {
             case ("opl-fleet-bridge", let host): tab = host.flatMap(FleetBridgeTab.init(rawValue:))
@@ -495,6 +508,9 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func openMatrixViewport() {
+        if popover.isShown {
+            popover.performClose(nil)
+        }
         struct DaemonMetadata: Decodable { let http_mcp_url: String? }
         let metadataURL = URL(fileURLWithPath: stateDir).appendingPathComponent("daemon.json")
         let metadata = (try? Data(contentsOf: metadataURL)).flatMap {
@@ -514,7 +530,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
         components.queryItems = [URLQueryItem(name: "token", value: token)]
         guard let url = components.url else { return }
-        NSWorkspace.shared.open(url)
+        MatrixViewportWindowController.shared.show(url: url)
     }
 
     private func copyHttpMcpURL() {
@@ -687,6 +703,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     func applicationWillTerminate(_ notification: Notification) {
         isQuitting = true
+        MatrixViewportWindowController.shared.closeIfOpen()
         timer?.invalidate()
         for plugin in FleetBridgePluginID.allCases where plugin != .fleetHost { stop(plugin) }
         let until = Date().addingTimeInterval(5)

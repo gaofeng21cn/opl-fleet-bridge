@@ -497,6 +497,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
     func applicationWillTerminate(_ notification: Notification) {
         intentionalStop = true
+        MatrixViewportWindowController.shared.closeIfOpen()
         autoApprover.stop()
         timer?.invalidate()
         timer = nil
@@ -1558,6 +1559,9 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     }
 
     @objc private func openMatrixViewport() {
+        if popover.isShown {
+            popover.performClose(nil)
+        }
         var resolvedPort = 38475
         if let rawUrl = latestSnapshot.meta?.http_mcp_url,
            let comps = URLComponents(string: rawUrl),
@@ -1585,7 +1589,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             urlStr += "?token=\(encoded)"
         }
         if let url = URL(string: urlStr) {
-            NSWorkspace.shared.open(url)
+            MatrixViewportWindowController.shared.show(url: url)
         }
     }
 

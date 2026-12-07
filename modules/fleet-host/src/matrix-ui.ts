@@ -221,6 +221,7 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
 <title>OPL Fleet Matrix · Live Dispatch Wall</title>
 <style>
   :root {
+    --native-safe-top: 0px;
     --bg: #040807;
     --bg-elev: rgba(8, 15, 13, 0.90);
     --pane-bg: rgba(5, 11, 9, 0.94);
@@ -300,6 +301,10 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     border-bottom: 1px solid var(--border);
     z-index: 20;
     gap: 10px;
+  }
+  html[data-native-fs="1"] #topbar {
+    height: calc(38px + var(--native-safe-top));
+    padding-top: var(--native-safe-top);
   }
   .brand {
     display: flex; align-items: center; gap: 10px;
@@ -1835,13 +1840,43 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
   }
   radarBtn.onclick = toggleRadarPause;
 
+  const nativeHost = window.webkit?.messageHandlers?.matrixHost || null;
+  let nativeFullscreen = false;
+  const fsBtn = document.getElementById('btn-fs');
+
+  function syncFsButton(isFull) {
+    if (!fsBtn) return;
+    fsBtn.textContent = isFull ? '⤢ EXIT' : '⛶ FULL';
+    fsBtn.classList.toggle('primary', Boolean(isFull));
+    fsBtn.title = isFull ? '退出全屏 (F / Esc)' : '全屏模式 (F)';
+  }
+
+  window.__oplMatrixSetFullscreenState = (isFull, safeTopPx = 0) => {
+    nativeFullscreen = Boolean(isFull);
+    const safeTop = nativeFullscreen && Number(safeTopPx) > 0 ? Math.round(Number(safeTopPx)) : 0;
+    document.documentElement.dataset.nativeFs = nativeFullscreen ? '1' : '0';
+    document.documentElement.style.setProperty('--native-safe-top', safeTop + 'px');
+    syncFsButton(nativeFullscreen);
+    requestAnimationFrame(() => {
+      relayout();
+      if (lastRenderedStandby) {
+        drawRadarFrame(performance.now());
+        drawSparkline();
+      }
+    });
+  };
+
   const linkBtn = document.getElementById('btn-link');
   linkBtn.onclick = async () => {
     const targetUrl = authToken
       ? (location.origin + location.pathname + '?token=' + encodeURIComponent(authToken))
       : (location.origin + location.pathname);
     try {
-      await navigator.clipboard.writeText(targetUrl);
+      if (nativeHost) {
+        nativeHost.postMessage({ action: 'copyText', text: targetUrl });
+      } else {
+        await navigator.clipboard.writeText(targetUrl);
+      }
       linkBtn.textContent = 'COPIED ✓';
       pushKernelLog('AUTH', authToken ? 'COPIED TOKENIZED URL TO CLIPBOARD' : 'COPIED COOKIE-AUTH URL');
       setTimeout(() => { linkBtn.textContent = '🔗 LINK'; }, 1500);
@@ -1869,13 +1904,26 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
   crtBtn.onclick = toggleCrt;
 
   function toggleFs() {
+    if (nativeHost) {
+      nativeHost.postMessage({ action: 'toggleFullscreen' });
+      return;
+    }
     if (!document.fullscreenElement) document.documentElement.requestFullscreen?.();
     else document.exitFullscreen?.();
   }
-  document.getElementById('btn-fs').onclick = toggleFs;
+  if (fsBtn) fsBtn.onclick = toggleFs;
+  document.addEventListener('fullscreenchange', () => {
+    if (!nativeHost) syncFsButton(Boolean(document.fullscreenElement));
+  });
 
   window.addEventListener('keydown', (e) => {
     if (e.target && e.target.closest && e.target.closest('input, textarea, select')) return;
+    if (e.key === 'Escape' && nativeHost && nativeFullscreen) {
+      e.preventDefault();
+      nativeHost.postMessage({ action: 'exitFullscreen' });
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
     const k = e.key.toLowerCase();
     if (k === 'f') toggleFs();
     else if (k === 's') triggerDemo();

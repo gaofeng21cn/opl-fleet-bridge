@@ -247,6 +247,11 @@ test('HTTP /matrix serves live SSE & actions with isolated matrix-view.token tha
     assert.match(htmlText, /standby-canvas/);
     assert.match(htmlText, /btn-radar/);
     assert.match(htmlText, /btn-link/);
+    assert.match(htmlText, /matrixHost/);
+    assert.match(htmlText, /__oplMatrixSetFullscreenState/);
+    assert.match(htmlText, /--native-safe-top/);
+    assert.match(htmlText, /exitFullscreen/);
+    assert.match(htmlText, /fullscreenchange/);
 
     // 2b. Cookie grants refresh access to /matrix and /matrix/events, while still blocked on /mcp & /matrix/ingest
     assert.equal((await fetch(`${baseUrl}/matrix`, { headers: { Cookie: matrixCookie } })).status, 200);
