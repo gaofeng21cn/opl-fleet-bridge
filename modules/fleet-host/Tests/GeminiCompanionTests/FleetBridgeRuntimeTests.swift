@@ -136,4 +136,45 @@ final class FleetBridgeRuntimeTests: XCTestCase {
         XCTAssertTrue(FleetBridgeRuntime.hasFullDiskAccess(probePaths: [readablePath, missingPath]))
         XCTAssertFalse(FleetBridgeRuntime.hasFullDiskAccess(probePaths: [missingPath]))
     }
+
+    func testMacOSInfoPlistsDeclareSparkleLocalization() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let relativePaths = [
+            "macos/Resources/Info.plist",
+            "macos/Resources/GatewayInfo.plist",
+            "macos/Resources/HostHelperInfo.plist",
+            "macos/Resources/FleetLinkHelperInfo.plist",
+            "macos/Resources/PulseFuelHelperInfo.plist",
+            "modules/fleet-host/Resources/Info.plist",
+            "modules/pulse-fuel/Resources/Info.plist",
+            "modules/fleet-link/Resources/OPLFleetLinkMenuBar/Info.plist",
+            "scripts/legacy-sparkle-migrator/GatewayLegacyInfo.plist",
+        ]
+        let expectedLocalizations = Set(["zh-Hans", "zh_CN", "zh-Hant", "zh_TW", "zh_HK", "en"])
+
+        for relativePath in relativePaths {
+            let plistURL = repoRoot.appendingPathComponent(relativePath)
+            let data = try Data(contentsOf: plistURL)
+            let raw = try PropertyListSerialization.propertyList(from: data, format: nil)
+            let plist = try XCTUnwrap(raw as? [String: Any], relativePath)
+
+            XCTAssertEqual(plist["CFBundleDevelopmentRegion"] as? String, "zh-Hans", relativePath)
+            XCTAssertEqual(plist["CFBundleAllowMixedLocalizations"] as? Bool, true, relativePath)
+            let localizations = try XCTUnwrap(plist["CFBundleLocalizations"] as? [String], relativePath)
+            XCTAssertTrue(expectedLocalizations.isSubset(of: Set(localizations)), relativePath)
+            let preferred = Bundle.preferredLocalizations(
+                from: localizations,
+                forPreferences: ["zh-Hans-CN", "en-CN"]
+            )
+            XCTAssertTrue(
+                preferred.first == "zh_CN" || preferred.first == "zh-Hans",
+                "\(relativePath) resolved \(preferred)"
+            )
+        }
+    }
 }
