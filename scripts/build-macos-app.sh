@@ -224,9 +224,11 @@ if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
         echo "Sparkle Keychain account $sparkle_account does not match SUPublicEDKey." >&2
         exit 1
     fi
+    bash "$root/scripts/generate-release-notes.sh" "v$version" "$staging/release-notes.md" "$staging/sparkle-release-notes.md" "$staging/release-notes-receipt.json"
     feed_dir="$staging/feed"
     mkdir "$feed_dir"
     ln "$staging/OPL-Fleet-Bridge.dmg" "$feed_dir/OPL-Fleet-Bridge.dmg"
+    cp "$staging/sparkle-release-notes.md" "$feed_dir/OPL-Fleet-Bridge.md"
     releases="https://github.com/gaofeng21cn/opl-fleet-bridge/releases"
     "$sparkle_tools/generate_appcast" --account "$sparkle_account" --maximum-deltas 0 \
         --download-url-prefix "$releases/download/v$version/" \
@@ -255,6 +257,9 @@ if [[ -f "$staging/zip.signature" ]]; then
 fi
 if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
     mv -f "$staging/appcast.xml" "$dist/appcast.xml"
+    mv -f "$staging/release-notes.md" "$dist/release-notes.md"
+    mv -f "$staging/release-notes-receipt.json" "$dist/release-notes-receipt.json"
     printf '%s\n' "$dist/appcast.xml"
+    printf '%s\n' "$dist/release-notes.md"
 fi
 printf '%s\n' "$dist/OPL Fleet Bridge.app"

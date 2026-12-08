@@ -83,3 +83,52 @@ jobs:
             /usr/bin/codesign --verify --deep --strict "$app"
             xcrun stapler validate "$app"
           done
+
+  sync-release-notes:
+    needs: verify
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout OPL release toolchain
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.OPL_FAMILY_OWNER || github.repository_owner }}/opl-release
+          ref: v1
+          path: .opl-release-toolchain
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Normalize GitHub Release Notes via deepseek-flash if needed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          OPL_RELEASE_NOTES_CODEX_API_KEY: ${{ secrets.OPL_RELEASE_NOTES_CODEX_API_KEY }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          current_body="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body // ""')"
+          if [[ "$current_body" == *"## 更新亮点"* && "$current_body" == *"## 安装与升级"* ]]; then
+            echo "Release notes for $RELEASE_TAG already conform to OPL unified format."
+            exit 0
+          fi
+          bash scripts/generate-release-notes.sh \
+            "$RELEASE_TAG" \
+            "$RUNNER_TEMP/release-notes.md" \
+            "$RUNNER_TEMP/sparkle-release-notes.md" \
+            "$RUNNER_TEMP/release-notes-receipt.json"
+          gh release edit "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "OPL Fleet Bridge $RELEASE_TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
