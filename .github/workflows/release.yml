@@ -69,6 +69,17 @@ jobs:
           for app in {standalone,embedded}/"OPL Fleet Bridge.app"; do
             test "$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
             test "$(/usr/bin/plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = "$build"
+            python3 - "$app/Contents/Info.plist" <<'PY'
+          import plistlib
+          from pathlib import Path
+          import sys
+
+          info = plistlib.loads(Path(sys.argv[1]).read_bytes())
+          assert info.get("CFBundleAllowMixedLocalizations") is True
+          assert str(info.get("CFBundleDevelopmentRegion") or "").strip()
+          locs = info.get("CFBundleLocalizations") or []
+          assert {"zh-Hans", "zh_CN", "en"}.issubset(locs), locs
+          PY
             /usr/bin/codesign --verify --deep --strict "$app"
             xcrun stapler validate "$app"
           done
