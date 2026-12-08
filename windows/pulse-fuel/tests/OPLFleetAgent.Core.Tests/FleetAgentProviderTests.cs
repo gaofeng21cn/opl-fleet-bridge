@@ -84,6 +84,8 @@ public sealed class FleetAgentProviderTests
             OplFleetAgentProvider.SerializerOptions);
         var fixture = Path.Combine(
             RepositoryRoot(),
+            "modules",
+            "pulse-fuel",
             "plugins",
             "opl-fleet-agent",
             "tests",
@@ -310,6 +312,7 @@ public sealed class FleetAgentProviderTests
         var providerAssembly = Path.Combine(
             RepositoryRoot(),
             "windows",
+            "pulse-fuel",
             "src",
             "OPLFleetAgent.Provider",
             "bin",
@@ -352,6 +355,7 @@ public sealed class FleetAgentProviderTests
         Path.GetFullPath(Path.Combine(
             Path.GetDirectoryName(sourcePath)
                 ?? throw new InvalidOperationException("Test source path has no parent directory."),
+            "..",
             "..",
             "..",
             ".."));

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { chmod, lstat, realpath, unlink } from "node:fs/promises";
 import { lstatSync, unlinkSync } from "node:fs";
 import { createServer, connect, type Socket } from "node:net";
@@ -9,10 +10,21 @@ type Handler = (request: Fields, afterReply: (callback: () => void) => void) => 
 export const CONTROL_SOCKET = "control.sock";
 const START_CONFLICT = () => new LinkError("link_daemon_running", "Host daemon already owns this data directory", 409);
 
+export function isNamedPipePath(endpoint: string): boolean {
+  return endpoint.startsWith("\\\\.\\pipe\\");
+}
+
+export function controlEndpointPath(directory: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === "win32") {
+    const hash = createHash("sha256").update(directory.toLowerCase()).digest("hex").slice(0, 24);
+    return `\\\\.\\pipe\\opl-link-host-${hash}`;
+  }
+  return join(directory, CONTROL_SOCKET);
+}
+
 async function socketPath(directory: string) {
-  if (process.platform === "win32") throw new LinkError("link_platform_unsupported", "Owner control sockets are available on macOS and Linux");
   const physical = await realpath(directory);
-  return join(physical, CONTROL_SOCKET);
+  return controlEndpointPath(physical);
 }
 
 export async function invokeControl(directory: string, request: Fields, timeout = 12_000): Promise<unknown> {
@@ -20,10 +32,12 @@ export async function invokeControl(directory: string, request: Fields, timeout 
 }
 
 export async function invokePrivateSocket(socketFile: string, request: Fields, timeout = 8_000): Promise<unknown> {
-  const info = await lstat(socketFile);
-  if (!info.isSocket() || (info.mode & 0o7777) !== 0o600 ||
-      (process.platform !== "win32" && info.uid !== process.getuid?.())) {
-    throw new LinkError("link_control_socket_invalid", "Private daemon control socket is unavailable", 503);
+  if (!isNamedPipePath(socketFile)) {
+    const info = await lstat(socketFile);
+    if (!info.isSocket() || (info.mode & 0o7777) !== 0o600 ||
+        (process.platform !== "win32" && info.uid !== process.getuid?.())) {
+      throw new LinkError("link_control_socket_invalid", "Private daemon control socket is unavailable", 503);
+    }
   }
   const message = JSON.stringify(request) + "\n";
   return new Promise((resolve, reject) => {
@@ -129,6 +143,12 @@ export async function createControlServer(directory: string, handle: Handler) {
   });
   try { await listen(); }
   catch (error) {
+    if (isNamedPipePath(path)) {
+      if ((errorCode(error) === "EADDRINUSE" || errorCode(error) === "EACCES") && await canConnect(path)) {
+        throw START_CONFLICT();
+      }
+      throw error;
+    }
     if (errorCode(error) !== "EADDRINUSE") throw error;
     const old = await lstat(path).catch(() => undefined);
     if (old && (!old.isSocket() || old.uid !== process.getuid?.() || await canConnect(path))) throw START_CONFLICT();
@@ -142,8 +162,14 @@ export async function createControlServer(directory: string, handle: Handler) {
     try { await listen(); }
     catch (failure) { if (errorCode(failure) === "EADDRINUSE") throw START_CONFLICT(); throw failure; }
   }
-  try { await chmod(path, 0o600); ready = true; }
-  catch (error) { server.close(); await unlink(path).catch(() => {}); throw error; }
+  try {
+    if (!isNamedPipePath(path)) await chmod(path, 0o600);
+    ready = true;
+  } catch (error) {
+    server.close();
+    if (!isNamedPipePath(path)) await unlink(path).catch(() => {});
+    throw error;
+  }
   return {
     path,
     async close() {

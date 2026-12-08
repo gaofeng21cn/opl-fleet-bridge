@@ -3,8 +3,34 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <AssemblyName>OPLFleetBridge</AssemblyName>
+    <Product>OPL Fleet Bridge</Product>
+    <AssemblyTitle>OPL Fleet Bridge</AssemblyTitle>
+    <ApplicationIcon>..\pulse-fuel\src\OPLFleetAgent.Windows\app.ico</ApplicationIcon>
+    <ApplicationManifest>..\pulse-fuel\src\OPLFleetAgent.Windows\app.manifest</ApplicationManifest>
   </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\pulse-fuel\src\OPLFleetAgent.Core\OPLFleetAgent.Core.csproj" />
+    <PackageReference Include="QRCoder" Version="1.6.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\pulse-fuel\src\OPLFleetAgent.Windows\AmbientOpsConnectionStatus.cs" Link="Shared\AmbientOpsConnectionStatus.cs" />
+    <Compile Include="..\pulse-fuel\src\OPLFleetAgent.Windows\MacControls.cs" Link="Shared\MacControls.cs" />
+    <Compile Include="..\pulse-fuel\src\OPLFleetAgent.Windows\ToggleSwitch.cs" Link="Shared\ToggleSwitch.cs" />
+    <Compile Include="..\pulse-fuel\src\OPLFleetAgent.Windows\TaskbarPlacement.cs" Link="Shared\TaskbarPlacement.cs" />
+    <Compile Include="..\pulse-fuel\src\OPLFleetAgent.Windows\TaskbarReadoutForm.cs" Link="Shared\TaskbarReadoutForm.cs" />
+    <Compile Include="..\pulse-fuel\src\OPLFleetAgent.Windows\TrayRateIcon.cs" Link="Shared\TrayRateIcon.cs" />
+    <Compile Include="..\pulse-fuel\src\OPLFleetAgent.Windows\StartupRegistration.cs" Link="Shared\StartupRegistration.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="..\pulse-fuel\src\OPLFleetAgent.Windows\app.ico"
+                      LogicalName="OPLFleetAgent.AppIcon.ico" />
+    <EmbeddedResource Include="..\..\modules\pulse-fuel\Resources\AppIcon.png"
+                      LogicalName="OPLFleetAgent.AppIcon.png" />
+  </ItemGroup>
 </Project>

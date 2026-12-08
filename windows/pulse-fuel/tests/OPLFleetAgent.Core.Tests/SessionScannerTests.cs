@@ -111,6 +111,32 @@ public sealed class SessionScannerTests : IDisposable
         Assert.Equal(0, snapshot.MalformedRelevantLines);
     }
 
+    [Fact]
+    public void ScansAdditionalSessionRootsEvenWhenPrimarySessionsRootIsMissing()
+    {
+        var now = DateTimeOffset.Now;
+        var extraRoot = Path.Combine(root, "wsl-extra-sessions", now.Year.ToString("0000"), now.Month.ToString("00"), now.Day.ToString("00"));
+        Directory.CreateDirectory(extraRoot);
+        var log = Path.Combine(extraRoot, "rollout-wsl.jsonl");
+        var timestamp = now.AddSeconds(-4).ToString("O");
+        File.WriteAllText(
+            log,
+            string.Join('\n',
+                At("""{"timestamp":"$TIMESTAMP","type":"session_meta","payload":{"id":"wsl-session","model_provider":"test-provider"}}""", timestamp),
+                At("""{"timestamp":"$TIMESTAMP","type":"turn_context","payload":{"model":"gpt-test"}}""", timestamp),
+                At("""{"timestamp":"$TIMESTAMP","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":80,"output_tokens":40,"total_tokens":120},"last_token_usage":{"input_tokens":80,"output_tokens":40,"total_tokens":120}}}}""", timestamp),
+                string.Empty));
+        File.SetLastWriteTimeUtc(log, now.UtcDateTime);
+
+        var scanner = new SessionScanner(Path.Combine(root, "missing-primary"), [Path.Combine(root, "wsl-extra-sessions")]);
+        var snapshot = scanner.Refresh(now);
+
+        Assert.Equal(CollectionStatus.Ready, snapshot.Status);
+        Assert.Equal(1, snapshot.OneMinute.RequestCount);
+        Assert.Equal(120, snapshot.OneMinute.TotalTokens);
+        Assert.Equal(1, snapshot.ActiveSessions);
+    }
+
     private string SessionsDirectory(DateTimeOffset date) =>
         Path.Combine(
             root,
