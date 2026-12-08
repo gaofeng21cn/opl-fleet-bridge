@@ -264,4 +264,12 @@ struct OPLGatewayControlTests {
         #expect(offline.cache?.modelIDs == ["gemini-4-neon"])
         #expect(offline.error != nil)
     }
+
+    @Test func agentTargetRequiredGroupDisplayNameUsesTitleCaseLabels() {
+        #expect(AgentTargetID.codex.requiredGroupDisplayName == "Codex")
+        #expect(AgentTargetID.agy.requiredGroupDisplayName == "Gemini")
+        #expect(AgentTargetID.claudeCode.requiredGroupDisplayName == "Claude")
+        #expect(AgentTargetID.deepSeekHarness.requiredGroupDisplayName == "DeepSeek")
+        #expect(AgentTargetID.crommaCode.requiredGroupDisplayName == "Gemini · DeepSeek")
+    }
 }

@@ -1839,6 +1839,9 @@ test('native quota extractors, Safari cookie parser, and refreshFuelQuotaCacheOn
     buildCookieRecord('.google.com', 'SID', 'sid-val', { expUnix: fixedNowUnix + 3600, createdUnix: fixedNowUnix - 50 }),
     buildCookieRecord('.google.com', 'SID', 'sid-expired', { expUnix: fixedNowUnix - 10, createdUnix: fixedNowUnix + 100 }),
     buildCookieRecord('.google.com', 'SID', 'sid-accounts', { cookiePath: '/accounts', expUnix: fixedNowUnix + 3600, createdUnix: fixedNowUnix + 200 }),
+    buildCookieRecord('accounts.google.com', 'SID', 'sid-foreign-accounts', { expUnix: fixedNowUnix + 3600, createdUnix: fixedNowUnix + 300 }),
+    buildCookieRecord('mail.google.com', 'OSID', 'osid-mail', { expUnix: fixedNowUnix + 3600, createdUnix: fixedNowUnix + 300 }),
+    buildCookieRecord('console.cloud.google.com', '__Secure-1PSID', 'psid-console', { expUnix: fixedNowUnix + 3600, createdUnix: fixedNowUnix + 300 }),
     buildCookieRecord('gemini.google.com', '__Secure-1PSID', 'psid-val', { cookiePath: '/usage' }),
     buildCookieRecord('.example.com', 'TRACKING', 'nope'),
   ]);

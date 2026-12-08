@@ -1462,20 +1462,34 @@ public struct GatewayAgentRoutingItem: Codable, Equatable, Identifiable, Sendabl
     public var gatewayActive: Bool
     public var routingTitle: String
 
-    var routingBadgeTitle: String {
+    public var routingBadgeTitle: String {
         guard installed else { return "未安装" }
         guard gatewayActive else { return "直连本地" }
         switch targetId.lowercased() {
-        case "codex": return "codex 组"
-        case "agy", "antigravity": return "gemini 组"
-        case "claude", "claude-code": return "claude 组"
+        case "codex": return "Codex"
+        case "agy", "antigravity": return "Gemini"
+        case "claude", "claude-code": return "Claude"
+        case "dsh", "deepseek", "deepseek-harness": return "DeepSeek"
+        case "crommacode", "cromma-code", "cromma": return "Gemini · DeepSeek"
         default: return "已托管"
         }
     }
 
-    static func displayOrder(_ targets: [Self]) -> [Self] {
-        let ranks = ["codex": 0, "agy": 1, "antigravity": 1, "claude": 2, "claude-code": 2]
-        return targets.sorted { (ranks[$0.targetId.lowercased()] ?? 3) < (ranks[$1.targetId.lowercased()] ?? 3) }
+    public static func displayOrder(_ targets: [Self]) -> [Self] {
+        let ranks = [
+            "codex": 0,
+            "agy": 1,
+            "antigravity": 1,
+            "claude": 2,
+            "claude-code": 2,
+            "dsh": 3,
+            "deepseek": 3,
+            "deepseek-harness": 3,
+            "crommacode": 4,
+            "cromma-code": 4,
+            "cromma": 4,
+        ]
+        return targets.sorted { (ranks[$0.targetId.lowercased()] ?? 5) < (ranks[$1.targetId.lowercased()] ?? 5) }
     }
 
     public init(

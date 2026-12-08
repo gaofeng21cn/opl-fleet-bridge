@@ -20,6 +20,7 @@ public struct FuelQuotaPluginSnapshot: Codable, Equatable, Sendable {
   public let secondaryWindow: SubscriptionRateWindow?
   public let observedAt: Date?
   public let accountHint: String?
+  public let isStale: Bool
 
   public var hasWindows: Bool {
     primaryWindow != nil || secondaryWindow != nil
@@ -30,15 +31,79 @@ public struct FuelQuotaPluginSnapshot: Codable, Equatable, Sendable {
     primaryWindow: SubscriptionRateWindow? = nil,
     secondaryWindow: SubscriptionRateWindow? = nil,
     observedAt: Date? = nil,
-    accountHint: String? = nil
+    accountHint: String? = nil,
+    isStale: Bool = false
   ) {
     self.pluginID = pluginID
     self.primaryWindow = primaryWindow
     self.secondaryWindow = secondaryWindow
     self.observedAt = observedAt
     self.accountHint = accountHint
+    self.isStale = isStale
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case pluginID
+    case primaryWindow
+    case secondaryWindow
+    case observedAt
+    case accountHint
+    case isStale
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    pluginID = try c.decode(String.self, forKey: .pluginID)
+    primaryWindow = try c.decodeIfPresent(SubscriptionRateWindow.self, forKey: .primaryWindow)
+    secondaryWindow = try c.decodeIfPresent(SubscriptionRateWindow.self, forKey: .secondaryWindow)
+    observedAt = try c.decodeIfPresent(Date.self, forKey: .observedAt)
+    accountHint = try c.decodeIfPresent(String.self, forKey: .accountHint)
+    isStale = try c.decodeIfPresent(Bool.self, forKey: .isStale) ?? false
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(pluginID, forKey: .pluginID)
+    try c.encodeIfPresent(primaryWindow, forKey: .primaryWindow)
+    try c.encodeIfPresent(secondaryWindow, forKey: .secondaryWindow)
+    try c.encodeIfPresent(observedAt, forKey: .observedAt)
+    try c.encodeIfPresent(accountHint, forKey: .accountHint)
+    if isStale {
+      try c.encode(isStale, forKey: .isStale)
+    }
+  }
+
+  public func withStaleState(isStale: Bool, now: Date) -> FuelQuotaPluginSnapshot {
+    func refreshWindow(_ win: SubscriptionRateWindow?) -> SubscriptionRateWindow? {
+      guard let win else { return nil }
+      guard let resetsAt = win.resetsAt else { return win }
+      if resetsAt <= now {
+        return SubscriptionRateWindow(
+          label: win.label,
+          usedPercent: 0,
+          resetsAt: resetsAt,
+          resetHint: "已重置"
+        )
+      }
+      return SubscriptionRateWindow(
+        label: win.label,
+        usedPercent: win.usedPercent,
+        resetsAt: resetsAt,
+        resetHint: DualTrackFuelCollector.formatCountdown(to: resetsAt, from: now)
+      )
+    }
+    return FuelQuotaPluginSnapshot(
+      pluginID: pluginID,
+      primaryWindow: refreshWindow(primaryWindow),
+      secondaryWindow: refreshWindow(secondaryWindow),
+      observedAt: observedAt,
+      accountHint: accountHint,
+      isStale: isStale
+    )
   }
 }
+
+private let maxStaleSnapshotAgeSeconds: TimeInterval = 7 * 24 * 3600
 
 /// Pluggable, strictly fail-open quota source contract (modeled after OPL App / Cloud plugins).
 /// Implementations MUST swallow all I/O, process, timeout, or schema errors and return `nil`
@@ -47,6 +112,13 @@ public protocol FuelQuotaPlugin: Sendable {
   var pluginID: String { get }
   var supportedProviderIDs: Set<String> { get }
   func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot?
+  func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot?
+}
+
+public extension FuelQuotaPlugin {
+  func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    nil
+  }
 }
 
 // MARK: - 1. Native Codex Session JSONL Plugin (Zero External Dependencies)
@@ -220,6 +292,11 @@ public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
     let probed = Self.probeRunningLocalServers(homeDirectory: homeDirectory, now: now)
     cache.store(snapshot: probed, now: now)
     return probed
+  }
+
+  public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    guard providerID == FuelProviderID.antigravity else { return nil }
+    return cache.lookupStale(now: now)
   }
 
   // MARK: Pure Parsers (RetrieveUserQuotaSummary & GetUserStatus)
@@ -859,6 +936,7 @@ private final class ProbeMemoCache: @unchecked Sendable {
 
   private let lock = NSLock()
   private var entry: Entry?
+  private var lastGood: (snapshot: FuelQuotaPluginSnapshot, observedAt: Date)?
 
   func lookup(now: Date) -> Entry? {
     lock.lock()
@@ -871,7 +949,18 @@ private final class ProbeMemoCache: @unchecked Sendable {
     let ttl: TimeInterval = snapshot == nil ? 30 : 45
     lock.lock()
     entry = Entry(snapshot: snapshot, expiresAt: now.addingTimeInterval(ttl))
+    if let snapshot, snapshot.hasWindows {
+      lastGood = (snapshot, now)
+    }
     lock.unlock()
+  }
+
+  func lookupStale(now: Date, maxAge: TimeInterval = maxStaleSnapshotAgeSeconds) -> FuelQuotaPluginSnapshot? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let lastGood else { return nil }
+    guard now.timeIntervalSince(lastGood.observedAt) <= maxAge else { return nil }
+    return lastGood.snapshot.withStaleState(isStale: true, now: now)
   }
 }
 
@@ -993,6 +1082,30 @@ public struct CodexBarQuotaPlugin: FuelQuotaPlugin {
       Self.persistCLICacheAtomically(cliData, to: cliCacheFileURL())
     }
     return parsedMap[providerID]?.hasWindows == true ? parsedMap[providerID] : nil
+  }
+
+  public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    guard supportedProviderIDs.contains(providerID) else { return nil }
+    for (url, isExplicit, _) in candidateURLs() where !isExplicit {
+      guard FileManager.default.fileExists(atPath: url.path),
+        let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+        let mtime = vals.contentModificationDate,
+        now.timeIntervalSince(mtime) <= maxStaleSnapshotAgeSeconds,
+        let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+        data.count <= 2_097_152
+      else {
+        continue
+      }
+      let parsed = Self.parseSnapshotData(
+        data,
+        snapshotTTL: maxStaleSnapshotAgeSeconds,
+        now: now
+      )
+      if let matched = parsed[providerID], matched.hasWindows {
+        return matched.withStaleState(isStale: true, now: now)
+      }
+    }
+    return nil
   }
 
   public static func parseSnapshotData(
@@ -1479,13 +1592,21 @@ public struct CodexOAuthQuotaPlugin: FuelQuotaPlugin {
     let snapshot = responseData.flatMap {
       Self.parseUsageResponseData($0, pluginID: pluginID, now: now)
     }
+    let homeKey = codexHome.standardizedFileURL.path
     CodexOAuthMemoCache.shared.store(
       key: cacheKey,
+      homeKey: homeKey,
       snapshot: snapshot,
       ttl: (snapshot?.hasWindows == true) ? refreshInterval : 60,
       now: now
     )
     return snapshot
+  }
+
+  public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    guard providerID == FuelProviderID.codex else { return nil }
+    let homeKey = codexHome.standardizedFileURL.path
+    return CodexOAuthMemoCache.shared.lookupLastGood(homeKey: homeKey, now: now)
   }
 
   public static func parseUsageResponseData(
@@ -1590,6 +1711,7 @@ private final class CodexOAuthMemoCache: @unchecked Sendable {
 
   private let lock = NSLock()
   private var entries: [String: Entry] = [:]
+  private var lastGoodByHome: [String: (snapshot: FuelQuotaPluginSnapshot, observedAt: Date)] = [:]
 
   func lookup(key: String, now: Date) -> (snapshot: FuelQuotaPluginSnapshot?, hit: Bool)? {
     lock.lock()
@@ -1600,13 +1722,29 @@ private final class CodexOAuthMemoCache: @unchecked Sendable {
 
   func store(
     key: String,
+    homeKey: String,
     snapshot: FuelQuotaPluginSnapshot?,
     ttl: TimeInterval,
     now: Date
   ) {
     lock.lock()
     entries[key] = Entry(snapshot: snapshot, expiresAt: now.addingTimeInterval(ttl))
+    if let snapshot, snapshot.hasWindows {
+      lastGoodByHome[homeKey] = (snapshot, now)
+    }
     lock.unlock()
+  }
+
+  func lookupLastGood(
+    homeKey: String,
+    now: Date,
+    maxAge: TimeInterval = maxStaleSnapshotAgeSeconds
+  ) -> FuelQuotaPluginSnapshot? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let entry = lastGoodByHome[homeKey] else { return nil }
+    guard now.timeIntervalSince(entry.observedAt) <= maxAge else { return nil }
+    return entry.snapshot.withStaleState(isStale: true, now: now)
   }
 }
 
@@ -1656,7 +1794,15 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
 
     let cacheKey = homeDirectory.standardizedFileURL.path
     if let cached = GeminiWebMemoCache.shared.lookup(key: cacheKey, now: now) {
-      return cached.snapshot
+      if let snap = cached.snapshot, snap.hasWindows {
+        return snap.withStaleState(isStale: snap.isStale, now: now)
+      }
+      if !cached.signedOut,
+        let stale = GeminiWebMemoCache.shared.lookupLastGood(key: cacheKey, now: now)
+      {
+        return stale
+      }
+      return nil
     }
 
     guard let cookieHeader = resolveCookieHeader() else {
@@ -1664,6 +1810,9 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
     }
 
     var resolved: FuelQuotaPluginSnapshot?
+    var explicitSignedOut = false
+    var backoffSeconds: TimeInterval = 5 * 60
+
     for prefix in ["", "/u/1", "/u/2", "/u/3"] {
       let response: (statusCode: Int, location: String?, body: Data)?
       if let customFetcher {
@@ -1676,12 +1825,20 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
       if (300...399).contains(response.statusCode) {
         let loc = (response.location ?? "").lowercased()
         if loc.contains("google.com/sorry") {
+          backoffSeconds = 15 * 60
           NSLog("[fuel-sync] gemini_app: %@", "verification_required")
         } else if loc.contains("accounts.google.com") {
+          explicitSignedOut = true
           NSLog("[fuel-sync] gemini_app: %@", "signed_out_redirect")
         } else {
           NSLog("[fuel-sync] gemini_app: http_%ld", response.statusCode)
         }
+        break
+      }
+
+      if response.statusCode == 429 {
+        backoffSeconds = 15 * 60
+        NSLog("[fuel-sync] gemini_app: http_%ld", response.statusCode)
         break
       }
 
@@ -1703,6 +1860,7 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
       case .retryNextAccount:
         continue
       case .signedOut:
+        explicitSignedOut = true
         NSLog("[fuel-sync] gemini_app: %@", "viewer_null")
       case .invalid:
         NSLog("[fuel-sync] gemini_app: %@", "no_pools")
@@ -1710,13 +1868,78 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
       break
     }
 
-    GeminiWebMemoCache.shared.store(
-      key: cacheKey,
-      snapshot: resolved,
-      ttl: (resolved?.hasWindows == true) ? refreshInterval : 60,
-      now: now
-    )
-    return resolved
+    if let resolved, resolved.hasWindows {
+      GeminiWebMemoCache.shared.storeSuccess(
+        key: cacheKey,
+        snapshot: resolved,
+        ttl: refreshInterval,
+        now: now
+      )
+      if customFetcher == nil {
+        Self.persistSidecarAtomically(snapshot: resolved, homeDirectory: homeDirectory, now: now)
+      }
+      return resolved
+    }
+
+    if explicitSignedOut {
+      GeminiWebMemoCache.shared.clearLastGood(key: cacheKey, ttl: backoffSeconds, now: now)
+      return nil
+    }
+
+    GeminiWebMemoCache.shared.storeFailureBackoff(key: cacheKey, ttl: backoffSeconds, now: now)
+    return GeminiWebMemoCache.shared.lookupLastGood(key: cacheKey, now: now)
+  }
+
+  public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    guard providerID == FuelProviderID.geminiApp else { return nil }
+    let cacheKey = homeDirectory.standardizedFileURL.path
+    return GeminiWebMemoCache.shared.lookupLastGood(key: cacheKey, now: now)
+  }
+
+  private static func persistSidecarAtomically(
+    snapshot: FuelQuotaPluginSnapshot,
+    homeDirectory: URL,
+    now: Date
+  ) {
+    let dir = SidecarDirectoryQuotaPlugin.defaultDirectoryURL(homeDirectory: homeDirectory)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+
+    let iso = ISO8601DateFormatter()
+    func encodeWindow(_ win: SubscriptionRateWindow?, defaultMinutes: Int) -> [String: Any]? {
+      guard let win else { return nil }
+      var obj: [String: Any] = [
+        "windowMinutes": defaultMinutes,
+        "usedPercent": win.usedPercent,
+      ]
+      if let resetsAt = win.resetsAt {
+        obj["resetsAt"] = iso.string(from: resetsAt)
+      }
+      return obj
+    }
+
+    var payload: [String: Any] = [
+      "schema": "opl.fleet.fuel.sidecar.v1",
+      "provider": FuelProviderID.geminiApp,
+      "updatedAt": iso.string(from: snapshot.observedAt ?? now),
+    ]
+    if let p = encodeWindow(snapshot.primaryWindow, defaultMinutes: 300) {
+      payload["primary"] = p
+    }
+    if let s = encodeWindow(snapshot.secondaryWindow, defaultMinutes: 10_080) {
+      payload["secondary"] = s
+    }
+
+    guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+    let targetURL = dir.appendingPathComponent("gemini_app.json")
+    let tmpURL = dir.appendingPathComponent(".gemini_app.\(UUID().uuidString).tmp")
+    guard (try? data.write(to: tmpURL, options: [.atomic])) != nil else { return }
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmpURL.path)
+    if FileManager.default.fileExists(atPath: targetURL.path) {
+      _ = try? FileManager.default.replaceItemAt(targetURL, withItemAt: tmpURL)
+    } else {
+      try? FileManager.default.moveItem(at: tmpURL, to: targetURL)
+    }
   }
 
   private func resolveCookieHeader() -> String? {
@@ -1846,17 +2069,12 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
     }
     guard !suffixes.isEmpty else { return nil }
 
+    let allowedDomains = Set(suffixes)
     func domainMatchScore(_ rawDomain: String) -> Int? {
       var norm = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       while norm.hasPrefix(".") { norm.removeFirst() }
-      guard !norm.isEmpty else { return nil }
-      var best: Int?
-      for suffix in suffixes {
-        if norm == suffix || norm.hasSuffix(".\(suffix)") {
-          best = max(best ?? 0, norm.count)
-        }
-      }
-      return best
+      guard !norm.isEmpty, allowedDomains.contains(norm) else { return nil }
+      return norm.count
     }
 
     let macEpochOffsetSec = 978_307_200.0
@@ -2048,9 +2266,10 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
       request.httpMethod = "GET"
       request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
       request.setValue("application/json", forHTTPHeaderField: "Accept")
+      request.setValue("https://gemini.google.com", forHTTPHeaderField: "Origin")
       request.setValue("https://gemini.google.com/usage", forHTTPHeaderField: "Referer")
       request.setValue(
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
         forHTTPHeaderField: "User-Agent"
       )
 
@@ -2123,28 +2342,64 @@ private final class GeminiWebMemoCache: @unchecked Sendable {
 
   private struct Entry {
     let snapshot: FuelQuotaPluginSnapshot?
+    let signedOut: Bool
     let expiresAt: Date
   }
 
   private let lock = NSLock()
   private var entries: [String: Entry] = [:]
+  private var lastGoodByKey: [String: (snapshot: FuelQuotaPluginSnapshot, observedAt: Date)] = [:]
 
-  func lookup(key: String, now: Date) -> (snapshot: FuelQuotaPluginSnapshot?, hit: Bool)? {
+  func lookup(key: String, now: Date) -> (snapshot: FuelQuotaPluginSnapshot?, signedOut: Bool)? {
     lock.lock()
     defer { lock.unlock() }
     guard let entry = entries[key], now < entry.expiresAt else { return nil }
-    return (entry.snapshot, true)
+    return (entry.snapshot, entry.signedOut)
   }
 
-  func store(
+  func storeSuccess(
     key: String,
-    snapshot: FuelQuotaPluginSnapshot?,
+    snapshot: FuelQuotaPluginSnapshot,
     ttl: TimeInterval,
     now: Date
   ) {
     lock.lock()
-    entries[key] = Entry(snapshot: snapshot, expiresAt: now.addingTimeInterval(ttl))
+    entries[key] = Entry(snapshot: snapshot, signedOut: false, expiresAt: now.addingTimeInterval(ttl))
+    lastGoodByKey[key] = (snapshot, now)
     lock.unlock()
+  }
+
+  func storeFailureBackoff(
+    key: String,
+    ttl: TimeInterval,
+    now: Date
+  ) {
+    lock.lock()
+    entries[key] = Entry(snapshot: nil, signedOut: false, expiresAt: now.addingTimeInterval(ttl))
+    lock.unlock()
+  }
+
+  func clearLastGood(
+    key: String,
+    ttl: TimeInterval,
+    now: Date
+  ) {
+    lock.lock()
+    lastGoodByKey.removeValue(forKey: key)
+    entries[key] = Entry(snapshot: nil, signedOut: true, expiresAt: now.addingTimeInterval(ttl))
+    lock.unlock()
+  }
+
+  func lookupLastGood(
+    key: String,
+    now: Date,
+    maxAge: TimeInterval = maxStaleSnapshotAgeSeconds
+  ) -> FuelQuotaPluginSnapshot? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let entry = lastGoodByKey[key] else { return nil }
+    guard now.timeIntervalSince(entry.observedAt) <= maxAge else { return nil }
+    return entry.snapshot.withStaleState(isStale: true, now: now)
   }
 }
 
@@ -2186,6 +2441,24 @@ public struct SidecarDirectoryQuotaPlugin: FuelQuotaPlugin {
   }
 
   public func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    loadSidecar(for: providerID, maxAge: snapshotTTL, isStale: false, now: now)
+  }
+
+  public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    loadSidecar(
+      for: providerID,
+      maxAge: max(snapshotTTL, maxStaleSnapshotAgeSeconds),
+      isStale: true,
+      now: now
+    )
+  }
+
+  private func loadSidecar(
+    for providerID: String,
+    maxAge: TimeInterval,
+    isStale: Bool,
+    now: Date
+  ) -> FuelQuotaPluginSnapshot? {
     guard supportedProviderIDs.contains(providerID) else { return nil }
     let filenames: [String]
     if providerID == FuelProviderID.geminiApp {
@@ -2206,10 +2479,10 @@ public struct SidecarDirectoryQuotaPlugin: FuelQuotaPlugin {
         data,
         for: providerID,
         pluginID: pluginID,
-        snapshotTTL: snapshotTTL,
+        snapshotTTL: maxAge,
         now: now
       ) {
-        return snap
+        return isStale ? snap.withStaleState(isStale: true, now: now) : snap
       }
     }
     return nil

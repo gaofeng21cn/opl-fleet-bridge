@@ -3547,14 +3547,8 @@ export function parseSafariBinaryCookiesForDomains(
 
   const domainMatches = (rawDomain: string): number => {
     const norm = rawDomain.trim().toLowerCase().replace(/^\.+/, '');
-    if (!norm) return -1;
-    let bestScore = -1;
-    for (const suffix of normalizedSuffixes) {
-      if (norm === suffix || norm.endsWith(`.${suffix}`)) {
-        bestScore = Math.max(bestScore, norm.length);
-      }
-    }
-    return bestScore;
+    if (!norm || !normalizedSuffixes.includes(norm)) return -1;
+    return norm.length;
   };
 
   const MAC_EPOCH_OFFSET_SEC = 978_307_200;
@@ -3974,11 +3968,50 @@ export function parseGeminiWebGraphQLResponse(
   return { status: 'ok', payload };
 }
 
+const GEMINI_APP_SIDECAR_FRESH_WINDOW_MS = 150_000;
+const GEMINI_APP_RATE_LIMIT_BACKOFF_MS = 15 * 60_000;
+const GEMINI_APP_TRANSIENT_BACKOFF_MS = 5 * 60_000;
+const geminiAppBackoffUntilByCacheDir = new Map<string, number>();
+
+export function resetGeminiAppBackoffForTests(cacheDir?: string): void {
+  if (cacheDir) {
+    geminiAppBackoffUntilByCacheDir.delete(cacheDir);
+  } else {
+    geminiAppBackoffUntilByCacheDir.clear();
+  }
+}
+
 async function syncGeminiAppNativeSidecar(
   userHome: string,
   cacheDir: string,
   fdaGranted: boolean,
 ): Promise<boolean> {
+  const nowMs = Date.now();
+  const backoffUntil = geminiAppBackoffUntilByCacheDir.get(cacheDir) ?? 0;
+  if (nowMs < backoffUntil) {
+    return false;
+  }
+
+  const sidecarFile = path.join(cacheDir, 'gemini_app.json');
+  try {
+    const existingStat = fs.statSync(sidecarFile);
+    if (
+      existingStat.isFile() &&
+      existingStat.size > 0 &&
+      nowMs - existingStat.mtimeMs >= 0 &&
+      nowMs - existingStat.mtimeMs < GEMINI_APP_SIDECAR_FRESH_WINDOW_MS
+    ) {
+      return true;
+    }
+  } catch {
+    // sidecar absent; proceed to fetch
+  }
+
+  const setBackoff = (ms: number): false => {
+    geminiAppBackoffUntilByCacheDir.set(cacheDir, Date.now() + ms);
+    return false;
+  };
+
   const explicitHeaderFile = process.env.OPL_GEMINI_APP_HEADER_FILE?.trim();
   const headerPath = explicitHeaderFile || path.join(userHome, '.config/opl-fleet/gemini-app-header.txt');
   let cookieHeader: string | null = null;
@@ -4035,8 +4068,10 @@ async function syncGeminiAppNativeSidecar(
         headers: {
           Cookie: cookieHeader,
           Accept: 'application/json',
+          Origin: 'https://gemini.google.com',
           Referer: 'https://gemini.google.com/usage',
-          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15',
+          'User-Agent':
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
         },
         signal: AbortSignal.timeout(10_000),
       });
@@ -4045,29 +4080,35 @@ async function syncGeminiAppNativeSidecar(
         const location = resp.headers.get('location') || '';
         if (/^https:\/\/(?:www\.)?google\.com\/sorry(?:\/|[?#]|$)/i.test(location)) {
           console.error('[fuel-sync] gemini_app: verification_required');
-          return false;
+          return setBackoff(GEMINI_APP_RATE_LIMIT_BACKOFF_MS);
         }
         if (/^https:\/\/accounts\.google\.com(?:\/|$)/i.test(location)) {
           console.error('[fuel-sync] gemini_app: signed_out_redirect');
-          return false;
+          return setBackoff(GEMINI_APP_TRANSIENT_BACKOFF_MS);
         }
         console.error(`[fuel-sync] gemini_app: http_${resp.status}`);
-        return false;
+        return setBackoff(GEMINI_APP_TRANSIENT_BACKOFF_MS);
+      }
+
+      if (resp.status === 429) {
+        console.error('[fuel-sync] gemini_app: http_429');
+        return setBackoff(GEMINI_APP_RATE_LIMIT_BACKOFF_MS);
       }
 
       if (resp.status === 401 || resp.status === 403 || resp.status !== 200) {
         console.error(`[fuel-sync] gemini_app: http_${resp.status}`);
-        return false;
+        return setBackoff(GEMINI_APP_TRANSIENT_BACKOFF_MS);
       }
 
       const body = await resp.text();
       if (body.trimStart().startsWith('<')) {
         console.error('[fuel-sync] gemini_app: html_login_page');
-        return false;
+        return setBackoff(GEMINI_APP_TRANSIENT_BACKOFF_MS);
       }
 
       const result = parseGeminiWebGraphQLResponse(body);
       if (result.status === 'ok') {
+        geminiAppBackoffUntilByCacheDir.delete(cacheDir);
         return writeFuelSidecarAtomically(cacheDir, 'gemini_app.json', result.payload);
       }
       if (result.status === 'retry_next_account') {
@@ -4075,18 +4116,18 @@ async function syncGeminiAppNativeSidecar(
       }
       if (result.status === 'signed_out') {
         console.error('[fuel-sync] gemini_app: viewer_null');
-        return false;
+        return setBackoff(GEMINI_APP_TRANSIENT_BACKOFF_MS);
       }
       console.error('[fuel-sync] gemini_app: no_pools');
-      return false;
+      return setBackoff(GEMINI_APP_TRANSIENT_BACKOFF_MS);
     } catch (err) {
       console.error(`[fuel-sync] gemini_app: fetch_${(err as Error)?.name || 'error'}`);
-      return false;
+      return setBackoff(GEMINI_APP_TRANSIENT_BACKOFF_MS);
     }
   }
 
   console.error('[fuel-sync] gemini_app: retry_exhausted');
-  return false;
+  return setBackoff(GEMINI_APP_TRANSIENT_BACKOFF_MS);
 }
 
 /**

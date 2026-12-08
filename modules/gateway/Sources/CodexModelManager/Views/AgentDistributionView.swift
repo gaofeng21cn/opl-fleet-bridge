@@ -112,7 +112,7 @@ private struct AgentTargetSectionView: View {
                         }
                     }
 
-                    Text("协议分组：\(targetID.requiredGroupSlug) · 绑定密钥：\(maskedKeyPreview)")
+                    Text("协议分组：\(targetID.requiredGroupDisplayName) · 绑定密钥：\(maskedKeyPreview)")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                 }
