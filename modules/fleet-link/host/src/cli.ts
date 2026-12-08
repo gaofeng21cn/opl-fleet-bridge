@@ -17,6 +17,7 @@ import { DshAdapter } from "./adapters/dsh.js";
 import { createLinkCompanion, EPHEMERAL_IDLE_TTL, isEphemeralDevice, projectDevice, readDeviceState } from "./companion.js";
 import { SUPPORTED_HARNESS_IDS, loadHostConfig, normalizeHostConfig, saveHostConfig, type HostConfig } from "./config.js";
 import { createControlServer, invokeControl, invokePrivateSocket } from "./control.js";
+import { configureRustDesk, readDesktopInfo } from "./desktop.js";
 import { authorizeLinkHost, CREDENTIAL_FILE, createLinkInternet, loginGatewayForHost, relayOrigin } from "./internet.js";
 import type { LinkHandler } from "./loopback.js";
 import { MultiHarnessRouter } from "./router.js";
@@ -42,6 +43,8 @@ const help = [
   "  pair [--data-dir PATH] [--json]",
   "  devices [--data-dir PATH] [--json]",
   "  revoke DEVICE_ID [--data-dir PATH]",
+  "  desktop status [--data-dir PATH] [--json]",
+  "  desktop configure --host HOST [--relay-host HOST] [--api URL] --key KEY [--password PWD | --generate-password] [--data-dir PATH] [--json]",
   "  service <install|uninstall|start|stop|restart|status> [start options]",
   "",
   "Harness IDs: " + HARNESS_IDS.join(", "),
@@ -640,11 +643,13 @@ export async function main(args = process.argv.slice(2)) {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     help: { type: "boolean", short: "h" }, json: { type: "boolean" }, live: { type: "boolean" },
     "data-dir": { type: "string" }, harnesses: { type: "string" }, relay: { type: "string" },
-    "local-only": { type: "boolean" }, "direct-port": { type: "string" }, "approval-mode": { type: "string" }
+    "local-only": { type: "boolean" }, "direct-port": { type: "string" }, "approval-mode": { type: "string" },
+    host: { type: "string" }, "relay-host": { type: "string" }, api: { type: "string" },
+    key: { type: "string" }, password: { type: "string" }, "generate-password": { type: "boolean" }
   } });
   const [command, argument, ...extra] = positionals;
   if (!command || command === "help" || values.help) { console.log(help); return; }
-  if (extra.length || (argument && command !== "service" && command !== "revoke")) throw new LinkError("invalid_link_cli", "Unexpected argument");
+  if (extra.length || (argument && command !== "service" && command !== "revoke" && command !== "desktop")) throw new LinkError("invalid_link_cli", "Unexpected argument");
   const directory = resolve(values["data-dir"] ?? process.env.OPL_LINK_HOST_DATA_DIR ?? join(homedir(), ".opl-link-host"));
   const localOnly = Boolean(values["local-only"]);
   const port = portNumber(values["direct-port"]);
@@ -707,6 +712,43 @@ export async function main(args = process.argv.slice(2)) {
       return;
     }
     case "revoke": json(await control("revoke", { id: required(argument, "deviceId") })); return;
+    case "desktop": {
+      if (argument === "status") {
+        const info = await readDesktopInfo({ dataDir: directory, includeSecret: false });
+        if (values.json) json(info);
+        else {
+          console.log("RustDesk " + (info.available ? "available" : "unavailable") + (info.deviceId ? " · ID " + info.deviceId : ""));
+          if (info.serverHost) console.log("Server " + info.serverHost + (info.apiServer ? " · API " + info.apiServer : ""));
+          console.log("Managed password " + (info.hasManagedPassword ? "configured" : "none"));
+          if (info.reason) console.log("Note: " + info.reason);
+        }
+        return;
+      }
+      if (argument === "configure") {
+        if (values.password !== undefined && values["generate-password"]) {
+          throw new LinkError("invalid_link_cli", "Choose either --password or --generate-password");
+        }
+        const host = required(values.host, "host", 253);
+        const key = required(values.key, "key", 256);
+        const result = await configureRustDesk({
+          dataDir: directory,
+          host,
+          relayHost: values["relay-host"],
+          apiServer: values.api,
+          key,
+          password: values.password,
+          generatePassword: Boolean(values["generate-password"]),
+        });
+        if (values.json) json(result);
+        else {
+          console.log("Configured RustDesk for " + result.serverHost + (result.deviceId ? " · ID " + result.deviceId : ""));
+          console.log("State saved to " + result.stateFile);
+          for (const warning of result.warnings) console.log("Warning: " + warning);
+        }
+        return;
+      }
+      throw new LinkError("invalid_link_cli", "Choose desktop status or desktop configure");
+    }
     case "service": {
       if (!argument || !SERVICE_ACTIONS.includes(argument)) throw new LinkError("invalid_link_cli", "Choose a service action");
       json(await manageService(argument as ServiceAction, service));

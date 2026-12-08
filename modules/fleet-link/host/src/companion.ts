@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import type { LinkHandler, LinkRequest, LinkResponse, PeerContext } from "./loopback.js";
 import { parsePushRegistration, pushPlaintext, PushRegistrations, sealPushDelivery, type PushDelivery } from "./push.js";
+import { readDesktopInfo } from "./desktop.js";
 import { LINK_METHODS, MUTATIONS, type LinkMethod, type MultiHarnessRouter, ownerEventThreadId, validatePayload } from "./router.js";
 import { errorCode, privateDirectory, readPrivateJson, sha256, stableJson, writePrivateJson } from "./runtime.js";
 import { LinkUploads, type UploadScope } from "./uploads.js";
@@ -16,7 +17,7 @@ import { CHUNK_BYTES } from "./workspace.js";
 export { LINK_METHODS } from "./router.js";
 export const LINK_SCHEMA = "opl_link_studio_wire.v2";
 export const DEVICE_STATE = "link-host-devices.json";
-const FEATURES = ["readThreadWindow", "readThreadSlim", "gzipResponse", "multiHarness", "streamingDrafts", "resumableEvents", "e2eePush", "forkThread"];
+const FEATURES = ["readThreadWindow", "readThreadSlim", "gzipResponse", "multiHarness", "streamingDrafts", "resumableEvents", "e2eePush", "forkThread", "desktopBridge"];
 const PAIR_TTL = 120_000;
 const DEVICE_TTL = 30 * 24 * 60 * 60_000;
 export const EPHEMERAL_IDLE_TTL = 30_000;
@@ -429,6 +430,13 @@ export async function createLinkCompanion({ hostCore, dataDir, now = Date.now, h
     return { harnessId, threadId: threadId || undefined, cwd };
   }
   async function dispatch(method: LinkMethod, payload: Fields, device: Device) {
+    if (method === "readDesktopInfo") {
+      return readDesktopInfo({
+        dataDir,
+        includeSecret: payload.includeSecret === true,
+        hostName: host.name,
+      });
+    }
     if (!MUTATION_METHODS.has(method)) return hostCore.invoke(method, payload);
     const adapter = await hostCore.approveTarget(method, payload);
     if (!deviceActive(device)) throw unauthenticated();

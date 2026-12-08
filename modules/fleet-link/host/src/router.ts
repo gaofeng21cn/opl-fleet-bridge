@@ -15,7 +15,7 @@ const DISALLOWED_WORKSPACES = new Set([
   "/dev", "/proc", "/sys", "/library", "/applications", "/volumes",
 ]);
 export const READ_METHODS = ["listThreads", "readThread", "readThreadItem", "releaseThread", "listPendingServerRequests", "readCodexModels",
-  "listThreadWorkspace", "readThreadWorkspaceFile", "readThreadWorkspaceGit"] as const;
+  "listThreadWorkspace", "readThreadWorkspaceFile", "readThreadWorkspaceGit", "readDesktopInfo"] as const;
 export const MUTATIONS = ["startTurn", "steerTurn", "interruptTurn", "respondToServerRequest", "renameThread", "setArchived"] as const;
 export const LINK_METHODS = [...READ_METHODS, ...MUTATIONS];
 export type LinkMethod = typeof LINK_METHODS[number];
@@ -38,6 +38,7 @@ const payloadKeys: Record<LinkMethod, readonly string[]> = {
   listThreadWorkspace: ["threadId", "relativePath"],
   readThreadWorkspaceFile: ["threadId", "relativePath"],
   readThreadWorkspaceGit: ["threadId"],
+  readDesktopInfo: ["includeSecret"],
   renameThread: ["threadId", "name"],
   setArchived: ["threadId", "archived", "confirmed"]
 };
@@ -53,7 +54,7 @@ export function validatePayload(method: LinkMethod, payload: Fields) {
   for (const key of ["cwd", "workspace", "relativePath", "searchTerm", "projectKey"]) {
     if (payload[key] !== undefined && !(key === "relativePath" && payload[key] === "")) required(payload[key], key, 4096);
   }
-  for (const key of ["includeTurns", "archived", "confirmed"]) {
+  for (const key of ["includeTurns", "archived", "confirmed", "includeSecret"]) {
     if (payload[key] !== undefined && typeof payload[key] !== "boolean") throw new LinkError("invalid_link_request", key + " is invalid");
   }
   if (payload.limit !== undefined && (typeof payload.limit !== "number" || !Number.isSafeInteger(payload.limit) || payload.limit < 1 || payload.limit > 200)) {
