@@ -113,4 +113,27 @@ final class FleetBridgeRuntimeTests: XCTestCase {
                        URL(fileURLWithPath: CommandLine.arguments[0]).lastPathComponent)
         XCTAssertNil(FleetBridgeRuntime.executablePath(pid: 0))
     }
+
+    func testFullDiskAccessProbeChecksSystemAndUserTccPaths() throws {
+        XCTAssertEqual(
+            FleetBridgeRuntime.fullDiskAccessProbePaths(homeDirectory: "/Users/example"),
+            [
+                "/Library/Application Support/com.apple.TCC/TCC.db",
+                "/Users/example/Library/Application Support/com.apple.TCC/TCC.db",
+            ]
+        )
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opl-fda-probe-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let readablePath = tempDir.appendingPathComponent("TCC.db").path
+        let missingPath = tempDir.appendingPathComponent("missing/TCC.db").path
+        XCTAssertTrue(FileManager.default.createFile(atPath: readablePath, contents: Data("tcc".utf8)))
+
+        XCTAssertTrue(FleetBridgeRuntime.hasFullDiskAccess(probePaths: [missingPath, readablePath]))
+        XCTAssertTrue(FleetBridgeRuntime.hasFullDiskAccess(probePaths: [readablePath, missingPath]))
+        XCTAssertFalse(FleetBridgeRuntime.hasFullDiskAccess(probePaths: [missingPath]))
+    }
 }

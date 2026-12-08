@@ -84,11 +84,24 @@ public enum FleetBridgeRuntime {
         return Date().timeIntervalSince(date) <= 45
     }
 
-    public static func hasFullDiskAccess() -> Bool {
-        let fd = open("\(NSHomeDirectory())/Library/Application Support/com.apple.TCC/TCC.db", O_RDONLY)
-        guard fd >= 0 else { return false }
-        close(fd)
-        return true
+    public static func fullDiskAccessProbePaths(homeDirectory: String = NSHomeDirectory()) -> [String] {
+        [
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+            "\(homeDirectory)/Library/Application Support/com.apple.TCC/TCC.db",
+        ]
+    }
+
+    public static func hasFullDiskAccess(
+        probePaths: [String] = fullDiskAccessProbePaths()
+    ) -> Bool {
+        for path in probePaths {
+            let fd = open(path, O_RDONLY)
+            if fd >= 0 {
+                close(fd)
+                return true
+            }
+        }
+        return false
     }
 
     public static func managedNodePaths(home: String) -> [String] {

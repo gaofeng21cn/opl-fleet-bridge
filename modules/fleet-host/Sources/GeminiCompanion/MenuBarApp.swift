@@ -912,23 +912,6 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         return try? JSONDecoder().decode(DaemonFleetBridgeDTO.self, from: data)
     }
 
-    nonisolated private static func hasFullDiskAccess() -> Bool {
-        let home = NSHomeDirectory()
-        let candidates = [
-            "/Library/Application Support/com.apple.TCC/TCC.db",
-            "\(home)/Library/Application Support/com.apple.TCC/TCC.db",
-        ]
-        let fm = FileManager.default
-        for path in candidates where fm.fileExists(atPath: path) {
-            let fd = open(path, O_RDONLY)
-            if fd >= 0 {
-                close(fd)
-                return true
-            }
-        }
-        return false
-    }
-
     nonisolated private static func bootoutLegacyLaunchAgentSync(launchAgentLabel: String) {
         let uid = getuid()
         let task = Process()
