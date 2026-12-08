@@ -17,7 +17,7 @@ import { CHUNK_BYTES } from "./workspace.js";
 export { LINK_METHODS } from "./router.js";
 export const LINK_SCHEMA = "opl_link_studio_wire.v2";
 export const DEVICE_STATE = "link-host-devices.json";
-const FEATURES = ["readThreadWindow", "readThreadSlim", "gzipResponse", "multiHarness", "streamingDrafts", "resumableEvents", "e2eePush", "forkThread", "desktopBridge"];
+const ALL_FEATURES = ["readThreadWindow", "readThreadSlim", "gzipResponse", "multiHarness", "streamingDrafts", "resumableEvents", "e2eePush", "forkThread", "desktopBridge"];
 const PAIR_TTL = 120_000;
 const DEVICE_TTL = 30 * 24 * 60 * 60_000;
 export const EPHEMERAL_IDLE_TTL = 30_000;
@@ -109,20 +109,40 @@ export async function readDeviceState(dataDir: string): Promise<State | undefine
   return value as unknown as State;
 }
 
-export async function createLinkCompanion({ hostCore, dataDir, now = Date.now, heartbeatMs = 15_000, ephemeralIdleMs = EPHEMERAL_IDLE_TTL,
-  direct, internet, hostName = hostname() }: {
+export interface DirectChannelOptions {
+  endpoint: string;
+  debugLoopback?: boolean;
+}
+export function normalizeEndpointUrl(raw: string, debugLoopback = false): URL {
+  let endpoint: URL;
+  try { endpoint = new URL(raw); } catch {
+    throw new LinkError("link_https_required", "Direct access requires a trusted HTTPS origin");
+  }
+  const trailing = endpoint.pathname.replace(/\/+$/, "");
+  endpoint.pathname = trailing ? trailing + "/" : "/";
+  if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== "/" ||
+    (endpoint.protocol !== "https:" && !(debugLoopback === true && endpoint.protocol === "http:" &&
+      ["127.0.0.1", "::1", "[::1]", "localhost", "::ffff:127.0.0.1"].includes(endpoint.hostname)))) {
+    throw new LinkError("link_https_required", "Direct access requires a trusted HTTPS origin");
+  }
+  return endpoint;
+}
+
+export async function createLinkCompanion({
+  hostCore, dataDir, now = Date.now, heartbeatMs = 15_000, ephemeralIdleMs = EPHEMERAL_IDLE_TTL,
+  direct, internet, hostName = hostname(), platform = process.platform,
+  enableDesktopBridge = true, allowDirectEndpoint = false, assertDirectChannel,
+}: {
   hostCore: MultiHarnessRouter; dataDir: string; now?: () => number; heartbeatMs?: number; ephemeralIdleMs?: number;
-  direct?: { endpoint: string; debugLoopback?: boolean }; internet?: LinkInternet; hostName?: string;
+  direct?: DirectChannelOptions; internet?: LinkInternet; hostName?: string; platform?: string;
+  enableDesktopBridge?: boolean; allowDirectEndpoint?: boolean;
+  assertDirectChannel?: (req: LinkRequest) => void;
 }) {
   await privateDirectory(dataDir);
   const state = await readDeviceState(dataDir);
-  const host = { id: state?.hostId ?? randomUUID(), name: hostName, platform: process.platform };
+  const host = { id: state?.hostId ?? randomUUID(), name: hostName, platform: platform || process.platform };
   const remoteHost = internet && { ...host, id: internet.identityDescriptor().deviceId };
-  const endpoint = direct ? new URL(direct.endpoint) : undefined;
-  if (endpoint && (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== "/" ||
-    (endpoint.protocol !== "https:" && !(direct?.debugLoopback === true && endpoint.protocol === "http:" && endpoint.hostname === "127.0.0.1")))) {
-    throw new LinkError("link_https_required", "Direct access requires a trusted HTTPS origin");
-  }
+  const endpoint = direct ? normalizeEndpointUrl(direct.endpoint, direct.debugLoopback === true) : undefined;
   const devices = new Map<string, Device>(state?.devices.map(device => [device.id, device]));
   const operations = new Map<string, Reservation>(state?.operations.map(entry => [entry.key, { hash: entry.hash, unknown: true }]));
   const pairs = new Map<string, Pairing>();
@@ -133,7 +153,10 @@ export async function createLinkCompanion({ hostCore, dataDir, now = Date.now, h
   const cleanupTimers = new Map<string, NodeJS.Timeout>();
   const pushRegistrations = await PushRegistrations.open(dataDir);
   const uploads = await LinkUploads.open(join(dataDir, "uploads"), now);
-  const capabilities = [...LINK_METHODS, ...FEATURES];
+  const capabilities = [
+    ...LINK_METHODS,
+    ...(enableDesktopBridge ? ALL_FEATURES : ALL_FEATURES.filter(item => item !== "desktopBridge")),
+  ];
   let closed = false;
   let writes: Promise<void> = Promise.resolve();
   let latestSeq = 0;
@@ -293,12 +316,16 @@ export async function createLinkCompanion({ hostCore, dataDir, now = Date.now, h
     cancelCleanup(device.id);
     return device;
   }
-  async function createPairing() {
+  async function createPairing(options?: { endpoint?: string }) {
     if (closed) throw new LinkError("link_host_closed", "Host is closing", 503);
     for (const [key, pair] of pairs) if (pair.expiresAt <= now()) pairs.delete(key);
     if (pairs.size >= 16) throw new LinkError("link_pairing_limit", "Wait for a pairing code to expire", 429);
-    const invitation = !endpoint && internet ? await internet.createInvitation() : undefined;
-    if (!endpoint && !invitation) throw new LinkError("link_pairing_unavailable", "Enable Relay or configure a direct listener", 409);
+    const explicitEndpoint = options?.endpoint !== undefined
+      ? normalizeEndpointUrl(options.endpoint, allowDirectEndpoint || direct?.debugLoopback === true)
+      : undefined;
+    const directTarget = explicitEndpoint ?? endpoint;
+    const invitation = !directTarget && internet ? await internet.createInvitation() : undefined;
+    if (!directTarget && !invitation) throw new LinkError("link_pairing_unavailable", "Enable Relay or configure a direct listener", 409);
     if (closed || pairs.size >= 16) throw new LinkError("link_pairing_unavailable", "Pairing is unavailable", 409);
     const expiresAtMs = Math.min(now() + PAIR_TTL, invitation?.expiresAt ?? Infinity);
     const code = randomBytes(32).toString("base64url");
@@ -306,7 +333,7 @@ export async function createLinkCompanion({ hostCore, dataDir, now = Date.now, h
     const url = new URL("opllink://pair");
     const values = invitation ? { serverUrl: invitation.serverUrl, accountScope: invitation.accountScope,
       hostDeviceId: invitation.hostDeviceId, hostIdentityKey: invitation.hostIdentityKey, enrollmentToken: invitation.enrollmentToken, code, expiresAt }
-      : { endpoint: endpoint!.href, code };
+      : { endpoint: directTarget!.href, code };
     for (const [key, value] of Object.entries(values)) url.searchParams.set(key, value);
     pairs.set(sha256(code), { expiresAt: expiresAtMs, remote: Boolean(invitation) });
     const digest = invitation ? sha256(Buffer.from(invitation.hostIdentityKey, "base64url")) : sha256(host.id);
@@ -387,7 +414,9 @@ export async function createLinkCompanion({ hostCore, dataDir, now = Date.now, h
       }
     }
   }
-  async function revokeDevice(id: string, relay = true) {
+  async function revokeDevice(idOrPayload: string | { id: string }, relayOrOptions: boolean | { revokeRelay?: boolean } = true) {
+    const id = typeof idOrPayload === "string" ? idOrPayload : required(idOrPayload.id, "id");
+    const relay = typeof relayOrOptions === "boolean" ? relayOrOptions : relayOrOptions?.revokeRelay !== false;
     const device = devices.get(id);
     if (!device) return { id, revoked: true };
     cancelCleanup(id);
@@ -399,6 +428,15 @@ export async function createLinkCompanion({ hostCore, dataDir, now = Date.now, h
     await uploads.revoke(id);
     if (relay && device.remotePeerId) await internet?.revoke(device.remotePeerId);
     return { id, revoked: true };
+  }
+  async function clearRemoteDevices({ accountOnly = false }: { accountOnly?: boolean } = {}) {
+    const targets = [...devices.values()].filter(device => device.remotePeerId && !device.revokedAt && (!accountOnly || device.remotePeerKey));
+    for (const device of targets) {
+      for (const [res, stream] of streams) if (stream.device.id === device.id) closeStream(res, true);
+      await uploads.revoke(device.id);
+      removeDeviceRecord(device.id);
+    }
+    if (targets.length > 0) await persist();
   }
   function readDevices() {
     if (pruneStaleEphemeralDevices()) void persist().catch(() => {});
@@ -431,6 +469,9 @@ export async function createLinkCompanion({ hostCore, dataDir, now = Date.now, h
   }
   async function dispatch(method: LinkMethod, payload: Fields, device: Device) {
     if (method === "readDesktopInfo") {
+      if (!enableDesktopBridge) {
+        throw new LinkError("link_desktop_bridge_unavailable", "Desktop bridge is unavailable on this host", 403);
+      }
       return readDesktopInfo({
         dataDir,
         includeSecret: payload.includeSecret === true,
@@ -562,6 +603,10 @@ export async function createLinkCompanion({ hostCore, dataDir, now = Date.now, h
       if (!peer.connectionId || !peer.peerDeviceId || !peer.peerIdentityKey) throw unauthenticated();
       return;
     }
+    if (assertDirectChannel) {
+      assertDirectChannel(req);
+      return;
+    }
     const socket = (req as LinkRequest & { socket?: { encrypted?: boolean; remoteAddress?: string } }).socket;
     if (!endpoint || (!socket?.encrypted && !(direct?.debugLoopback && socket?.remoteAddress === "127.0.0.1"))) {
       throw new LinkError("link_https_required", "OPL Link requires a trusted HTTPS or Noise connection", 403);
@@ -672,5 +717,5 @@ export async function createLinkCompanion({ hostCore, dataDir, now = Date.now, h
     await pushRegistrations.close();
     await writes.catch(() => {});
   }
-  return { host, handle, createPairing, readDevices, revokeDevice, close };
+  return { host, capabilities, handle, createPairing, readDevices, revokeDevice, clearRemoteDevices, close };
 }

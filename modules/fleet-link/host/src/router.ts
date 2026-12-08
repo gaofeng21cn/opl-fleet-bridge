@@ -78,6 +78,7 @@ export class MultiHarnessRouter extends EventEmitter {
   private readonly owners = new Map<string, string>();
   private readonly requests = new Map<string, string>();
   private readonly isTemporaryWorkspace: (path: string) => boolean;
+  private readonly customIsAllowedWorkspace?: (candidate: string) => Promise<string | null>;
   private enabledIds?: Set<string>;
   private activeClientCount?: number;
   private lifecycle = Promise.resolve();
@@ -85,10 +86,14 @@ export class MultiHarnessRouter extends EventEmitter {
     adapters: HarnessAdapter[] = [],
     readonly cwd = process.cwd(),
     enabledIds?: string[],
-    options: { isTemporaryWorkspace?: (path: string) => boolean } = {},
+    options: {
+      isTemporaryWorkspace?: (path: string) => boolean;
+      isAllowedWorkspace?: (candidate: string) => Promise<string | null>;
+    } = {},
   ) {
     super();
     this.isTemporaryWorkspace = options.isTemporaryWorkspace ?? isTemporaryWorkspacePath;
+    this.customIsAllowedWorkspace = options.isAllowedWorkspace;
     for (const adapter of adapters) this.register(adapter);
     if (enabledIds !== undefined) this.enabledIds = this.validateEnabledIds(enabledIds);
   }
@@ -160,6 +165,9 @@ export class MultiHarnessRouter extends EventEmitter {
   stop() {
     return this.transition(async () => { await Promise.allSettled(this.enabledAdapters().map(adapter => adapter.stop())); });
   }
+  notifyHarnessesChanged() {
+    this.emit("event", { method: "harnesses/changed", params: { harnesses: this.harnesses() } });
+  }
   async setEnabledHarnesses(ids: string[]): Promise<void> {
     const next = this.validateEnabledIds(ids);
     await this.transition(async () => {
@@ -172,7 +180,7 @@ export class MultiHarnessRouter extends EventEmitter {
         if (next.has(id) && !previous.has(id)) await adapter.start();
         else if (!next.has(id) && previous.has(id)) await adapter.stop();
       }));
-      this.emit("event", { method: "harnesses/changed", params: { harnesses: this.harnesses() } });
+      this.notifyHarnessesChanged();
     });
   }
 
@@ -200,6 +208,7 @@ export class MultiHarnessRouter extends EventEmitter {
     return this.writable(adapter);
   }
   async isAllowedWorkspace(candidate: string): Promise<string | null> {
+    if (this.customIsAllowedWorkspace) return this.customIsAllowedWorkspace(candidate);
     if (!candidate || !isAbsolute(candidate)) return null;
     const realCandidate = await realpath(candidate).catch(() => "");
     if (!realCandidate || !(await stat(realCandidate).catch(() => undefined))?.isDirectory()) return null;
@@ -336,7 +345,13 @@ export class MultiHarnessRouter extends EventEmitter {
       case "releaseThread": return this.releaseThreads(string(payload.threadId) || undefined, harnessId);
       case "listPendingServerRequests": return this.pendingRequests(harnessId);
       case "readCodexModels": {
-        const adapter = this.online(this.adapter(harnessId || "codex"));
+        let adapter: HarnessAdapter;
+        if (harnessId) {
+          adapter = this.online(this.adapter(harnessId));
+        } else {
+          const fallback = this.enabledAdapters().find(item => item.descriptor().online && item.readModels);
+          adapter = fallback ?? this.online(this.adapter("codex"));
+        }
         if (!adapter.readModels) throw unsupported();
         const models = await adapter.readModels();
         this.requireEnabled(adapter.descriptor().id);

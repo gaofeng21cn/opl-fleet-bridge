@@ -9,6 +9,16 @@
   "bin": {
     "opl-link-host": "./dist/cli.js"
   },
+  "exports": {
+    ".": {
+      "types": "./dist/embedded.d.ts",
+      "default": "./dist/embedded.js"
+    },
+    "./embedded": {
+      "types": "./dist/embedded.d.ts",
+      "default": "./dist/embedded.js"
+    }
+  },
   "files": [
     "dist",
     "vendor"
