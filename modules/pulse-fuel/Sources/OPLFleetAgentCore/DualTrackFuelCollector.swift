@@ -73,6 +73,8 @@ public struct DualTrackFuelCollector: Sendable {
   public let codexHome: URL
   public let claudeHome: URL
   public let codexBarCacheURL: URL?
+  public let sidecarDirectoryURL: URL
+  public let isDefaultUserHome: Bool
   public let plugins: [any FuelQuotaPlugin]
 
   public init(
@@ -99,6 +101,8 @@ public struct DualTrackFuelCollector: Sendable {
     self.codexHome = resolvedCodexHome
     self.claudeHome = resolvedClaudeHome
     self.codexBarCacheURL = codexBarCacheURL
+    self.sidecarDirectoryURL = resolvedSidecarDir
+    self.isDefaultUserHome = isDefaultUserHome
     self.plugins =
       plugins ?? [
         SidecarDirectoryQuotaPlugin(directoryURL: resolvedSidecarDir, snapshotTTL: snapshotTTL),
@@ -176,6 +180,11 @@ public struct DualTrackFuelCollector: Sendable {
     for plugin in plugins where plugin.supportedProviderIDs.contains(providerID) {
       if let snapshot = plugin.fetchQuota(for: providerID, now: now), snapshot.hasWindows {
         return snapshot
+      }
+    }
+    for plugin in plugins where plugin.supportedProviderIDs.contains(providerID) {
+      if let stale = plugin.fetchStaleQuota(for: providerID, now: now), stale.hasWindows {
+        return stale
       }
     }
     return nil
@@ -418,20 +427,69 @@ public struct DualTrackFuelCollector: Sendable {
     return nil
   }
 
+  private func hasLocalGeminiAppPresence() -> Bool {
+    let fm = FileManager.default
+    let userGeminiApp = homeDirectory.appendingPathComponent("Applications/Gemini.app", isDirectory: true).path
+    if fm.fileExists(atPath: userGeminiApp) {
+      return true
+    }
+    if isDefaultUserHome && fm.fileExists(atPath: "/Applications/Gemini.app") {
+      return true
+    }
+    if isDefaultUserHome,
+      let envHeader = ProcessInfo.processInfo.environment["OPL_GEMINI_APP_HEADER_FILE"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+      !envHeader.isEmpty
+    {
+      let headerPath = NSString(string: envHeader).expandingTildeInPath
+      if fm.fileExists(atPath: headerPath) {
+        return true
+      }
+    } else if fm.fileExists(
+      atPath: homeDirectory.appendingPathComponent(".config/opl-fleet/gemini-app-header.txt").path)
+    {
+      return true
+    }
+    let tasksRoot = isDefaultUserHome
+      ? GeminiAppTaskSessionCounter.defaultTasksRootURL(homeDirectory: homeDirectory)
+      : homeDirectory.appendingPathComponent(".gemini/tasks", isDirectory: true)
+    var isTasksDir: ObjCBool = false
+    if fm.fileExists(atPath: tasksRoot.path, isDirectory: &isTasksDir), isTasksDir.boolValue {
+      return true
+    }
+    for sidecarName in ["gemini_app.json", "gemini-app.json"] {
+      if fm.fileExists(atPath: sidecarDirectoryURL.appendingPathComponent(sidecarName).path) {
+        return true
+      }
+    }
+    return false
+  }
+
   private func collectGeminiAppFuel(
     pluginSnapshot: FuelQuotaPluginSnapshot?
   ) -> AgentFuelStatus? {
-    guard let pluginSnapshot, pluginSnapshot.hasWindows else {
+    if let pluginSnapshot, pluginSnapshot.hasWindows {
+      return AgentFuelStatus(
+        providerID: FuelProviderID.geminiApp,
+        displayName: "Gemini App",
+        billingMode: .officialSubscription,
+        accountOrEndpointLabel: pluginSnapshot.isStale ? "Google AI 订阅 · 缓存" : "Google AI 订阅",
+        primaryWindow: pluginSnapshot.primaryWindow,
+        secondaryWindow: pluginSnapshot.secondaryWindow,
+        sourcePluginID: pluginSnapshot.pluginID
+      )
+    }
+    guard hasLocalGeminiAppPresence() else {
       return nil
     }
     return AgentFuelStatus(
       providerID: FuelProviderID.geminiApp,
       displayName: "Gemini App",
       billingMode: .officialSubscription,
-      accountOrEndpointLabel: "Google AI 订阅",
-      primaryWindow: pluginSnapshot.primaryWindow,
-      secondaryWindow: pluginSnapshot.secondaryWindow,
-      sourcePluginID: pluginSnapshot.pluginID
+      accountOrEndpointLabel: "Google AI 订阅 · 待刷新",
+      primaryWindow: nil,
+      secondaryWindow: nil,
+      sourcePluginID: nil
     )
   }
 

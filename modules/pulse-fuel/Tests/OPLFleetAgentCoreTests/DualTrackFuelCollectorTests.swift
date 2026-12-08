@@ -973,6 +973,27 @@ final class DualTrackFuelCollectorTests: XCTestCase {
         createdUnix: now.timeIntervalSince1970 + 200
       ),
       buildCookieRecord(
+        domain: "accounts.google.com",
+        name: "SID",
+        value: "sid-foreign-accounts",
+        expUnix: now.timeIntervalSince1970 + 3600,
+        createdUnix: now.timeIntervalSince1970 + 300
+      ),
+      buildCookieRecord(
+        domain: "mail.google.com",
+        name: "OSID",
+        value: "osid-mail",
+        expUnix: now.timeIntervalSince1970 + 3600,
+        createdUnix: now.timeIntervalSince1970 + 300
+      ),
+      buildCookieRecord(
+        domain: "console.cloud.google.com",
+        name: "__Secure-1PSID",
+        value: "psid-console",
+        expUnix: now.timeIntervalSince1970 + 3600,
+        createdUnix: now.timeIntervalSince1970 + 300
+      ),
+      buildCookieRecord(
         domain: "gemini.google.com",
         name: "__Secure-1PSID",
         value: "psid-ok",
@@ -1069,5 +1090,173 @@ final class DualTrackFuelCollectorTests: XCTestCase {
     XCTAssertEqual(gemini.sourcePluginID, "gemini-web")
     XCTAssertEqual(try XCTUnwrap(gemini.primaryWindow?.remainingPercent), 76.0, accuracy: 0.01)
     XCTAssertEqual(try XCTUnwrap(gemini.secondaryWindow?.remainingPercent), 46.0, accuracy: 0.01)
+  }
+
+  func testGeminiWebQuotaPluginPreservesStaleSnapshotOnRateLimitAndNetworkFailure() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("dual-track-gemini-backoff-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let configDir = root.appendingPathComponent(".config/opl-fleet", isDirectory: true)
+    try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+    try Data("SID=sid-ok; __Secure-1PSID=psid-ok".utf8)
+      .write(to: configDir.appendingPathComponent("gemini-app-header.txt"))
+
+    let now = Date(timeIntervalSince1970: 1_796_700_000)
+    let iso = ISO8601DateFormatter()
+    let r5hISO = iso.string(from: now.addingTimeInterval(2 * 3600))
+    let r7dISO = iso.string(from: now.addingTimeInterval(4 * 86_400))
+    let okBody = Data(
+      """
+      )]}'
+      [
+        {
+          "data": {
+            "viewer": {
+              "rpcs": {
+                "getUsageInfo": {
+                  "subscriptionTier": "TIER1",
+                  "pools": [
+                    { "poolType": "GXU_FIVE_HOURLY", "percentageUsed": 0.24, "gxu": { "windowRefreshesAt": "\(r5hISO)" } },
+                    { "poolType": "GXU_WEEKLY", "percentageUsed": 0.54, "gxu": { "windowRefreshesAt": "\(r7dISO)" } }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      ]
+      """.utf8
+    )
+
+    final class MockState: @unchecked Sendable {
+      var mode: String = "ok"
+      var fetchCalls = 0
+    }
+    let state = MockState()
+    let plugin = GeminiWebQuotaPlugin(
+      homeDirectory: root,
+      refreshInterval: 180,
+      enableLiveNetworkProbe: false,
+      customFetcher: { _, _ in
+        state.fetchCalls += 1
+        switch state.mode {
+        case "ok":
+          return (200, nil, okBody)
+        case "rate_limit":
+          return (429, nil, Data())
+        case "timeout":
+          return nil
+        default:
+          return (302, "https://accounts.google.com/ServiceLogin", Data())
+        }
+      }
+    )
+
+    let fresh = try XCTUnwrap(plugin.fetchQuota(for: FuelProviderID.geminiApp, now: now))
+    XCTAssertFalse(fresh.isStale)
+    XCTAssertEqual(state.fetchCalls, 1)
+
+    // 1. After refreshInterval expires, HTTP 429 triggers 15m backoff and retains stale lastGoodSnapshot
+    state.mode = "rate_limit"
+    let t429 = now.addingTimeInterval(200)
+    let staleOn429 = try XCTUnwrap(plugin.fetchQuota(for: FuelProviderID.geminiApp, now: t429))
+    XCTAssertTrue(staleOn429.isStale)
+    XCTAssertEqual(state.fetchCalls, 2)
+    XCTAssertEqual(try XCTUnwrap(staleOn429.primaryWindow?.remainingPercent), 76.0, accuracy: 0.01)
+
+    // 2. Subsequent call within 15m cooldown skips network fetch and still returns stale snapshot
+    let tWithinCooldown = t429.addingTimeInterval(10 * 60)
+    let staleCooldown = try XCTUnwrap(
+      plugin.fetchQuota(for: FuelProviderID.geminiApp, now: tWithinCooldown)
+    )
+    XCTAssertTrue(staleCooldown.isStale)
+    XCTAssertEqual(state.fetchCalls, 2)
+
+    // 3. Explicit signed-out redirect clears stale cache after cooldown expires
+    state.mode = "signed_out"
+    let tAfterCooldown = t429.addingTimeInterval(16 * 60)
+    XCTAssertNil(plugin.fetchQuota(for: FuelProviderID.geminiApp, now: tAfterCooldown))
+    XCTAssertEqual(state.fetchCalls, 3)
+    XCTAssertNil(plugin.fetchStaleQuota(for: FuelProviderID.geminiApp, now: tAfterCooldown))
+
+    // 4. Network timeout (nil response) also retains lastGoodSnapshot on a fresh root
+    let rootTimeout = FileManager.default.temporaryDirectory
+      .appendingPathComponent("dual-track-gemini-timeout-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: rootTimeout) }
+    let cfg2 = rootTimeout.appendingPathComponent(".config/opl-fleet", isDirectory: true)
+    try FileManager.default.createDirectory(at: cfg2, withIntermediateDirectories: true)
+    try Data("SID=sid-ok; __Secure-1PSID=psid-ok".utf8)
+      .write(to: cfg2.appendingPathComponent("gemini-app-header.txt"))
+
+    state.mode = "ok"
+    state.fetchCalls = 0
+    let timeoutPlugin = GeminiWebQuotaPlugin(
+      homeDirectory: rootTimeout,
+      refreshInterval: 180,
+      enableLiveNetworkProbe: false,
+      customFetcher: { _, _ in
+        state.fetchCalls += 1
+        return state.mode == "ok" ? (200, nil, okBody) : nil
+      }
+    )
+    _ = try XCTUnwrap(timeoutPlugin.fetchQuota(for: FuelProviderID.geminiApp, now: now))
+    state.mode = "timeout"
+    let staleOnTimeout = try XCTUnwrap(
+      timeoutPlugin.fetchQuota(for: FuelProviderID.geminiApp, now: now.addingTimeInterval(200))
+    )
+    XCTAssertTrue(staleOnTimeout.isStale)
+    XCTAssertEqual(try XCTUnwrap(staleOnTimeout.secondaryWindow?.remainingPercent), 46.0, accuracy: 0.01)
+  }
+
+  func testDualTrackFuelCollectorKeepsGeminiAppOnStaleSidecarOrLocalPresence() throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("dual-track-gemini-resilient-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let now = Date(timeIntervalSince1970: 1_796_700_000)
+    let iso = ISO8601DateFormatter()
+    let staleUpdatedISO = iso.string(from: now.addingTimeInterval(-3 * 3600))
+    let expired5hResetISO = iso.string(from: now.addingTimeInterval(-10 * 60))
+    let future7dResetISO = iso.string(from: now.addingTimeInterval(2 * 86_400))
+
+    let sidecarDir = root.appendingPathComponent(".local/state/opl-fleet/fuel-plugins", isDirectory: true)
+    try FileManager.default.createDirectory(at: sidecarDir, withIntermediateDirectories: true)
+    let sidecarFile = sidecarDir.appendingPathComponent("gemini_app.json")
+    let stalePayload = """
+      {
+        "schema": "opl.fleet.fuel.sidecar.v1",
+        "provider": "gemini_app",
+        "updatedAt": "\(staleUpdatedISO)",
+        "primary": { "windowMinutes": 300, "usedPercent": 40.0, "resetsAt": "\(expired5hResetISO)" },
+        "secondary": { "windowMinutes": 10080, "usedPercent": 55.0, "resetsAt": "\(future7dResetISO)" }
+      }
+      """
+    try Data(stalePayload.utf8).write(to: sidecarFile)
+
+    let collector = DualTrackFuelCollector(
+      homeDirectory: root,
+      enableLiveAntigravityServerProbe: false,
+      snapshotTTL: 45 * 60
+    )
+    let staleStatuses = collector.collect(now: now)
+    let staleGemini = try XCTUnwrap(staleStatuses.first { $0.providerID == FuelProviderID.geminiApp })
+    XCTAssertEqual(staleGemini.accountOrEndpointLabel, "Google AI 订阅 · 缓存")
+    XCTAssertEqual(try XCTUnwrap(staleGemini.primaryWindow?.remainingPercent), 100.0, accuracy: 0.01)
+    XCTAssertEqual(staleGemini.primaryWindow?.resetHint, "已重置")
+    XCTAssertEqual(try XCTUnwrap(staleGemini.secondaryWindow?.remainingPercent), 45.0, accuracy: 0.01)
+
+    // Even with no quota snapshot at all, local Gemini tasks presence keeps Gemini App visible
+    try FileManager.default.removeItem(at: sidecarFile)
+    let tasksDir = root.appendingPathComponent(".gemini/tasks/task-1", isDirectory: true)
+    try FileManager.default.createDirectory(at: tasksDir, withIntermediateDirectories: true)
+
+    let presenceStatuses = collector.collect(now: now)
+    let presentGemini = try XCTUnwrap(presenceStatuses.first { $0.providerID == FuelProviderID.geminiApp })
+    XCTAssertEqual(presentGemini.displayName, "Gemini App")
+    XCTAssertEqual(presentGemini.billingMode, .officialSubscription)
+    XCTAssertEqual(presentGemini.accountOrEndpointLabel, "Google AI 订阅 · 待刷新")
+    XCTAssertNil(presentGemini.primaryWindow)
+    XCTAssertNil(presentGemini.secondaryWindow)
   }
 }

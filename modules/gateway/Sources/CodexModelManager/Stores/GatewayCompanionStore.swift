@@ -250,10 +250,16 @@ final class GatewayCompanionStore: ObservableObject {
                 return val > 10_000 ? (val / 500_000.0) : val
             }
             let descriptor = GatewayGroupCatalog.descriptor(forSlugOrLabel: slug)
+            let availableLabel = state.availableGroups.first {
+                $0.slug.lowercased() == slug.lowercased()
+            }?.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let groupDisplayName = (availableLabel?.isEmpty == false)
+                ? availableLabel!
+                : descriptor.keyLabel
             quotas.append(
                 GatewayGroupQuotaItem(
                     groupSlug: slug,
-                    displayName: descriptor.displayName,
+                    displayName: groupDisplayName,
                     status: meta.status,
                     maskedKey: meta.maskedKey,
                     remainingQuotaUSD: unlimited ? nil : normalizeQuota(remainRaw),

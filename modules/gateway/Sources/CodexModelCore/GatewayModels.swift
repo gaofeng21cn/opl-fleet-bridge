@@ -534,6 +534,12 @@ public enum AgentTargetID: String, Codable, CaseIterable, Identifiable, Sendable
         }
     }
 
+    public var requiredGroupDisplayName: String {
+        requiredGroupSlugs
+            .map { GatewayGroupCatalog.descriptor(forSlugOrLabel: $0).keyLabel }
+            .joined(separator: " · ")
+    }
+
     public static func parse(_ raw: String) -> AgentTargetID? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "codex", "codex-cli":

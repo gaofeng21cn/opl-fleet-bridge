@@ -177,4 +177,33 @@ final class FleetBridgeRuntimeTests: XCTestCase {
             )
         }
     }
+
+    func testGatewayAgentRoutingBadgeTitlesUseTitleCaseGroupNames() {
+        let targets = ["unknown", "crommacode", "dsh", "claude", "agy", "codex"].map {
+            GatewayAgentRoutingItem(
+                targetId: $0,
+                displayName: $0,
+                installed: true,
+                gatewayActive: true,
+                routingTitle: ""
+            )
+        }
+        let ordered = GatewayAgentRoutingItem.displayOrder(targets)
+        XCTAssertEqual(
+            ordered.map(\.routingBadgeTitle),
+            ["Codex", "Gemini", "Claude", "DeepSeek", "Gemini · DeepSeek", "已托管"]
+        )
+        XCTAssertEqual(
+            GatewayAgentRoutingItem(
+                targetId: "codex", displayName: "Codex CLI", installed: false, gatewayActive: false, routingTitle: ""
+            ).routingBadgeTitle,
+            "未安装"
+        )
+        XCTAssertEqual(
+            GatewayAgentRoutingItem(
+                targetId: "agy", displayName: "Antigravity (AGY)", installed: true, gatewayActive: false, routingTitle: ""
+            ).routingBadgeTitle,
+            "直连本地"
+        )
+    }
 }
