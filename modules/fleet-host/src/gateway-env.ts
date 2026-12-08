@@ -98,6 +98,12 @@ export interface GatewayInspection {
 
 const BUILTIN_BACKEND_IDS = new Set(['codex', 'claude', 'agy', 'dsh', 'mock']);
 
+export function unwrapSandboxHome(rawHome: string | undefined | null): string {
+  const trimmed = String(rawHome || '').trim();
+  const match = /^(\/(?:Users|home)\/[^/]+)\/\.gemini(?:\/|$)/.exec(trimmed);
+  return match ? match[1] : trimmed;
+}
+
 export function getCompanionConfigPath(): string {
   if (process.env.OPL_COMPANION_CONFIG_PATH) {
     return process.env.OPL_COMPANION_CONFIG_PATH;
@@ -105,7 +111,7 @@ export function getCompanionConfigPath(): string {
   if (process.env.OPL_GATEWAY_CONFIG_PATH) {
     return process.env.OPL_GATEWAY_CONFIG_PATH;
   }
-  const home = process.env.OPL_USER_HOME || os.homedir();
+  const home = unwrapSandboxHome(process.env.OPL_USER_HOME || process.env.HOME || os.homedir());
   const preferredConfig = path.join(home, '.config', 'opl-gemini-companion', 'config.json');
   if (fs.existsSync(preferredConfig)) return preferredConfig;
   const legacyGateway = path.join(home, '.config', 'opl-gemini-companion', 'gateway.json');

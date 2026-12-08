@@ -12,6 +12,7 @@ import { getCompanionConfigPath } from './gateway-env.ts';
 import {
   resolveMcpApprovalPolicy,
   resolveRemoteToolDestructiveHint,
+  unwrapSandboxHome,
   type McpApprovalPolicy,
 } from './mcp-policy.ts';
 import { resolveExecutable } from './backends.ts';
@@ -138,7 +139,7 @@ function readObject(file: string): Fields {
 }
 
 function home(): string {
-  return process.env.OPL_USER_HOME || os.homedir();
+  return unwrapSandboxHome(process.env.OPL_USER_HOME || process.env.HOME || os.homedir());
 }
 
 function expandHome(file: string): string {

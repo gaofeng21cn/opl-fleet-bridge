@@ -34,6 +34,15 @@ opl_resolve_node() {
   OPL_NODE_TS_FLAGS=""
   fallback_bin=""
   _home="${OPL_USER_HOME:-${HOME:-}}"
+  case "$_home" in
+    /Users/*/.gemini/*|/Users/*/.gemini|/home/*/.gemini/*|/home/*/.gemini)
+      _home="${_home%%/.gemini*}"
+      if [ -z "${OPL_USER_HOME:-}" ]; then
+        OPL_USER_HOME="$_home"
+        export OPL_USER_HOME
+      fi
+      ;;
+  esac
   _cmd_node="$(command -v node 2>/dev/null || true)"
 
   _managed_toolchain=""

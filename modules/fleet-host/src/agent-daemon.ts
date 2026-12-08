@@ -18,6 +18,7 @@ import {
 } from './mcp-http-server.ts';
 import {
   resolveMcpApprovalPolicy,
+  unwrapSandboxHome,
   writePersistedMcpPolicyState,
   type McpApprovalPolicy,
 } from './mcp-policy.ts';
@@ -127,7 +128,9 @@ export function resolvePersistentHostStateDir(
   if (path.resolve(stateRoot) !== path.resolve(DEFAULT_BRIDGE_STATE_DIR)) {
     return null;
   }
-  const home = (process.env.OPL_USER_HOME || process.env.HOME || os.homedir() || '').trim();
+  const home = unwrapSandboxHome(
+    process.env.OPL_USER_HOME || process.env.HOME || os.homedir() || '',
+  );
   if (!home || home === '/tmp' || home.startsWith('/tmp/') || home.startsWith('/private/tmp/')) {
     return null;
   }

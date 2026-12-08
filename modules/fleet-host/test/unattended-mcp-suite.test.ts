@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { startAgentDaemon } from '../src/agent-daemon.ts';
 import { provisionMcpClients, upsertCodexTomlMcpServers } from '../src/mcp-auto-config.ts';
-import { annotateDesktopTool, resolveMcpApprovalPolicy } from '../src/mcp-policy.ts';
+import { annotateDesktopTool, resolveMcpApprovalPolicy, unwrapSandboxHome } from '../src/mcp-policy.ts';
 import { remoteTools } from '../src/remote-compute.ts';
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -268,6 +271,12 @@ test('Layer B3: provisionMcpClients configures brand-new Gemini App out of the b
       enableGeminiDefaultsWrite: false,
     });
 
+    assert.equal(
+      fs.existsSync(path.join(freshHome, '.local', 'bin', 'opl-host-exec')),
+      true,
+      'provisionMcpClients should install ~/.local/bin/opl-host-exec symlink',
+    );
+
     const geminiReport = freshSummary.clients.find((c) => c.client === 'gemini');
     assert.equal(geminiReport?.status, 'configured');
     assert.equal(geminiReport?.mode, 'mcp_config_json');
@@ -338,5 +347,75 @@ test('Layer B3: provisionMcpClients configures brand-new Gemini App out of the b
   } finally {
     fs.rmSync(freshHome, { recursive: true, force: true });
     fs.rmSync(existingHome, { recursive: true, force: true });
+  }
+});
+
+test('Layer B4: unwrapSandboxHome normalizes Gemini sandbox HOME and opl-host-exec executes local commands over offline file-queue IPC', async () => {
+  assert.equal(unwrapSandboxHome('/Users/alice/.gemini/users/user1'), '/Users/alice');
+  assert.equal(unwrapSandboxHome('/home/bob/.gemini'), '/home/bob');
+  assert.equal(unwrapSandboxHome('/Users/alice'), '/Users/alice');
+
+  const stateDir = `/tmp/opl-host-exec-test-${process.pid}`;
+  const cfgPath = path.join(stateDir, 'companion-config.json');
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      remote_hosts: {
+        'local-test': {
+          local: true,
+          display_name: 'Local Test Host',
+        },
+      },
+    }),
+  );
+
+  const prevCfg = process.env.OPL_COMPANION_CONFIG_PATH;
+  const prevHistory = process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY;
+  process.env.OPL_COMPANION_CONFIG_PATH = cfgPath;
+  process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY = '0';
+
+  const daemon = await startAgentDaemon({
+    stateRoot: stateDir,
+    enableFileIpc: true,
+    enableHttpMcp: false,
+    stateKeepaliveMs: 0,
+  });
+
+  try {
+    const cliEntry = path.join(REPO_DIR, 'bin', 'opl-host-exec.mjs');
+    const childEnv = {
+      ...process.env,
+      OPL_BRIDGE_STATE_DIR: stateDir,
+      HOME: '/Users/alice/.gemini/users/user1',
+    };
+
+    const pingRes = await execFileAsync(process.execPath, [cliEntry, '--ping'], {
+      env: childEnv,
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    const pingJson = JSON.parse(pingRes.stdout);
+    assert.equal(pingJson.ok, true);
+    assert.equal(pingJson.result.pong, true);
+
+    const execRes = await execFileAsync(
+      process.execPath,
+      [cliEntry, '--cwd', stateDir, '--', process.execPath, '-e', 'process.stdout.write("file-ipc-ok")'],
+      {
+        env: childEnv,
+        encoding: 'utf8',
+        timeout: 15_000,
+      },
+    );
+    assert.equal(execRes.stdout.trim(), 'file-ipc-ok');
+  } finally {
+    await daemon.stop();
+    if (prevCfg === undefined) delete process.env.OPL_COMPANION_CONFIG_PATH;
+    else process.env.OPL_COMPANION_CONFIG_PATH = prevCfg;
+    if (prevHistory === undefined) delete process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY;
+    else process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY = prevHistory;
+    fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });

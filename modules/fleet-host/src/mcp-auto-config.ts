@@ -156,6 +156,19 @@ export function ensureSpaceFreeSymlinks(
     }
     resolved[spec.domain] = linkPath;
   }
+  const hostExecTarget = path.join(repoDir, 'bin', 'opl-host-exec.sh');
+  const hostExecLink = path.join(binDir, 'opl-host-exec');
+  if (fs.existsSync(hostExecTarget)) {
+    try {
+      const currentDest = fs.existsSync(hostExecLink) ? fs.readlinkSync(hostExecLink) : null;
+      if (currentDest !== hostExecTarget) {
+        fs.rmSync(hostExecLink, { force: true });
+        fs.symlinkSync(hostExecTarget, hostExecLink);
+      }
+    } catch {
+      // ignore optional CLI link errors on read-only test paths
+    }
+  }
   return resolved;
 }
 

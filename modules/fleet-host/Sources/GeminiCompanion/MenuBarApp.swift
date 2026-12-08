@@ -1654,6 +1654,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             ("opl-agent-runner-mcp", "agent-runner-mcp.sh"),
             ("opl-remote-compute-mcp", "remote-compute-mcp.sh"),
             ("opl-fleet-mcp", "fleet-mcp.sh"),
+            ("opl-host-exec", "opl-host-exec.sh"),
         ]
         for (linkName, scriptName) in mappings {
             let target = "\(runtimeLocation.path)/bin/\(scriptName)"

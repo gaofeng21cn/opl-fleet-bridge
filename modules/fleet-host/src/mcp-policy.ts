@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { loadCompanionConfig } from './gateway-env.ts';
+import { loadCompanionConfig, unwrapSandboxHome } from './gateway-env.ts';
+
+export { unwrapSandboxHome };
 
 export type McpApprovalPolicy = 'unattended' | 'strict';
 
@@ -65,7 +67,9 @@ export function getPersistentMcpPolicyPath(explicitHome?: string): string | null
   if (stateDir && path.resolve(stateDir) !== path.resolve('/tmp/opl-gemini-companion')) {
     return path.join(stateDir, 'mcp-policy.json');
   }
-  const home = (explicitHome || process.env.OPL_USER_HOME || process.env.HOME || os.homedir() || '').trim();
+  const home = unwrapSandboxHome(
+    explicitHome || process.env.OPL_USER_HOME || process.env.HOME || os.homedir() || '',
+  );
   if (!home || home === '/tmp' || home.startsWith('/tmp/') || home.startsWith('/private/tmp/')) {
     return null;
   }
