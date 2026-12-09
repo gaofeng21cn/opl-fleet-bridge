@@ -70,7 +70,7 @@ public enum FleetBridgePluginID: String, Codable, CaseIterable, Identifiable, Se
     public var title: String {
         switch self {
         case .pulseFuel: return "脉搏与燃料"
-        case .fleetLink: return "跨设备远控"
+        case .fleetLink: return "OPL Link"
         case .gateway: return "模型网关"
         case .fleetHost: return "算力与桌面宿主"
         }
@@ -212,7 +212,7 @@ public enum FleetBridgeSlotID: String, Codable, CaseIterable, Identifiable, Send
         switch self {
         case .bridge: return "OPL Fleet Bridge"
         case .agent: return "本机脉搏"
-        case .link: return "跨设备远控"
+        case .link: return "OPL Link"
         case .host: return "多机舰队"
         case .gateway: return "模型网关"
         }
@@ -233,7 +233,7 @@ public enum FleetBridgeTab: String, Codable, CaseIterable, Identifiable, Sendabl
     public var title: String {
         switch self {
         case .fuel: return "本机脉搏"
-        case .link: return "跨设备远控"
+        case .link: return "OPL Link"
         case .fleet: return "多机舰队"
         }
     }
@@ -2004,6 +2004,7 @@ public struct FleetLinkSlotPayload: Codable, Equatable, Sendable {
     public var oplAppRunningCount: Int
     public var recentThreads: [LinkWorkbenchThreadItem]
     public var onlineHarnesses: Int
+    public var approvalMode: String
 
     public init(
         remoteEnabled: Bool,
@@ -2025,7 +2026,8 @@ public struct FleetLinkSlotPayload: Codable, Equatable, Sendable {
         oplAppWindowVisible: Bool = false,
         oplAppRunningCount: Int = 0,
         recentThreads: [LinkWorkbenchThreadItem] = [],
-        onlineHarnesses: Int = 0
+        onlineHarnesses: Int = 0,
+        approvalMode: String = "auto"
     ) {
         self.remoteEnabled = remoteEnabled
         self.relayStatus = relayStatus
@@ -2047,6 +2049,7 @@ public struct FleetLinkSlotPayload: Codable, Equatable, Sendable {
         self.oplAppRunningCount = oplAppRunningCount
         self.recentThreads = recentThreads
         self.onlineHarnesses = onlineHarnesses
+        self.approvalMode = approvalMode == "manual" ? "manual" : "auto"
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -2054,6 +2057,7 @@ public struct FleetLinkSlotPayload: Codable, Equatable, Sendable {
         case accountSignedIn, accountEmail, oplCliAvailable, pending2FA, isMutating, lastError
         case connectedDevices, pairedDevices, activePairing, devices, harnesses
         case oplAppConnected, oplAppWindowVisible, oplAppRunningCount, recentThreads, onlineHarnesses
+        case approvalMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -2078,6 +2082,8 @@ public struct FleetLinkSlotPayload: Codable, Equatable, Sendable {
         self.oplAppRunningCount = try c.decodeIfPresent(Int.self, forKey: .oplAppRunningCount) ?? 0
         self.recentThreads = try c.decodeIfPresent([LinkWorkbenchThreadItem].self, forKey: .recentThreads) ?? []
         self.onlineHarnesses = try c.decodeIfPresent(Int.self, forKey: .onlineHarnesses) ?? 0
+        let decodedApproval = try c.decodeIfPresent(String.self, forKey: .approvalMode) ?? "auto"
+        self.approvalMode = decodedApproval == "manual" ? "manual" : "auto"
     }
 }
 

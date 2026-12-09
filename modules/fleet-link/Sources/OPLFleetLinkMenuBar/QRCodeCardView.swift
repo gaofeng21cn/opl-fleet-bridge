@@ -14,7 +14,7 @@ struct QRCodeCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("用 OPL Link 手机扫码连接", systemImage: "qrcode")
+                Label("用 OPL Link 客户端扫码连接", systemImage: "qrcode")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 Text("\(secondsRemaining)s")
@@ -38,7 +38,7 @@ struct QRCodeCardView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     if let fingerprint = pairing.hostFingerprint, !fingerprint.isEmpty {
-                        Text("核对电脑指纹")
+                        Text("核对设备指纹")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Text(fingerprint)

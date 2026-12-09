@@ -33,6 +33,27 @@ public struct HostConfigState: Codable, Equatable, Sendable {
     public let relayOrigin: String
     public let singleIconCooperation: Bool
     public let accountEmail: String?
+    public let approvalMode: String?
+
+    public var effectiveApprovalMode: String {
+        approvalMode == "manual" ? "manual" : "auto"
+    }
+
+    public init(
+        remoteEnabled: Bool,
+        enabledHarnesses: [String],
+        relayOrigin: String,
+        singleIconCooperation: Bool,
+        accountEmail: String?,
+        approvalMode: String? = nil
+    ) {
+        self.remoteEnabled = remoteEnabled
+        self.enabledHarnesses = enabledHarnesses
+        self.relayOrigin = relayOrigin
+        self.singleIconCooperation = singleIconCooperation
+        self.accountEmail = accountEmail
+        self.approvalMode = approvalMode
+    }
 }
 
 public struct HostAccountStatus: Codable, Equatable, Sendable {

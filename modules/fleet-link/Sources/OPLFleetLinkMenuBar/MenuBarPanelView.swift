@@ -230,7 +230,7 @@ struct MenuBarPanelView: View {
                 }
 
                 if needsAuth {
-                    Text("绑定同一个 OPL 账号后，手机打开 OPL Link 就能自动找到这台电脑。")
+                    Text("绑定同一个 OPL Cloud 账号后，手机、平板或网页端登录 OPL Link 即可自动找到这台设备。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -288,7 +288,7 @@ struct MenuBarPanelView: View {
                     ForEach(rows) { item in
                         HStack(spacing: 10) {
                             Circle()
-                                .fill(item.online ? .green : (item.isEnabled ? .orange : .secondary))
+                                .fill(item.online ? MacLinkTheme.accent : (item.isEnabled ? .orange : .secondary))
                                 .frame(width: OPLMenuBarStyle.statusDotSize, height: OPLMenuBarStyle.statusDotSize)
 
                             VStack(alignment: .leading, spacing: 1) {
@@ -326,6 +326,29 @@ struct MenuBarPanelView: View {
             } else {
                 Text("正在检测本机 Codex、Claude Code、Antigravity 与 DeepSeek Harness 环境…")
                     .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                Text("远程执行审批策略")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Picker(
+                    "远程执行审批策略",
+                    selection: Binding(
+                        get: { store.status?.config.effectiveApprovalMode ?? "auto" },
+                        set: { store.setApprovalMode($0) }
+                    )
+                ) {
+                    Text("自动执行").tag("auto")
+                    Text("OPL Link 确认").tag("manual")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .disabled(store.isMutating)
+                Text("高危命令与文件修改可设为由手机或网页端逐条审批。")
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
@@ -406,7 +429,7 @@ struct MenuBarPanelView: View {
                 let isWeb = device.name.localizedCaseInsensitiveContains("web")
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(device.isConnected ? Color.green : Color.secondary.opacity(0.5))
+                        .fill(device.isConnected ? MacLinkTheme.accent : Color.secondary.opacity(0.5))
                         .frame(width: 6, height: 6)
                     Image(systemName: isWeb ? "globe" : "iphone")
                         .foregroundStyle(.secondary)
@@ -484,9 +507,9 @@ struct MenuBarPanelView: View {
     private var headerStatusColor: Color {
         switch store.visualMode {
         case .linkOnlyReady, .appAndLinkActive:
-            return .green
+            return MacLinkTheme.accent
         case .linkConnecting:
-            return .accentColor
+            return MacLinkTheme.accent
         case .linkPaused, .appActiveLinkPaused:
             return .secondary
         case .linkAttention:
@@ -496,8 +519,8 @@ struct MenuBarPanelView: View {
 
     private func relayStatusColor(_ status: String) -> Color {
         switch status {
-        case "ready": return .green
-        case "connecting", "reconnecting": return .accentColor
+        case "ready": return MacLinkTheme.accent
+        case "connecting", "reconnecting": return MacLinkTheme.accent
         case "disabled": return .secondary
         default: return .orange
         }
