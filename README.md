@@ -32,7 +32,7 @@ The macOS menu bar app displays the version from `product-version.json` and uses
 
 The Stats-style Plugin Center on macOS lets you enable plugins, check their health, and see permission guidance. The popover shows the tabs for enabled capabilities and omits the tab selector when only one tab applies. A disabled plugin's helper is stopped by the Bridge supervisor. Windows and Linux use the shared module supervisor and a JSON configuration with the same plugin IDs. [Windows configuration example](windows/modules.json) · [Module supervisor](scripts/supervise-modules.mjs)
 
-On first launch without saved settings, Bridge enables Pulse & Fuel, Fleet Link, and Gateway. It also enables Fleet Host when it detects an existing Fleet state directory, a Host daemon record, a local Fleet node inventory, or `OPL_FLEET_BRIDGE_ENABLE_HOST=1`. On a fresh single machine, enable Fleet Host in Plugin Center when you need fleet compute or desktop control. Bridge uses saved macOS plugin choices and explicit Windows/Linux module switches on subsequent reads. The Windows JSON example explicitly sets `fleet-host` to `false`. Leave the file absent to use adaptive defaults. [Windows configuration example](windows/modules.json)
+On first launch without saved settings, Bridge enables Pulse & Fuel, Fleet Link, and Gateway. It also enables Fleet Host automatically when it detects an installed local AI client (`Gemini`, `Codex`, `Claude`, or `Cursor`), an existing Fleet state directory, a Host daemon record, a local Fleet node inventory, or `OPL_FLEET_BRIDGE_ENABLE_HOST=1` (set `OPL_FLEET_BRIDGE_ENABLE_HOST=0` to opt out on first launch). When Fleet Host starts on a single machine without a multi-node inventory, it synthesizes a zero-config `local` compute host, provisions unattended MCP servers and the `zero-popup-exec` skill, and installs `~/.local/bin/opl-host-exec`. Bridge uses saved macOS plugin choices and explicit Windows/Linux module switches on subsequent reads. The Windows JSON example explicitly sets `fleet-host` to `false`. Leave the file absent to use adaptive defaults. [Windows configuration example](windows/modules.json)
 
 On macOS, `opl-fleet-bridge://link`, `opl-fleet-bridge://fleet`, and `opl-fleet-bridge://fuel` open the corresponding menu bar tab. The legacy `opllink-menubar://show` URL opens Fleet Link. A URL for a disabled tab opens Plugin Center.
 
@@ -55,7 +55,7 @@ On macOS the handoff retains the existing state in place, so an existing phone p
 | --- | --- |
 | Link pairing and host identity | `~/.opl-link-host/` and the `com.onepersonlab.link-host` socket protocol |
 | Gateway account | `~/Library/Application Support/CodexModelManager/gateway-state.json` |
-| Fleet Host and MCP | `~/.local/state/opl-fleet/`, compatibility with `/tmp/opl-gemini-companion`, and `~/.local/bin/opl-{desktop,agent-runner,remote-compute,fleet}-mcp` |
+| Fleet Host and MCP | `~/.local/state/opl-fleet/`, compatibility with `/tmp/opl-gemini-companion`, `~/.local/bin/opl-host-exec`, and `~/.local/bin/opl-{desktop,agent-runner,remote-compute,fleet}-mcp` |
 | Fuel cache | `~/.local/state/opl-fleet/fuel-plugins/.codexbar-cli-cache.json` |
 
 ## Build and test

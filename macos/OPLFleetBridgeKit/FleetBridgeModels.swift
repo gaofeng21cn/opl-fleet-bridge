@@ -145,12 +145,29 @@ public struct FleetBridgePreferences: Codable, Equatable, Sendable {
         environment: [String: String],
         fileManager: FileManager
     ) -> Set<FleetBridgePluginID> {
-        let markers = [
+        var enabled: Set<FleetBridgePluginID> = [.pulseFuel, .fleetLink, .gateway]
+        if environment["OPL_FLEET_BRIDGE_ENABLE_HOST"] == "0" {
+            return enabled
+        }
+        let homeMarkers = [
             ".local/state/opl-flow/fleet",
             ".local/state/opl-fleet/host/daemon.json",
+            ".config/opl-flow/instance.json",
             "workspace/opl-instance-gaofeng/fleet/nodes.json",
-        ].map { homeDirectory.appendingPathComponent($0).path } + ["/tmp/opl-gemini-companion/daemon.json"]
-        var enabled: Set<FleetBridgePluginID> = [.pulseFuel, .fleetLink, .gateway]
+            ".gemini",
+            ".codex",
+            ".claude",
+            ".claude.json",
+            ".cursor",
+        ].map { homeDirectory.appendingPathComponent($0).path }
+        let systemMarkers = [
+            "/tmp/opl-gemini-companion/daemon.json",
+            "/Applications/Gemini.app",
+            "/Applications/Codex.app",
+            "/Applications/Claude.app",
+            "/Applications/Cursor.app",
+        ]
+        let markers = homeMarkers + systemMarkers
         if environment["OPL_FLEET_BRIDGE_ENABLE_HOST"] == "1"
             || markers.contains(where: { fileManager.fileExists(atPath: $0) }) {
             enabled.insert(.fleetHost)

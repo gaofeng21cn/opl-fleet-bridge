@@ -11,7 +11,7 @@ final class FleetBridgePreferencesTests: XCTestCase {
         }
     }
 
-    func testFirstRunEnablesFleetHostOnlyForExistingFleetOrExplicitOverride() throws {
+    func testFirstRunEnablesFleetHostForExistingFleetOrInstalledAIClients() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let environment = ["HOME": home.path]
         let fm = MarkerFileManager()
@@ -23,11 +23,26 @@ final class FleetBridgePreferencesTests: XCTestCase {
         let markers = [
             ".local/state/opl-flow/fleet",
             ".local/state/opl-fleet/host/daemon.json",
+            ".config/opl-flow/instance.json",
             "workspace/opl-instance-gaofeng/fleet/nodes.json",
-        ].map { home.appendingPathComponent($0).path } + ["/tmp/opl-gemini-companion/daemon.json"]
+            ".gemini",
+            ".codex",
+            ".claude",
+            ".claude.json",
+            ".cursor",
+        ].map { home.appendingPathComponent($0).path } + [
+            "/tmp/opl-gemini-companion/daemon.json",
+            "/Applications/Gemini.app",
+            "/Applications/Codex.app",
+            "/Applications/Claude.app",
+            "/Applications/Cursor.app",
+        ]
         for marker in markers {
             fm.marker = marker
             XCTAssertEqual(bus.readPreferences(environment: environment, fileManager: fm).enabledPlugins, all, marker)
+            XCTAssertEqual(bus.readPreferences(
+                environment: ["HOME": home.path, "OPL_FLEET_BRIDGE_ENABLE_HOST": "0"], fileManager: fm
+            ).enabledPlugins, base, marker)
         }
         fm.marker = nil
         XCTAssertEqual(bus.readPreferences(

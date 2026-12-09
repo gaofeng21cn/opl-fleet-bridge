@@ -42,14 +42,27 @@ function defaultModules() {
   const markers = [
     join(home, ".local", "state", "opl-flow", "fleet"),
     join(home, ".local", "state", "opl-fleet", "host", "daemon.json"),
+    join(home, ".config", "opl-flow", "instance.json"),
     join(home, "workspace", "opl-instance-gaofeng", "fleet", "nodes.json"),
   ];
-  if (!win) markers.push("/tmp/opl-gemini-companion/daemon.json");
+  if (!win) {
+    markers.push(
+      "/tmp/opl-gemini-companion/daemon.json",
+      join(home, ".gemini"),
+      join(home, ".codex"),
+      join(home, ".claude"),
+      join(home, ".claude.json"),
+      join(home, ".cursor"),
+    );
+  }
+  const hostEnabled = process.env.OPL_FLEET_BRIDGE_ENABLE_HOST === "0"
+    ? false
+    : (process.env.OPL_FLEET_BRIDGE_ENABLE_HOST === "1" || markers.some(path => existsSync(path)));
   return {
     "pulse-fuel": true,
     "fleet-link": true,
     gateway: true,
-    "fleet-host": process.env.OPL_FLEET_BRIDGE_ENABLE_HOST === "1" || markers.some(path => existsSync(path)),
+    "fleet-host": hostEnabled,
   };
 }
 

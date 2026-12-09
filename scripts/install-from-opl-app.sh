@@ -14,7 +14,7 @@ companion="$target/Contents/Resources/companion"
 
 switch_mcp_links() {
     local role link old new temporary
-    for role in agent-runner desktop fleet remote-compute; do
+    for role in agent-runner desktop fleet remote-compute host-exec; do
         link="$HOME/.local/bin/opl-$role-mcp"
         [[ -L "$link" ]] || continue
         old="$(/usr/bin/readlink "$link")"
