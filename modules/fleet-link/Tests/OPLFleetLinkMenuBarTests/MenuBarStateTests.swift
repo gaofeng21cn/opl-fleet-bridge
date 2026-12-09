@@ -386,5 +386,28 @@ final class MenuBarStateTests: XCTestCase {
         let legacyDecoded = try JSONDecoder().decode(HostConfigState.self, from: legacyJson)
         XCTAssertEqual(legacyDecoded.effectiveApprovalMode, "auto")
     }
+
+    func testHostStatusSnapshotDecodesOptionalDesktopSummary() throws {
+        let json = """
+        {
+          "running": true,
+          "dataDir": "/tmp/opl-link-desktop",
+          "remoteEnabled": true,
+          "relay": {"origin": "https://link.medopl.com", "status": "ready"},
+          "config": {"remoteEnabled": true, "enabledHarnesses": ["codex"], "relayOrigin": "https://link.medopl.com", "singleIconCooperation": true, "desktopAutoConfigure": true},
+          "account": {"signedIn": true, "credentialFilePresent": true, "oplCliAvailable": true},
+          "pairedDevices": 0,
+          "devices": [],
+          "harnesses": [],
+          "service": {"installed": false, "active": false},
+          "desktop": {"available": true, "deviceId": "113359853", "serverHost": "desk.medopl.com", "configApplied": true, "tomlApplied": true, "passwordApplied": false, "autoConfigured": true}
+        }
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(HostStatusSnapshot.self, from: json)
+        XCTAssertEqual(decoded.config.desktopAutoConfigure, true)
+        XCTAssertEqual(decoded.desktop?.deviceId, "113359853")
+        XCTAssertEqual(decoded.desktop?.configApplied, true)
+        XCTAssertEqual(decoded.desktop?.tomlApplied, true)
+    }
 }
 #endif

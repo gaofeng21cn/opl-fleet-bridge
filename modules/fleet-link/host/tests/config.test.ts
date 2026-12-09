@@ -10,6 +10,9 @@ test("Host config normalizes fields and accepts explicit overrides", async t => 
   assert.deepEqual(await loadHostConfig(directory), DEFAULT_HOST_CONFIG);
   assert.equal(DEFAULT_HOST_CONFIG.approvalMode, "auto");
   assert.equal(normalizeHostConfig({ approvalMode: "manual" }).approvalMode, "manual");
+  assert.equal(normalizeHostConfig({ desktopAutoConfigure: false, deskOrigin: "https://desk.example.test/" }).desktopAutoConfigure, false);
+  assert.equal(normalizeHostConfig({ deskOrigin: "https://desk.example.test/" }).deskOrigin, "https://desk.example.test");
+  assert.equal(normalizeHostConfig({ deskOrigin: "http://insecure.test" }).deskOrigin, DEFAULT_HOST_CONFIG.deskOrigin);
   assert.deepEqual(normalizeHostConfig({ schema: "future", remoteEnabled: false }), DEFAULT_HOST_CONFIG);
   const config = normalizeHostConfig({ remoteEnabled: "no", singleIconCooperation: false, relayOrigin: "http://example.test",
     enabledHarnesses: ["dsh", "unknown", "codex", "dsh", 1], accountEmail: "alice@example.test", password: "secret", token: "secret" });
