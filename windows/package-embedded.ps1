@@ -104,11 +104,15 @@ try {
 
     # 4. Pack Windows Embedded ZIP and manifest.json
     $ArchiveName = "OPL-Fleet-Bridge-Windows-Embedded.zip"
+    $ManifestName = "OPL-Fleet-Bridge-Windows-Embedded.manifest.json"
     $ArchivePath = Join-Path $DistDir $ArchiveName
-    $ManifestPath = Join-Path $DistDir "OPL-Fleet-Bridge-Windows-Embedded.manifest.json"
+    $ManifestPath = Join-Path $DistDir $ManifestName
     $ShaPath = "$ArchivePath.sha256"
+    $ManifestShaPath = "$ManifestPath.sha256"
     if (Test-Path $ArchivePath) { Remove-Item -Force $ArchivePath }
     if (Test-Path $ShaPath) { Remove-Item -Force $ShaPath }
+    if (Test-Path $ManifestPath) { Remove-Item -Force $ManifestPath }
+    if (Test-Path $ManifestShaPath) { Remove-Item -Force $ManifestShaPath }
     Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ArchivePath -CompressionLevel Optimal
 
     $ArchiveFile = Get-Item $ArchivePath
@@ -127,9 +131,12 @@ try {
     }
     $ManifestJson = ($ManifestObj | ConvertTo-Json -Depth 4) + "`n"
     [System.IO.File]::WriteAllText($ManifestPath, $ManifestJson, [System.Text.UTF8Encoding]::new($false))
+    $ManifestSha256 = (Get-FileHash -Algorithm SHA256 $ManifestPath).Hash.ToLowerInvariant()
+    [System.IO.File]::WriteAllText($ManifestShaPath, "$ManifestSha256  $ManifestName`n", [System.Text.Encoding]::ASCII)
 
     Write-Output "Archive: $ArchivePath ($([Math]::Round($ArchiveFile.Length / 1MB, 2)) MB)"
     Write-Output "Manifest: $ManifestPath"
+    Write-Output "Manifest SHA256: $ManifestShaPath"
 } finally {
     if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir -ErrorAction SilentlyContinue }
 }

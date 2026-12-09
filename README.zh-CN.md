@@ -47,7 +47,7 @@ macOS 的 Stats 风格插件管理中心可按需开关插件、查看运行健�
 
 ## 从独立伴侣升级
 
-舰桥继承 Fleet Agent、Fleet Link、Gateway Companion 和 Fleet Host。旧应用的 Sparkle 过渡包沿用各自的 Bundle ID 和更新签名密钥，通过原更新源交接。过渡包先安装通过校验的舰桥应用，再退役旧应用。舰桥安装脚本可将既有 Fleet Host MCP 软链和 LaunchAgent 路径指向内置伴侣。旧宿主或守护进程仍在提供服务时，舰桥会暂缓启动内置 Fleet Host 辅助进程。[旧版迁移器](scripts/legacy-sparkle-migrator/) · [舰桥安装脚本](scripts/install-from-opl-app.sh)
+舰桥继承 Fleet Agent、Fleet Link、Gateway Companion 和 Fleet Host。舰桥安装脚本可将既有 Fleet Host MCP 软链和 LaunchAgent 路径指向内置伴侣；旧宿主或守护进程仍在提供服务时，舰桥会暂缓启动内置 Fleet Host 辅助进程。[舰桥安装脚本](scripts/install-from-opl-app.sh)
 
 macOS 原位继承已有状态，手机免重新扫码，网关免重新登录。以下路径同时保留已有客户端的调用入口。
 
