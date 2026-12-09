@@ -31,6 +31,9 @@ struct MenuBarPanelView: View {
             harnessesSection
 
             Divider()
+            desktopSection
+
+            Divider()
             pairingAndDevicesSection
 
             Divider()
@@ -351,6 +354,44 @@ struct MenuBarPanelView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+        }
+        .padding(OPLMenuBarStyle.sectionPadding)
+    }
+
+    private var desktopSection: some View {
+        let desktop = store.status?.desktop
+        let isReady = (desktop?.available == true) && (desktop?.configApplied == true)
+        let subtitle: String = if store.status == nil {
+            "连接后台后可自动托管本机 RustDesk"
+        } else if isReady {
+            [
+                desktop?.deviceId.map { "ID \($0)" },
+                desktop?.serverHost,
+            ].compactMap { $0 }.joined(separator: " · ")
+        } else if desktop?.available == true {
+            "已检测到 RustDesk，点击一键接入自建服务"
+        } else {
+            "未安装，点击自动安装并接入自建服务"
+        }
+
+        return HStack(spacing: 8) {
+            Image(systemName: "desktopcomputer")
+                .foregroundStyle(isReady ? MacLinkTheme.accent : .secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("RustDesk 远程桌面")
+                    .font(.subheadline.weight(.semibold))
+                Text(subtitle.isEmpty ? "自动托管服务已就绪" : subtitle)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button(isReady ? "重新同步" : "一键配置") {
+                store.configureDesktop(installIfMissing: true)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(store.isMutating || store.status == nil)
         }
         .padding(OPLMenuBarStyle.sectionPadding)
     }

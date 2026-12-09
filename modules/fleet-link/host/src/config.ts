@@ -5,6 +5,7 @@ import { fields } from "./types.js";
 
 const SCHEMA = "opl_link_host_config.v1";
 const FILE = "config.json";
+export const DEFAULT_DESK_ORIGIN = "https://desk.medopl.com";
 export const HOST_HARNESS_IDS = ["codex", "antigravity-cli", "antigravity-desktop", "dsh"] as const;
 export const OPTIONAL_HARNESS_IDS = ["claude", "opencode", "cursor", "copilot", "kimi", "qwen", "gemini"] as const;
 export const SUPPORTED_HARNESS_IDS = [...HOST_HARNESS_IDS, ...OPTIONAL_HARNESS_IDS] as const;
@@ -14,6 +15,8 @@ export interface HostConfig {
   remoteEnabled: boolean;
   enabledHarnesses: string[];
   relayOrigin: string;
+  deskOrigin: string;
+  desktopAutoConfigure: boolean;
   singleIconCooperation: boolean;
   approvalMode: "auto" | "manual";
   accountEmail?: string;
@@ -24,6 +27,8 @@ export const DEFAULT_HOST_CONFIG = Object.freeze({
   remoteEnabled: true,
   enabledHarnesses: Object.freeze([...HOST_HARNESS_IDS]),
   relayOrigin: LINK_SERVICE_ORIGIN,
+  deskOrigin: DEFAULT_DESK_ORIGIN,
+  desktopAutoConfigure: true,
   singleIconCooperation: true,
   approvalMode: "auto" as const,
 });
@@ -41,6 +46,10 @@ export function normalizeHostConfig(raw: unknown): HostConfig {
   if (typeof value.relayOrigin === "string") {
     try { origin = relayOrigin(value.relayOrigin); } catch { /* Use the default origin. */ }
   }
+  let deskOriginValue = DEFAULT_HOST_CONFIG.deskOrigin as string;
+  if (typeof value.deskOrigin === "string") {
+    try { deskOriginValue = relayOrigin(value.deskOrigin); } catch { /* Use the default desk origin. */ }
+  }
   const accountEmail = maskedEmail(value.accountEmail);
   const approvalMode = value.approvalMode === "manual" || value.approvalMode === "auto" ? value.approvalMode : DEFAULT_HOST_CONFIG.approvalMode;
   const configuredIds = value.enabledHarnesses;
@@ -48,7 +57,8 @@ export function normalizeHostConfig(raw: unknown): HostConfig {
     ? [...new Set(configuredIds.filter(id => (SUPPORTED_HARNESS_IDS as readonly unknown[]).includes(id)))] as string[]
     : [...DEFAULT_HOST_CONFIG.enabledHarnesses];
   return {
-    schema: SCHEMA, relayOrigin: origin, enabledHarnesses,
+    schema: SCHEMA, relayOrigin: origin, deskOrigin: deskOriginValue, enabledHarnesses,
+    desktopAutoConfigure: typeof value.desktopAutoConfigure === "boolean" ? value.desktopAutoConfigure : DEFAULT_HOST_CONFIG.desktopAutoConfigure,
     remoteEnabled: typeof value.remoteEnabled === "boolean" ? value.remoteEnabled : DEFAULT_HOST_CONFIG.remoteEnabled,
     singleIconCooperation: typeof value.singleIconCooperation === "boolean" ? value.singleIconCooperation : DEFAULT_HOST_CONFIG.singleIconCooperation,
     approvalMode,

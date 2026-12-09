@@ -1,20 +1,23 @@
 import { execFile as execFileCallback } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { dirname, join, posix as posixPath } from "node:path";
 import { promisify } from "node:util";
 import { findBinary, privateDirectory, readPrivateJson, writePrivateJson } from "./runtime.js";
-import { LinkError, isRecord, required } from "./types.js";
+import { LinkError, fields, isRecord, required } from "./types.js";
 
 const execFile = promisify(execFileCallback);
 
 export const DESKTOP_STATE_SCHEMA = "opl_link_desktop.v1";
 export const DESKTOP_STATE_FILE = "desktop.json";
-export const DEFAULT_DESK_URL = "https://desk.medopl.com";
+export const DEFAULT_DESK_ORIGIN = "https://desk.medopl.com";
+export const DEFAULT_DESK_URL = DEFAULT_DESK_ORIGIN;
 
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{6,32}$/;
 const PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+const ADMIN_REFUSAL_RE = /administrative privileges required|requires elevation|permission denied|access is denied/i;
 
 export interface DesktopConfigState {
   schema: typeof DESKTOP_STATE_SCHEMA;
@@ -27,6 +30,12 @@ export interface DesktopConfigState {
   deskUrl: string;
   deviceId?: string;
   password?: string;
+  cliApplied?: boolean;
+  tomlApplied?: boolean;
+  passwordApplied?: boolean;
+  configApplied?: boolean;
+  autoConfigured?: boolean;
+  rustdeskConfigPath?: string;
   updatedAt: string;
 }
 
@@ -43,15 +52,24 @@ export interface DesktopInfo {
   configString?: string;
   hasManagedPassword: boolean;
   password?: string;
+  configApplied: boolean;
+  tomlApplied: boolean;
+  passwordApplied: boolean;
+  autoConfigured: boolean;
+  rustdeskConfigPath?: string;
   reason?: string;
 }
 
 export interface ConfigureRustDeskResult {
   configured: true;
+  alreadyConfigured?: boolean;
+  installed?: boolean;
   protocol: "rustdesk";
   binaryFound: boolean;
   cliApplied: boolean;
+  tomlApplied: boolean;
   passwordApplied: boolean;
+  configApplied: boolean;
   hasManagedPassword: boolean;
   deviceId?: string;
   serverHost: string;
@@ -60,7 +78,26 @@ export interface ConfigureRustDeskResult {
   deskUrl: string;
   configString: string;
   stateFile: string;
+  rustdeskConfigPath?: string;
   warnings: string[];
+}
+
+export interface DiscoveredPublicDeskConfig {
+  host: string;
+  relayHost: string;
+  apiServer: string;
+  key: string;
+  encodedConfig: string;
+  deskUrl: string;
+}
+
+export interface ParsedRustDesk2Config {
+  rendezvousServer?: string;
+  customRendezvousServer?: string;
+  relayServer?: string;
+  apiServer?: string;
+  key?: string;
+  verificationMethod?: string;
 }
 
 function cleanString(value: unknown): string | undefined {
@@ -91,17 +128,228 @@ function generateSafePassword(length = 16): string {
   return out;
 }
 
-function tomlConfigPaths(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, home?: string): string[] {
-  const resolvedHome = home ?? (env.HOME?.trim() || homedir());
+function sanitizeTomlSingleQuoted(value: string): string {
+  return value.replace(/['\r\n\0]/g, "");
+}
+
+function stripTomlQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if ((trimmed.startsWith("'") && trimmed.endsWith("'")) || (trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function windowsPathToWsl(rawPath: string): string | undefined {
+  const normalized = rawPath.trim().replace(/\\/g, "/");
+  const match = /^([a-zA-Z]):\/(.*)$/.exec(normalized);
+  if (match) return posixPath.join("/mnt", match[1].toLowerCase(), match[2]);
+  if (normalized.startsWith("/")) return normalized;
+  return undefined;
+}
+
+export function isWsl(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (platform !== "linux") return false;
+  if (cleanString(env.WSL_DISTRO_NAME) || cleanString(env.WSL_INTEROP)) return true;
+  if (env.OPL_DISABLE_WSL_PROBE === "1") return false;
+  try {
+    return existsSync("/proc/sys/fs/binfmt_misc/WSLInterop");
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveRustDeskConfigDir(options: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+} = {}): Promise<string> {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const resolvedHome = options.home ?? (cleanString(env.HOME) || homedir());
+
   if (platform === "darwin") {
-    return [join(resolvedHome, "Library", "Preferences", "com.carriez.RustDesk", "RustDesk.toml")];
+    return join(resolvedHome, "Library", "Preferences", "com.carriez.RustDesk");
   }
   if (platform === "win32") {
-    const appData = env.APPDATA?.trim() || join(resolvedHome, "AppData", "Roaming");
-    return [join(appData, "RustDesk", "config", "RustDesk.toml")];
+    const appData = cleanString(env.APPDATA) ?? join(resolvedHome, "AppData", "Roaming");
+    return join(appData, "RustDesk", "config");
   }
-  const configHome = env.XDG_CONFIG_HOME?.trim() || join(resolvedHome, ".config");
-  return [join(configHome, "rustdesk", "RustDesk.toml")];
+  if (isWsl(platform, env)) {
+    const overrideAppData = cleanString(env.OPL_WINDOWS_APPDATA);
+    const convertedOverride = overrideAppData ? windowsPathToWsl(overrideAppData) : undefined;
+    if (convertedOverride) {
+      return posixPath.join(convertedOverride, "RustDesk", "config");
+    }
+    try {
+      const { stdout } = await execFile("cmd.exe", ["/c", "echo", "%APPDATA%"], { timeout: 3000, windowsHide: true, env });
+      const rawAppData = cleanString(stdout.split(/\r?\n/)[0]);
+      if (rawAppData && !rawAppData.includes("%APPDATA%")) {
+        const wslAppData = windowsPathToWsl(rawAppData);
+        if (wslAppData && existsSync(posixPath.dirname(wslAppData))) {
+          return posixPath.join(wslAppData, "RustDesk", "config");
+        }
+      }
+    } catch {
+      // Fall back to Linux XDG config path if cmd.exe is unavailable in WSL.
+    }
+  }
+  const configHome = cleanString(env.XDG_CONFIG_HOME) ?? join(resolvedHome, ".config");
+  return join(configHome, "rustdesk");
+}
+
+async function resolveTomlPaths(options: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+} = {}): Promise<{ primaryToml: string; networkToml: string; configDir: string }> {
+  const configDir = await resolveRustDeskConfigDir(options);
+  return {
+    configDir,
+    primaryToml: join(configDir, "RustDesk.toml"),
+    networkToml: join(configDir, "RustDesk2.toml"),
+  };
+}
+
+/** Parse key fields from RustDesk2.toml fail-open without touching secrets. */
+export async function readRustDesk2Config(filePath: string): Promise<ParsedRustDesk2Config | undefined> {
+  let content: string;
+  try {
+    content = await readFile(filePath, "utf8");
+  } catch {
+    return undefined;
+  }
+  const result: ParsedRustDesk2Config = {};
+  let section = "";
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const secMatch = /^\[([^\]]+)\]$/.exec(trimmed);
+    if (secMatch) {
+      section = secMatch[1].trim().toLowerCase();
+      continue;
+    }
+    const kv = /^([A-Za-z0-9_-]+)\s*=\s*(.+)$/.exec(trimmed);
+    if (!kv) continue;
+    const key = kv[1];
+    const value = stripTomlQuotes(kv[2]);
+    if (!section && key === "rendezvous_server") {
+      result.rendezvousServer = value;
+    } else if (section === "options") {
+      if (key === "custom-rendezvous-server") result.customRendezvousServer = value;
+      else if (key === "relay-server") result.relayServer = value;
+      else if (key === "api-server") result.apiServer = value;
+      else if (key === "key") result.key = value;
+      else if (key === "verification-method") result.verificationMethod = value;
+    }
+  }
+  return result;
+}
+
+/** Atomically upsert managed server/API/key fields in RustDesk2.toml while preserving unrelated keys & sections. */
+export async function writeRustDesk2Config(
+  filePath: string,
+  {
+    serverHost,
+    relayHost,
+    apiServer,
+    key,
+    verificationMethod = "use-both-passwords",
+  }: {
+    serverHost: string;
+    relayHost: string;
+    apiServer: string;
+    key: string;
+    verificationMethod?: string;
+  },
+): Promise<void> {
+  const existing = await readFile(filePath, "utf8").catch(() => "");
+  const cleanHost = sanitizeTomlSingleQuoted(serverHost.trim());
+  const cleanRelay = sanitizeTomlSingleQuoted((relayHost || serverHost).trim());
+  const cleanApi = sanitizeTomlSingleQuoted(apiServer.trim());
+  const cleanKey = sanitizeTomlSingleQuoted(key.trim());
+  const cleanVerif = sanitizeTomlSingleQuoted(verificationMethod.trim() || "use-both-passwords");
+
+  const lines = existing ? existing.replace(/\r\n/g, "\n").split("\n") : [];
+  while (lines.length > 0 && lines.at(-1) === "") lines.pop();
+
+  const firstSectionIdx = lines.findIndex(line => /^\[[^\]]+\]\s*$/.test(line.trim()));
+  const topLines = firstSectionIdx === -1 ? [...lines] : lines.slice(0, firstSectionIdx);
+  const restLines = firstSectionIdx === -1 ? [] : lines.slice(firstSectionIdx);
+
+  let foundRendezvous = false;
+  let hasNatType = false;
+  let hasSerial = false;
+  const nextTopLines = topLines.map(line => {
+    const trimmed = line.trim();
+    const kv = /^([A-Za-z0-9_-]+)\s*=/.exec(trimmed);
+    if (!kv) return line;
+    if (kv[1] === "rendezvous_server") {
+      foundRendezvous = true;
+      return `rendezvous_server = '${cleanHost}:21116'`;
+    }
+    if (kv[1] === "nat_type") hasNatType = true;
+    if (kv[1] === "serial") hasSerial = true;
+    return line;
+  });
+  if (!foundRendezvous) nextTopLines.unshift(`rendezvous_server = '${cleanHost}:21116'`);
+  if (!hasNatType) nextTopLines.push("nat_type = 1");
+  if (!hasSerial) nextTopLines.push("serial = 0");
+
+  const managedOptions: Array<[string, string]> = [
+    ["custom-rendezvous-server", `'${cleanHost}'`],
+    ["relay-server", `'${cleanRelay}'`],
+    ["api-server", `'${cleanApi}'`],
+    ["key", `'${cleanKey}'`],
+    ["verification-method", `'${cleanVerif}'`],
+  ];
+  const managedMap = new Map(managedOptions);
+
+  const optionsStart = restLines.findIndex(line => line.trim().toLowerCase() === "[options]");
+  let nextRestLines: string[];
+  if (optionsStart === -1) {
+    nextRestLines = [
+      ...restLines,
+      ...(restLines.length > 0 ? [""] : []),
+      "[options]",
+      ...managedOptions.map(([k, v]) => `${k} = ${v}`),
+    ];
+  } else {
+    let optionsEnd = restLines.findIndex((line, idx) => idx > optionsStart && /^\[[^\]]+\]\s*$/.test(line.trim()));
+    if (optionsEnd === -1) optionsEnd = restLines.length;
+    const seen = new Set<string>();
+    const before = restLines.slice(0, optionsStart + 1);
+    const body = restLines.slice(optionsStart + 1, optionsEnd).map(line => {
+      const kv = /^([A-Za-z0-9_-]+)\s*=/.exec(line.trim());
+      if (kv && managedMap.has(kv[1])) {
+        seen.add(kv[1]);
+        return `${kv[1]} = ${managedMap.get(kv[1])}`;
+      }
+      return line;
+    });
+    while (body.length > 0 && body.at(-1) === "") body.pop();
+    for (const [k, v] of managedOptions) {
+      if (!seen.has(k)) body.push(`${k} = ${v}`);
+    }
+    const after = restLines.slice(optionsEnd);
+    nextRestLines = [...before, ...body, ...(after.length > 0 ? ["", ...after] : [])];
+  }
+
+  const output = [...nextTopLines, "", ...nextRestLines].join("\n") + "\n";
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  const tempPath = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    const file = await open(tempPath, "wx", 0o600);
+    try {
+      await file.writeFile(output, "utf8");
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await rename(tempPath, filePath);
+  } finally {
+    await rm(tempPath, { force: true });
+  }
 }
 
 /** Encode RustDesk server config JSON into reversed unpadded base64 format. */
@@ -130,7 +378,7 @@ export function encodeRustDeskConfig({
   return Array.from(b64).reverse().join("");
 }
 
-/** Locate RustDesk desktop binary across macOS, Windows, and Linux PATH. */
+/** Locate RustDesk desktop binary across macOS, Windows, WSL, and Linux PATH. */
 export async function findRustDeskBinary(options: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
@@ -138,23 +386,46 @@ export async function findRustDeskBinary(options: {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const explicit = cleanString(env.OPL_RUSTDESK_BIN);
-  if (explicit) {
-    const found = await findBinary(explicit, env);
-    if (found) return found;
-  }
+  if (explicit) return findBinary(explicit, env);
   if (platform === "darwin") {
     const macBinary = await findBinary("/Applications/RustDesk.app/Contents/MacOS/RustDesk", env);
     if (macBinary) return macBinary;
   } else if (platform === "win32") {
     const winBinary = await findBinary("C:\\Program Files\\RustDesk\\rustdesk.exe", env);
     if (winBinary) return winBinary;
+  } else if (isWsl(platform, env)) {
+    const wslWinBin = "/mnt/c/Program Files/RustDesk/rustdesk.exe";
+    try {
+      if ((await stat(wslWinBin)).isFile()) return wslWinBin;
+    } catch { /* Fall through to native PATH lookup. */ }
   }
   return findBinary("rustdesk", env);
 }
 
+async function runRustDeskCli(
+  binary: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ ok: boolean; requiresAdmin: boolean; stdout: string; code?: string }> {
+  try {
+    const { stdout, stderr } = await execFile(binary, args, { timeout: 8000, windowsHide: true, env });
+    const combined = `${stdout ?? ""}\n${stderr ?? ""}`;
+    if (ADMIN_REFUSAL_RE.test(combined)) {
+      return { ok: false, requiresAdmin: true, stdout: stdout ?? "", code: "EACCES" };
+    }
+    return { ok: true, requiresAdmin: false, stdout: stdout ?? "" };
+  } catch (error) {
+    const errRec = isRecord(error) ? error : {};
+    const combined = `${typeof errRec.stdout === "string" ? errRec.stdout : ""}\n${typeof errRec.stderr === "string" ? errRec.stderr : ""}`;
+    const requiresAdmin = ADMIN_REFUSAL_RE.test(combined);
+    const code = typeof errRec.code === "string" || typeof errRec.code === "number" ? String(errRec.code) : "unknown";
+    return { ok: false, requiresAdmin, stdout: "", code };
+  }
+}
+
 async function readRustDeskDeviceId(
   binary: string | undefined,
-  options: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; home?: string } = {},
+  options: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; home?: string; primaryToml?: string } = {},
 ): Promise<string | undefined> {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
@@ -167,14 +438,13 @@ async function readRustDeskDeviceId(
       // Fall back to RustDesk.toml when CLI invocation fails or daemon is not initialized yet.
     }
   }
-  for (const configPath of tomlConfigPaths(platform, env, options.home)) {
-    try {
-      const content = await readFile(configPath, "utf8");
-      const match = /(?:^|\r?\n)\s*id\s*=\s*['"]([A-Za-z0-9_-]{6,32})['"]/.exec(content);
-      if (match?.[1]) return match[1];
-    } catch {
-      // Fail-open when RustDesk.toml does not exist yet.
-    }
+  const tomlPath = options.primaryToml ?? (await resolveTomlPaths({ platform, env, home: options.home })).primaryToml;
+  try {
+    const content = await readFile(tomlPath, "utf8");
+    const match = /(?:^|\r?\n)\s*id\s*=\s*['"]([A-Za-z0-9_-]{6,32})['"]/.exec(content);
+    if (match?.[1]) return match[1];
+  } catch {
+    // Fail-open when RustDesk.toml does not exist yet.
   }
   return undefined;
 }
@@ -187,6 +457,97 @@ async function readStoredDesktopState(dataDir: string): Promise<Partial<DesktopC
     // Fail-open when desktop.json is missing or invalid; fresh configuration will rewrite it.
   }
   return undefined;
+}
+
+/** Fetch public unauthenticated server/relay/API/key configuration from OPL Desk. */
+export async function fetchDeskPublicConfig(
+  deskOrigin = DEFAULT_DESK_ORIGIN,
+  fetchImplementation: typeof fetch = fetch,
+): Promise<DiscoveredPublicDeskConfig> {
+  let parsed: URL;
+  try {
+    parsed = new URL(deskOrigin);
+  } catch {
+    throw new LinkError("invalid_desk_origin", "Desk origin must be a valid HTTPS URL");
+  }
+  const isLoopback = parsed.protocol === "http:" && ["127.0.0.1", "localhost"].includes(parsed.hostname);
+  if (parsed.protocol !== "https:" && !isLoopback) {
+    throw new LinkError("invalid_desk_origin", "Desk origin must use HTTPS");
+  }
+  const endpoint = new URL("/api/rustdesk/public-config", parsed.origin).href;
+  let response: Response;
+  try {
+    response = await fetchImplementation(endpoint, {
+      method: "GET",
+      redirect: "error",
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(8_000),
+    });
+  } catch {
+    throw new LinkError("desk_public_config_unreachable", "Failed to reach OPL Desk public config endpoint", 503);
+  }
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new LinkError("desk_public_config_unavailable", `OPL Desk public config returned HTTP ${response.status}`, 503);
+  }
+  const data = fields(await response.json().catch(() => undefined));
+  const host = cleanString(data.host);
+  const key = cleanString(data.key);
+  if (data.ok !== true || data.configured !== true || !host || !key) {
+    throw new LinkError("desk_public_config_unconfigured", "OPL Desk RustDesk server is not configured", 503);
+  }
+  const relayHost = cleanString(data.relay) ?? host;
+  const apiServer = cleanString(data.api_server) ?? parsed.origin;
+  const encodedConfig = cleanString(data.encoded_config) ?? encodeRustDeskConfig({ host, relayHost, apiServer, key });
+  const deskUrl = parsed.origin;
+  return { host, relayHost, apiServer, key, encodedConfig, deskUrl };
+}
+
+/** Attempt non-interactive RustDesk installation via Homebrew (macOS) or winget (Windows/WSL). */
+export async function installRustDeskBinary(options: {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+} = {}): Promise<{ installed: boolean; warning?: string }> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+
+  if (platform === "darwin") {
+    const brew = await findBinary("brew", env)
+      ?? await findBinary("/opt/homebrew/bin/brew", env)
+      ?? await findBinary("/usr/local/bin/brew", env);
+    if (!brew) {
+      return { installed: false, warning: "Homebrew is unavailable; install RustDesk manually from https://rustdesk.com" };
+    }
+    try {
+      await execFile(brew, ["install", "--cask", "rustdesk"], {
+        timeout: 180_000,
+        env: { ...env, HOMEBREW_NO_AUTO_UPDATE: "1" },
+      });
+      return { installed: true };
+    } catch {
+      return { installed: false, warning: "Homebrew could not install RustDesk automatically" };
+    }
+  }
+
+  if (platform === "win32" || isWsl(platform, env)) {
+    const wingetName = platform === "win32" ? "winget" : "winget.exe";
+    const winget = await findBinary(wingetName, env);
+    if (!winget) {
+      return { installed: false, warning: "winget is unavailable; install RustDesk manually from https://rustdesk.com" };
+    }
+    try {
+      await execFile(
+        winget,
+        ["install", "--id", "RustDesk.RustDesk", "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements"],
+        { timeout: 180_000, windowsHide: true, env },
+      );
+      return { installed: true };
+    } catch {
+      return { installed: false, warning: "winget could not install RustDesk automatically" };
+    }
+  }
+
+  return { installed: false, warning: "Automatic RustDesk installation is unavailable on this Linux distribution" };
 }
 
 /** Read host RustDesk desktop info fail-open for Noise RPC and local CLI status. */
@@ -207,19 +568,32 @@ export async function readDesktopInfo({
   binaryOverride?: string | null;
   home?: string;
 }): Promise<DesktopInfo> {
-  const stored = await readStoredDesktopState(dataDir);
-  const binary = binaryOverride !== undefined ? cleanString(binaryOverride) : await findRustDeskBinary({ env, platform });
-  const liveId = await readRustDeskDeviceId(binary, { env, platform, home });
+  const [stored, paths, binary] = await Promise.all([
+    readStoredDesktopState(dataDir),
+    resolveTomlPaths({ platform, env, home }),
+    binaryOverride !== undefined ? Promise.resolve(cleanString(binaryOverride)) : findRustDeskBinary({ env, platform }),
+  ]);
+  const [liveId, liveToml] = await Promise.all([
+    readRustDeskDeviceId(binary, { env, platform, home, primaryToml: paths.primaryToml }),
+    readRustDesk2Config(paths.networkToml),
+  ]);
   const deviceId = liveId ?? normalizeDeviceId(stored?.deviceId);
   const available = Boolean(binary || deviceId);
 
-  const serverHost = cleanString(stored?.serverHost);
-  const relayHost = cleanString(stored?.relayHost);
-  const apiServer = cleanString(stored?.apiServer);
-  const key = cleanString(stored?.key);
+  const serverHost = cleanString(liveToml?.customRendezvousServer) ?? cleanString(stored?.serverHost);
+  const relayHost = cleanString(liveToml?.relayServer) ?? cleanString(stored?.relayHost);
+  const apiServer = cleanString(liveToml?.apiServer) ?? cleanString(stored?.apiServer);
+  const key = cleanString(liveToml?.key) ?? cleanString(stored?.key);
   const deskUrl = cleanString(stored?.deskUrl) ?? DEFAULT_DESK_URL;
-  const configString = cleanString(stored?.configString)
-    ?? (serverHost && key ? encodeRustDeskConfig({ host: serverHost, relayHost, apiServer, key }) : undefined);
+  const configString = serverHost && key
+    ? encodeRustDeskConfig({ host: serverHost, relayHost, apiServer, key })
+    : cleanString(stored?.configString);
+
+  const tomlApplied = Boolean(liveToml?.customRendezvousServer && liveToml?.key);
+  const cliApplied = stored?.cliApplied === true;
+  const passwordApplied = stored?.passwordApplied === true;
+  const configApplied = tomlApplied || cliApplied || stored?.configApplied === true;
+  const autoConfigured = stored?.autoConfigured === true;
 
   const storedPassword = typeof stored?.password === "string" && stored.password.length > 0 ? stored.password : undefined;
   const hasManagedPassword = Boolean(storedPassword);
@@ -237,11 +611,16 @@ export async function readDesktopInfo({
     ...(configString ? { configString } : {}),
     hasManagedPassword,
     ...(includeSecret && storedPassword ? { password: storedPassword } : {}),
+    configApplied,
+    tomlApplied,
+    passwordApplied,
+    autoConfigured,
+    ...(tomlApplied || stored?.rustdeskConfigPath ? { rustdeskConfigPath: paths.networkToml } : {}),
     ...(!available ? { reason: "RustDesk is not installed on this host" } : {}),
   };
 }
 
-/** Configure local RustDesk server/password settings and persist private desktop state (0600). */
+/** Configure local RustDesk via RustDesk2.toml + honest CLI verification and persist private state (0600). */
 export async function configureRustDesk({
   dataDir,
   host: hostInput,
@@ -250,6 +629,8 @@ export async function configureRustDesk({
   key: keyInput,
   password: passwordInput,
   generatePassword = false,
+  autoConfigured = false,
+  installed = false,
   env = process.env,
   platform = process.platform,
   binaryOverride,
@@ -262,6 +643,8 @@ export async function configureRustDesk({
   key: string;
   password?: string;
   generatePassword?: boolean;
+  autoConfigured?: boolean;
+  installed?: boolean;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   binaryOverride?: string | null;
@@ -296,39 +679,54 @@ export async function configureRustDesk({
   const finalPassword = requestedPassword ?? existingPassword;
   const configString = encodeRustDeskConfig({ host: serverHost, relayHost, apiServer, key });
 
+  const paths = await resolveTomlPaths({ platform, env, home });
   const binary = binaryOverride !== undefined ? cleanString(binaryOverride) : await findRustDeskBinary({ env, platform });
   const warnings: string[] = [];
+  let tomlApplied = false;
   let cliApplied = false;
-  let passwordApplied = false;
+  let passwordApplied = stored?.passwordApplied === true && !requestedPassword;
+
+  try {
+    await writeRustDesk2Config(paths.networkToml, { serverHost, relayHost, apiServer, key });
+    tomlApplied = true;
+  } catch {
+    warnings.push("Failed to write user RustDesk2.toml configuration file");
+  }
 
   if (!binary) {
     warnings.push("RustDesk binary not found; saved OPL Link desktop configuration only");
   } else {
-    try {
-      await execFile(binary, ["--config", configString], { timeout: 8000, windowsHide: true, env });
-      cliApplied = true;
-    } catch (error) {
-      const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "unknown";
-      warnings.push(`Failed to apply RustDesk server config via CLI (code: ${code})`);
+    const cfgRes = await runRustDeskCli(binary, ["--config", configString], env);
+    cliApplied = cfgRes.ok;
+    if (!cfgRes.ok && !tomlApplied) {
+      warnings.push(
+        cfgRes.requiresAdmin
+          ? "RustDesk CLI requires administrator privileges and RustDesk2.toml could not be written"
+          : `Failed to apply RustDesk server config via CLI (code: ${cfgRes.code ?? "unknown"})`,
+      );
     }
+
     if (requestedPassword) {
-      try {
-        await execFile(binary, ["--password", requestedPassword], { timeout: 8000, windowsHide: true, env });
-        passwordApplied = true;
-      } catch (error) {
+      const pwdRes = await runRustDeskCli(binary, ["--password", requestedPassword], env);
+      passwordApplied = pwdRes.ok;
+      if (!pwdRes.ok) {
         // Never include command args or error message text that might echo the password.
-        const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "unknown";
-        warnings.push(`Failed to apply RustDesk password via CLI (code: ${code})`);
+        warnings.push(
+          pwdRes.requiresAdmin
+            ? "RustDesk CLI requires administrator privileges to apply permanent password; server config is active via RustDesk2.toml, set/confirm permanent password in RustDesk Settings -> Security or login with OPL Cloud"
+            : `Failed to apply RustDesk password via CLI (code: ${pwdRes.code ?? "unknown"})`,
+        );
       }
     }
   }
 
-  const liveId = await readRustDeskDeviceId(binary, { env, platform, home });
+  const liveId = await readRustDeskDeviceId(binary, { env, platform, home, primaryToml: paths.primaryToml });
   const deviceId = liveId ?? normalizeDeviceId(stored?.deviceId);
   if (binary && !deviceId) {
     warnings.push("RustDesk device ID is not available yet; open RustDesk once to initialize its local ID");
   }
 
+  const configApplied = tomlApplied || cliApplied;
   const stateFile = join(dataDir, DESKTOP_STATE_FILE);
   const nextState: DesktopConfigState = {
     schema: DESKTOP_STATE_SCHEMA,
@@ -341,6 +739,12 @@ export async function configureRustDesk({
     deskUrl: DEFAULT_DESK_URL,
     ...(deviceId ? { deviceId } : {}),
     ...(finalPassword ? { password: finalPassword } : {}),
+    cliApplied,
+    tomlApplied,
+    passwordApplied,
+    configApplied,
+    autoConfigured,
+    ...(tomlApplied ? { rustdeskConfigPath: paths.networkToml } : {}),
     updatedAt: new Date().toISOString(),
   };
 
@@ -349,10 +753,13 @@ export async function configureRustDesk({
 
   return {
     configured: true,
+    ...(installed ? { installed: true } : {}),
     protocol: "rustdesk",
     binaryFound: Boolean(binary),
     cliApplied,
+    tomlApplied,
     passwordApplied,
+    configApplied,
     hasManagedPassword: Boolean(finalPassword),
     ...(deviceId ? { deviceId } : {}),
     serverHost,
@@ -361,6 +768,116 @@ export async function configureRustDesk({
     deskUrl: DEFAULT_DESK_URL,
     configString,
     stateFile,
+    ...(tomlApplied ? { rustdeskConfigPath: paths.networkToml } : {}),
     warnings,
   };
+}
+
+/** Zero-arg turnkey auto-configuration: discover OPL Desk public config, install if requested, and sync idempotently. */
+export async function autoConfigureRustDesk({
+  dataDir,
+  deskOrigin = DEFAULT_DESK_ORIGIN,
+  installIfMissing = false,
+  rotatePassword = false,
+  env = process.env,
+  platform = process.platform,
+  home,
+  binaryOverride,
+  fetchImplementation = fetch,
+  installImplementation,
+}: {
+  dataDir: string;
+  deskOrigin?: string;
+  installIfMissing?: boolean;
+  rotatePassword?: boolean;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  home?: string;
+  binaryOverride?: string | null;
+  fetchImplementation?: typeof fetch;
+  installImplementation?: (options: { env: NodeJS.ProcessEnv; platform: NodeJS.Platform }) => Promise<{ installed: boolean; warning?: string }>;
+}): Promise<ConfigureRustDeskResult> {
+  const discovered = await fetchDeskPublicConfig(deskOrigin, fetchImplementation);
+  const paths = await resolveTomlPaths({ platform, env, home });
+
+  let binary = binaryOverride !== undefined ? cleanString(binaryOverride) : await findRustDeskBinary({ env, platform });
+  let installed = false;
+  const preWarnings: string[] = [];
+
+  if (!binary && installIfMissing) {
+    const installer = installImplementation ?? (opts => installRustDeskBinary(opts));
+    const outcome = await installer({ env, platform });
+    installed = outcome.installed;
+    if (outcome.warning) preWarnings.push(outcome.warning);
+    if (binaryOverride === undefined) {
+      binary = await findRustDeskBinary({ env, platform });
+    }
+  }
+
+  const [stored, liveToml, liveId] = await Promise.all([
+    readStoredDesktopState(dataDir),
+    readRustDesk2Config(paths.networkToml),
+    readRustDeskDeviceId(binary, { env, platform, home, primaryToml: paths.primaryToml }),
+  ]);
+
+  const tomlMatches = Boolean(
+    liveToml
+    && liveToml.customRendezvousServer === discovered.host
+    && liveToml.relayServer === discovered.relayHost
+    && liveToml.apiServer === discovered.apiServer
+    && liveToml.key === discovered.key,
+  );
+  const hasStoredPassword = typeof stored?.password === "string" && stored.password.length >= 6;
+  const deviceId = liveId ?? normalizeDeviceId(stored?.deviceId);
+
+  if (
+    binary
+    && deviceId
+    && tomlMatches
+    && stored?.configString === discovered.encodedConfig
+    && hasStoredPassword
+    && !rotatePassword
+  ) {
+    return {
+      configured: true,
+      alreadyConfigured: true,
+      installed: false,
+      protocol: "rustdesk",
+      binaryFound: true,
+      cliApplied: stored?.cliApplied === true,
+      tomlApplied: true,
+      passwordApplied: stored?.passwordApplied === true,
+      configApplied: true,
+      hasManagedPassword: true,
+      deviceId,
+      serverHost: discovered.host,
+      relayHost: discovered.relayHost,
+      apiServer: discovered.apiServer,
+      deskUrl: DEFAULT_DESK_URL,
+      configString: discovered.encodedConfig,
+      stateFile: join(dataDir, DESKTOP_STATE_FILE),
+      rustdeskConfigPath: paths.networkToml,
+      warnings: preWarnings,
+    };
+  }
+
+  const result = await configureRustDesk({
+    dataDir,
+    host: discovered.host,
+    relayHost: discovered.relayHost,
+    apiServer: discovered.apiServer,
+    key: discovered.key,
+    generatePassword: rotatePassword || !hasStoredPassword,
+    autoConfigured: true,
+    installed,
+    env,
+    platform,
+    binaryOverride: binary ?? null,
+    home,
+  });
+
+  if (preWarnings.length > 0) {
+    return { ...result, warnings: [...preWarnings, ...result.warnings] };
+  }
+  return result;
 }

@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import type { LinkHandler, LinkRequest, LinkResponse, PeerContext } from "./loopback.js";
 import { parsePushRegistration, pushPlaintext, PushRegistrations, sealPushDelivery, type PushDelivery } from "./push.js";
-import { readDesktopInfo } from "./desktop.js";
+import { autoConfigureRustDesk, DEFAULT_DESK_ORIGIN, readDesktopInfo } from "./desktop.js";
 import { LINK_METHODS, MUTATIONS, type LinkMethod, type MultiHarnessRouter, ownerEventThreadId, validatePayload } from "./router.js";
 import { errorCode, privateDirectory, readPrivateJson, sha256, stableJson, writePrivateJson } from "./runtime.js";
 import { LinkUploads, type UploadScope } from "./uploads.js";
@@ -17,7 +17,7 @@ import { CHUNK_BYTES } from "./workspace.js";
 export { LINK_METHODS } from "./router.js";
 export const LINK_SCHEMA = "opl_link_studio_wire.v2";
 export const DEVICE_STATE = "link-host-devices.json";
-const ALL_FEATURES = ["readThreadWindow", "readThreadSlim", "gzipResponse", "multiHarness", "streamingDrafts", "resumableEvents", "e2eePush", "forkThread", "desktopBridge"];
+const ALL_FEATURES = ["readThreadWindow", "readThreadSlim", "gzipResponse", "multiHarness", "streamingDrafts", "resumableEvents", "e2eePush", "forkThread", "desktopBridge", "desktopAutoConfigure"];
 const PAIR_TTL = 120_000;
 const DEVICE_TTL = 30 * 24 * 60 * 60_000;
 export const EPHEMERAL_IDLE_TTL = 30_000;
@@ -132,11 +132,13 @@ export async function createLinkCompanion({
   hostCore, dataDir, now = Date.now, heartbeatMs = 15_000, ephemeralIdleMs = EPHEMERAL_IDLE_TTL,
   direct, internet, hostName = hostname(), platform = process.platform,
   enableDesktopBridge = true, allowDirectEndpoint = false, assertDirectChannel,
+  deskOrigin = DEFAULT_DESK_ORIGIN, fetchImplementation = fetch,
 }: {
   hostCore: MultiHarnessRouter; dataDir: string; now?: () => number; heartbeatMs?: number; ephemeralIdleMs?: number;
   direct?: DirectChannelOptions; internet?: LinkInternet; hostName?: string; platform?: string;
   enableDesktopBridge?: boolean; allowDirectEndpoint?: boolean;
   assertDirectChannel?: (req: LinkRequest) => void;
+  deskOrigin?: string; fetchImplementation?: typeof fetch;
 }) {
   await privateDirectory(dataDir);
   const state = await readDeviceState(dataDir);
@@ -155,7 +157,7 @@ export async function createLinkCompanion({
   const uploads = await LinkUploads.open(join(dataDir, "uploads"), now);
   const capabilities = [
     ...LINK_METHODS,
-    ...(enableDesktopBridge ? ALL_FEATURES : ALL_FEATURES.filter(item => item !== "desktopBridge")),
+    ...(enableDesktopBridge ? ALL_FEATURES : ALL_FEATURES.filter(item => item !== "desktopBridge" && item !== "desktopAutoConfigure")),
   ];
   let closed = false;
   let writes: Promise<void> = Promise.resolve();
@@ -477,6 +479,25 @@ export async function createLinkCompanion({
         includeSecret: payload.includeSecret === true,
         hostName: host.name,
       });
+    }
+    if (method === "configureDesktop") {
+      if (!enableDesktopBridge) {
+        throw new LinkError("link_desktop_bridge_unavailable", "Desktop bridge is unavailable on this host", 403);
+      }
+      const configured = await autoConfigureRustDesk({
+        dataDir,
+        deskOrigin,
+        installIfMissing: payload.installIfMissing === true,
+        rotatePassword: payload.rotatePassword === true,
+        fetchImplementation,
+      });
+      if (!deviceActive(device)) throw unauthenticated();
+      const info = await readDesktopInfo({
+        dataDir,
+        includeSecret: true,
+        hostName: host.name,
+      });
+      return { ...configured, info };
     }
     if (!MUTATION_METHODS.has(method)) return hostCore.invoke(method, payload);
     const adapter = await hostCore.approveTarget(method, payload);

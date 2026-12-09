@@ -517,6 +517,12 @@ public final class MenuBarStore: ObservableObject {
         }
     }
 
+    public func configureDesktop(installIfMissing: Bool = true) {
+        mutate {
+            try await self.client.configureDesktop(installIfMissing: installIfMissing)
+        }
+    }
+
     public func toggleSingleIconCooperation(_ enabled: Bool) {
         var prefs = fleetBridgeBus.readPreferences()
         prefs.cooperationEnabled = enabled

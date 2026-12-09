@@ -86,6 +86,14 @@ public final class ControlSocketClient: @unchecked Sendable {
         _ = try await invokeRaw(command: "setHarnesses", params: ["harnesses": AnyCodableValue(ids)], timeout: 10.0)
     }
 
+    public func configureDesktop(installIfMissing: Bool = true) async throws {
+        _ = try await invokeRaw(
+            command: "configureDesktop",
+            params: ["installIfMissing": AnyCodableValue(installIfMissing)],
+            timeout: 190.0
+        )
+    }
+
     public func setPreferences(singleIconCooperation: Bool? = nil, approvalMode: String? = nil) async throws {
         var params: [String: AnyCodableValue] = [:]
         if let singleIconCooperation {

@@ -31,6 +31,8 @@ public struct HostConfigState: Codable, Equatable, Sendable {
     public let remoteEnabled: Bool
     public let enabledHarnesses: [String]
     public let relayOrigin: String
+    public let deskOrigin: String?
+    public let desktopAutoConfigure: Bool?
     public let singleIconCooperation: Bool
     public let accountEmail: String?
     public let approvalMode: String?
@@ -45,11 +47,15 @@ public struct HostConfigState: Codable, Equatable, Sendable {
         relayOrigin: String,
         singleIconCooperation: Bool,
         accountEmail: String?,
-        approvalMode: String? = nil
+        approvalMode: String? = nil,
+        deskOrigin: String? = nil,
+        desktopAutoConfigure: Bool? = nil
     ) {
         self.remoteEnabled = remoteEnabled
         self.enabledHarnesses = enabledHarnesses
         self.relayOrigin = relayOrigin
+        self.deskOrigin = deskOrigin
+        self.desktopAutoConfigure = desktopAutoConfigure
         self.singleIconCooperation = singleIconCooperation
         self.accountEmail = accountEmail
         self.approvalMode = approvalMode
@@ -214,6 +220,40 @@ public struct MenuBarHarnessRow: Equatable, Identifiable, Sendable {
     public let statusLabel: String
 }
 
+public struct HostDesktopSummary: Codable, Equatable, Sendable {
+    public let available: Bool
+    public let deviceId: String?
+    public let serverHost: String?
+    public let configApplied: Bool?
+    public let tomlApplied: Bool?
+    public let passwordApplied: Bool?
+    public let autoConfigured: Bool?
+    public let deskUrl: String?
+    public let reason: String?
+
+    public init(
+        available: Bool,
+        deviceId: String? = nil,
+        serverHost: String? = nil,
+        configApplied: Bool? = nil,
+        tomlApplied: Bool? = nil,
+        passwordApplied: Bool? = nil,
+        autoConfigured: Bool? = nil,
+        deskUrl: String? = nil,
+        reason: String? = nil
+    ) {
+        self.available = available
+        self.deviceId = deviceId
+        self.serverHost = serverHost
+        self.configApplied = configApplied
+        self.tomlApplied = tomlApplied
+        self.passwordApplied = passwordApplied
+        self.autoConfigured = autoConfigured
+        self.deskUrl = deskUrl
+        self.reason = reason
+    }
+}
+
 public struct HostStatusSnapshot: Codable, Equatable, Sendable {
     public let running: Bool
     public let ready: Bool?
@@ -233,6 +273,49 @@ public struct HostStatusSnapshot: Codable, Equatable, Sendable {
     public let service: HostServiceState
     public let menuBar: HostMenuBarSummary?
     public let oplApp: HostOplAppSummary?
+    public let desktop: HostDesktopSummary?
+
+    public init(
+        running: Bool,
+        ready: Bool?,
+        pid: Int?,
+        dataDir: String,
+        appVersion: String?,
+        appBuild: String?,
+        hostName: String?,
+        direct: String?,
+        remoteEnabled: Bool,
+        relay: HostRelayStatus,
+        config: HostConfigState,
+        account: HostAccountStatus,
+        pairedDevices: Int,
+        devices: [HostPairedDevice],
+        harnesses: [HostHarnessItem],
+        service: HostServiceState,
+        menuBar: HostMenuBarSummary?,
+        oplApp: HostOplAppSummary?,
+        desktop: HostDesktopSummary? = nil
+    ) {
+        self.running = running
+        self.ready = ready
+        self.pid = pid
+        self.dataDir = dataDir
+        self.appVersion = appVersion
+        self.appBuild = appBuild
+        self.hostName = hostName
+        self.direct = direct
+        self.remoteEnabled = remoteEnabled
+        self.relay = relay
+        self.config = config
+        self.account = account
+        self.pairedDevices = pairedDevices
+        self.devices = devices
+        self.harnesses = harnesses
+        self.service = service
+        self.menuBar = menuBar
+        self.oplApp = oplApp
+        self.desktop = desktop
+    }
 }
 
 public struct HostPairingPayload: Codable, Equatable, Sendable {

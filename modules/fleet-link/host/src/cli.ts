@@ -17,7 +17,7 @@ import { DshAdapter } from "./adapters/dsh.js";
 import { createLinkCompanion, EPHEMERAL_IDLE_TTL, isEphemeralDevice, projectDevice, readDeviceState } from "./companion.js";
 import { SUPPORTED_HARNESS_IDS, loadHostConfig, normalizeHostConfig, saveHostConfig, type HostConfig } from "./config.js";
 import { createControlServer, invokeControl, invokePrivateSocket } from "./control.js";
-import { configureRustDesk, readDesktopInfo } from "./desktop.js";
+import { autoConfigureRustDesk, configureRustDesk, readDesktopInfo } from "./desktop.js";
 import { authorizeLinkHost, CREDENTIAL_FILE, createLinkInternet, loginGatewayForHost, relayOrigin } from "./internet.js";
 import type { LinkHandler } from "./loopback.js";
 import { MultiHarnessRouter } from "./router.js";
@@ -46,6 +46,7 @@ const help = [
   "  revoke DEVICE_ID [--data-dir PATH]",
   "  desktop status [--data-dir PATH] [--json]",
   "  desktop configure --host HOST [--relay-host HOST] [--api URL] --key KEY [--password PWD | --generate-password] [--data-dir PATH] [--json]",
+  "  desktop auto-configure [--install] [--rotate-password] [--desk-origin URL] [--data-dir PATH] [--json]",
   "  service <install|uninstall|start|stop|restart|status> [start options]",
   "",
   "Harness IDs: " + HARNESS_IDS.join(", "),
@@ -386,19 +387,33 @@ async function start(config: Config) {
     await internet.enable();
     return { status: "signed_in", email: login.email };
   }
+  let desktopSyncInFlight: Promise<unknown> | undefined;
+  const triggerBackgroundDesktopSync = () => {
+    if (stopping || config.localOnly || !settings.desktopAutoConfigure) return;
+    if (desktopSyncInFlight) return desktopSyncInFlight;
+    desktopSyncInFlight = autoConfigureRustDesk({
+      dataDir: config.directory,
+      deskOrigin: settings.deskOrigin,
+      installIfMissing: false,
+    }).catch(() => {}).finally(() => {
+      desktopSyncInFlight = undefined;
+    });
+    return desktopSyncInFlight;
+  };
   let control: Awaited<ReturnType<typeof createControlServer>> | undefined;
   try {
     control = await createControlServer(config.directory, async (request, afterReply) => {
       if (!companion || stopping) throw new LinkError("link_control_starting", "Host control is starting", 503);
       switch (request.command) {
         case "status": {
-          const [harnesses, account, service] = await Promise.all([
-            detectedHarnesses(adapters, router), accountStatus(), serviceSummary(config.service)
+          const [harnesses, account, service, desktop] = await Promise.all([
+            detectedHarnesses(adapters, router), accountStatus(), serviceSummary(config.service),
+            readDesktopInfo({ dataDir: config.directory, includeSecret: false, hostName }).catch(() => undefined)
           ]);
           const { devices } = companion.readDevices();
           return { running: true, ready: live, pid: process.pid, dataDir: config.directory, cwd, hostName, ...buildInfo,
             direct: direct?.endpoint ?? null, remoteEnabled: remoteEnabled(), relay: relayStatus(), config: settings,
-            account, pairedDevices: devices.length, devices, harnesses, service, menuBar: menuBarSummary(), oplApp: oplAppSummary() };
+            account, pairedDevices: devices.length, devices, harnesses, service, desktop, menuBar: menuBarSummary(), oplApp: oplAppSummary() };
         }
         case "pair": return companion.createPairing();
         case "devices": return companion.readDevices();
@@ -435,11 +450,27 @@ async function start(config: Config) {
           if (value !== undefined && typeof value !== "boolean") throw new LinkError("invalid_link_request", "singleIconCooperation is invalid");
           const approvalMode = request.approvalMode;
           if (approvalMode !== undefined && approvalMode !== "auto" && approvalMode !== "manual") throw new LinkError("invalid_link_request", "approvalMode is invalid");
+          const desktopAutoConfigure = request.desktopAutoConfigure;
+          if (desktopAutoConfigure !== undefined && typeof desktopAutoConfigure !== "boolean") throw new LinkError("invalid_link_request", "desktopAutoConfigure is invalid");
           if (value !== undefined) await updateSettings({ singleIconCooperation: value });
           if (approvalMode !== undefined) await updateSettings({ approvalMode });
+          if (desktopAutoConfigure !== undefined) await updateSettings({ desktopAutoConfigure });
           return { config: settings };
         });
-        case "authorizeAccount": return mutate(() => authorizeAccount(request));
+        case "configureDesktop": return mutate(async () => {
+          const rawOrigin = request.deskOrigin === undefined ? settings.deskOrigin : relayOrigin(required(request.deskOrigin, "deskOrigin", 256));
+          return autoConfigureRustDesk({
+            dataDir: config.directory,
+            deskOrigin: rawOrigin,
+            installIfMissing: request.installIfMissing === true,
+            rotatePassword: request.rotatePassword === true,
+          });
+        });
+        case "authorizeAccount": return mutate(async () => {
+          const authRes = await authorizeAccount(request);
+          if (fields(authRes).status === "signed_in") void triggerBackgroundDesktopSync();
+          return authRes;
+        });
         case "serviceAction": {
           const action = string(request.action) as ServiceAction;
           if (!SERVICE_ACTIONS.includes(action)) throw new LinkError("invalid_link_control", "Choose a service action");
@@ -514,12 +545,13 @@ async function start(config: Config) {
     direct = await directListener(config.port, config.localOnly, handle);
     if (!config.localOnly) internet = await createLinkInternet({ dataDir: config.directory, origin: settings.relayOrigin, handle,
       hostName, enabled: remoteEnabled() });
-    companion = await createLinkCompanion({ hostCore: router, dataDir: config.directory, direct, internet, hostName });
+    companion = await createLinkCompanion({ hostCore: router, dataDir: config.directory, direct, internet, hostName, deskOrigin: settings.deskOrigin });
     if (stopping) return;
     await direct?.listen();
     void internet?.start().catch(() => {});
     await router.start();
     live = true;
+    void triggerBackgroundDesktopSync();
     if (!stopping) console.log("OPL Link Host is running. Owner control socket: " + control.path);
     await finished;
   } finally {
@@ -555,9 +587,11 @@ async function status(config: Config, live: boolean) {
   const settings = { ...config.saved, ...config.overrides };
   const adapters = makeHarnesses([...HARNESS_IDS], cwd, config.directory);
   const router = new MultiHarnessRouter(adapters, cwd, settings.enabledHarnesses);
-  const [state, harnesses, service, account, buildInfo] = await Promise.all([
+  const hostName = process.env.OPL_LINK_HOST_NAME || hostname();
+  const [state, harnesses, service, account, buildInfo, desktop] = await Promise.all([
     readDeviceState(config.directory), detectedHarnesses(adapters, router, true), serviceSummary(config.service),
-    offlineAccountStatus(config.directory), readBuildInfo()
+    offlineAccountStatus(config.directory), readBuildInfo(),
+    readDesktopInfo({ dataDir: config.directory, includeSecret: false, hostName }).catch(() => undefined)
   ]);
   const remoteEnabled = !config.localOnly && settings.remoteEnabled;
   const nowMs = Date.now();
@@ -565,12 +599,12 @@ async function status(config: Config, live: boolean) {
     .filter(device => !device.revokedAt && Date.parse(device.expiresAt) > nowMs
       && !(isEphemeralDevice(device) && nowMs - Date.parse(device.lastSeenAt) > EPHEMERAL_IDLE_TTL))
     .map(device => projectDevice(device, false)) ?? [];
-  return { running: false, ready: false, dataDir: config.directory, cwd, hostName: process.env.OPL_LINK_HOST_NAME || hostname(), ...buildInfo,
+  return { running: false, ready: false, dataDir: config.directory, cwd, hostName, ...buildInfo,
     direct: null, remoteEnabled, config: settings, service, account: {
     ...account, ...(settings.accountEmail ? { email: settings.accountEmail } : {})
   }, relay: { origin: settings.relayOrigin, status: remoteEnabled ? "stopped" : "disabled",
     enabled: remoteEnabled, credentialFilePresent: account.credentialFilePresent },
-  pairedDevices: devices.length, devices, harnesses };
+  pairedDevices: devices.length, devices, harnesses, desktop };
 }
 
 async function probeRelay(origin: string, enabled: boolean) {
@@ -649,7 +683,8 @@ export async function main(args = process.argv.slice(2)) {
     "data-dir": { type: "string" }, harnesses: { type: "string" }, relay: { type: "string" },
     "local-only": { type: "boolean" }, "direct-port": { type: "string" }, "approval-mode": { type: "string" },
     host: { type: "string" }, "relay-host": { type: "string" }, api: { type: "string" },
-    key: { type: "string" }, password: { type: "string" }, "generate-password": { type: "boolean" }
+    key: { type: "string" }, password: { type: "string" }, "generate-password": { type: "boolean" },
+    install: { type: "boolean" }, "rotate-password": { type: "boolean" }, "desk-origin": { type: "string" }
   } });
   const [command, argument, ...extra] = positionals;
   if (!command || command === "help" || values.help) { console.log(help); return; }
@@ -751,7 +786,31 @@ export async function main(args = process.argv.slice(2)) {
         }
         return;
       }
-      throw new LinkError("invalid_link_cli", "Choose desktop status or desktop configure");
+      if (argument === "auto-configure") {
+        const saved = await loadHostConfig(directory);
+        const deskOriginValue = values["desk-origin"] === undefined
+          ? saved.deskOrigin
+          : relayOrigin(required(values["desk-origin"], "desk-origin", 256));
+        const result = await autoConfigureRustDesk({
+          dataDir: directory,
+          deskOrigin: deskOriginValue,
+          installIfMissing: Boolean(values.install),
+          rotatePassword: Boolean(values["rotate-password"]),
+        });
+        if (values.json) json(result);
+        else {
+          console.log(
+            (result.alreadyConfigured ? "RustDesk already configured for " : "Auto-configured RustDesk for ")
+            + result.serverHost
+            + (result.deviceId ? " · ID " + result.deviceId : ""),
+          );
+          if (result.rustdeskConfigPath) console.log("RustDesk2.toml: " + result.rustdeskConfigPath);
+          console.log("State saved to " + result.stateFile);
+          for (const warning of result.warnings) console.log("Warning: " + warning);
+        }
+        return;
+      }
+      throw new LinkError("invalid_link_cli", "Choose desktop status, desktop configure, or desktop auto-configure");
     }
     case "service": {
       if (!argument || !SERVICE_ACTIONS.includes(argument)) throw new LinkError("invalid_link_cli", "Choose a service action");
@@ -762,7 +821,7 @@ export async function main(args = process.argv.slice(2)) {
   }
 }
 
-if (process.argv[1] && await realpath(process.argv[1]).catch(() => "") === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && await realpath(process.argv[1]).catch(() => "") === await realpath(fileURLToPath(import.meta.url)).catch(() => "")) {
   try { await main(); }
   catch (error) {
     console.error(error instanceof Error ? error.message : "OPL Link Host failed");
