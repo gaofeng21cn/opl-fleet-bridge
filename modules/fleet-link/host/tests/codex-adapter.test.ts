@@ -356,3 +356,93 @@ test("Codex dual-trigger lease protects active/approval turns, auto-releases on 
   const manualRelease = await router.invoke("releaseThread", { threadId: "forked-thread-1", harnessId: "codex" }) as { released: string[] };
   assert.deepEqual(manualRelease.released, ["forked-thread-1"]);
 });
+
+test("Codex readModels intersects upstream /v1/models when config.toml or OPENAI_BASE_URL points to OPL Gateway or custom gateway", async t => {
+  const { writeFile } = await import("node:fs/promises");
+  const catalogServer = [
+    'const { createInterface } = require("node:readline");',
+    'const send = value => process.stdout.write(JSON.stringify(value) + "\\n");',
+    'createInterface({ input: process.stdin }).on("line", line => {',
+    ' const p = JSON.parse(line);',
+    ' if (p.method === "initialized") return;',
+    ' let result = {};',
+    ' if (p.method === "model/list") result = { data: [',
+    '  { id: "gpt-6.2-astra", model: "gpt-6.2-astra", displayName: "GPT 6.2 Astra", isDefault: false, supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "xhigh" }] },',
+    '  { id: "gpt-6.2-sol", model: "gpt-6.2-sol", displayName: "GPT 6.2 Sol", isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },',
+    '  { id: "gpt-6-mini", model: "gpt-6-mini", displayName: "GPT 6 Mini", isDefault: false, supportedReasoningEfforts: [{ reasoningEffort: "low" }] }',
+    ' ] };',
+    ' if (p.method === "config/read") result = { config: { model: "gpt-6.2-sol", model_reasoning_effort: "high" } };',
+    ' if (p.id !== undefined) send({ id: p.id, result });',
+    '});',
+  ].join("\n");
+
+  const home = await temporary(t);
+  const binary = await mockBinary(home, "codex", catalogServer);
+  await writeFile(join(home, "config.toml"), [
+    'model_provider = "oplgateway"',
+    "[model_providers.oplgateway]",
+    'base_url = "https://gateway.medopl.com/v1"',
+    'experimental_bearer_token = "sk-opl-codex-1"',
+  ].join("\n"));
+
+  const gwAdapter = new CodexAdapter({
+    home,
+    cwd: home,
+    env: { ...process.env, OPL_CODEX_BIN: binary, OPENAI_BASE_URL: "", OPL_CODEX_BASE_URL: "" },
+    fetch: (async (input: string | URL | Request) => {
+      assert.equal(String(input), "https://gateway.medopl.com/v1/models");
+      return new Response(
+        JSON.stringify({ data: [{ id: "gpt-6.2-astra" }, { id: "gpt-other-unlisted" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch,
+  });
+  t.after(() => gwAdapter.stop());
+  await gwAdapter.start();
+
+  const intersected = await gwAdapter.readModels() as {
+    defaultModel?: string;
+    data: { id: string; isDefault?: boolean }[];
+  };
+  assert.deepEqual(intersected.data.map(m => m.id), ["gpt-6.2-astra"]);
+  assert.equal(intersected.defaultModel, "gpt-6.2-astra", "filtered-out configured model must fall back to remaining open model");
+  assert.equal(intersected.data[0].isDefault, true);
+
+  // OPL Gateway 401 unauthorized -> empty catalog
+  const deniedAdapter = new CodexAdapter({
+    home,
+    cwd: home,
+    env: { ...process.env, OPL_CODEX_BIN: binary },
+    fetch: (async () => new Response("{}", { status: 401 })) as typeof globalThis.fetch,
+  });
+  t.after(() => deniedAdapter.stop());
+  await deniedAdapter.start();
+  const denied = await deniedAdapter.readModels() as { defaultModel?: string; data: unknown[] };
+  assert.deepEqual(denied.data, []);
+  assert.equal(denied.defaultModel, undefined);
+
+  // Custom gateway via OPENAI_BASE_URL env (without config.toml) -> strictly intersects
+  const envHome = await temporary(t);
+  const envBin = await mockBinary(envHome, "codex", catalogServer);
+  const customEnvAdapter = new CodexAdapter({
+    home: envHome,
+    cwd: envHome,
+    env: {
+      ...process.env,
+      OPL_CODEX_BIN: envBin,
+      OPENAI_BASE_URL: "https://custom-codex.example.test",
+      OPENAI_API_KEY: "sk-custom-codex",
+    },
+    fetch: (async (input: string | URL | Request) => {
+      assert.equal(String(input), "https://custom-codex.example.test/v1/models");
+      return new Response(
+        JSON.stringify({ data: [{ id: "gpt-6-mini" }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof globalThis.fetch,
+  });
+  t.after(() => customEnvAdapter.stop());
+  await customEnvAdapter.start();
+  const customModels = await customEnvAdapter.readModels() as { data: { id: string }[] };
+  assert.deepEqual(customModels.data.map(m => m.id), ["gpt-6-mini"]);
+});
