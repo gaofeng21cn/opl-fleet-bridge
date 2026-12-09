@@ -153,7 +153,6 @@ final class FleetBridgeRuntimeTests: XCTestCase {
             "modules/fleet-host/Resources/Info.plist",
             "modules/pulse-fuel/Resources/Info.plist",
             "modules/fleet-link/Resources/OPLFleetLinkMenuBar/Info.plist",
-            "scripts/legacy-sparkle-migrator/GatewayLegacyInfo.plist",
         ]
         let expectedLocalizations = Set(["zh-Hans", "zh_CN", "zh-Hant", "zh_TW", "zh_HK", "en"])
 

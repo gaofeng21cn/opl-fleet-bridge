@@ -1,16 +1,30 @@
-name: Verify macOS Release
-run-name: Verify macOS Release ${{ github.event.release.tag_name }}
+name: Release Verification & Windows Embedded Build
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch'
+    && format('Windows Embedded Build {0}', inputs.tag || 'current')
+    || format('Release Verification & Windows Build {0}', github.event.release.tag_name) }}
 
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and upload Windows Embedded bundle for (e.g. v1.0.16); empty uses v<product-version.json>
+        required: false
+        type: string
+      upload_assets:
+        description: Upload built Windows Embedded assets to the matching GitHub Release
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   verify:
-    if: ${{ !github.event.release.prerelease }}
+    if: ${{ github.event_name == 'release' && !github.event.release.prerelease }}
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
@@ -86,7 +100,7 @@ jobs:
 
   sync-release-notes:
     needs: verify
-    if: ${{ !github.event.release.prerelease }}
+    if: ${{ github.event_name == 'release' && !github.event.release.prerelease }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -132,3 +146,87 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "OPL Fleet Bridge $RELEASE_TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
+
+  build-windows-embedded:
+    name: Build & publish Windows x64 Embedded bundle
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && !github.event.release.prerelease) }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve target ref
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="${{ inputs.tag || github.event.release.tag_name || github.ref }}"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.target.outputs.ref }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build & verify Windows Embedded payload
+        id: package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File windows/package-embedded.ps1 -OutputDir dist/embedded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $archive = Join-Path $PWD 'dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.zip'
+          $archiveShaFile = "$archive.sha256"
+          $manifestFile = Join-Path $PWD 'dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json'
+          $manifestShaFile = "$manifestFile.sha256"
+          foreach ($item in @($archive, $archiveShaFile, $manifestFile, $manifestShaFile)) {
+            if (-not (Test-Path $item)) { throw "Missing expected Windows Embedded asset: $item" }
+          }
+
+          $productVersion = [string](Get-Content 'product-version.json' -Raw | ConvertFrom-Json).version
+          $manifest = Get-Content $manifestFile -Raw | ConvertFrom-Json
+          if ($manifest.schema -ne 'opl_fleet_bridge_embedded_bundle.v1') { throw "Unexpected schema: $($manifest.schema)" }
+          if ($manifest.platform -ne 'win32' -or $manifest.arch -ne 'x64') { throw "Unexpected platform/arch: $($manifest.platform)/$($manifest.arch)" }
+          if ($manifest.version -ne $productVersion) { throw "Manifest version mismatch: $($manifest.version) vs $productVersion" }
+
+          $actualSize = (Get-Item $archive).Length
+          $actualSha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          if ($manifest.size_bytes -ne $actualSize) { throw "Zip size mismatch: $($manifest.size_bytes) vs $actualSize" }
+          if ($manifest.sha256 -ne $actualSha) { throw "Zip sha256 mismatch: $($manifest.sha256) vs $actualSha" }
+
+          $inputTag = '${{ inputs.tag }}'
+          $eventTag = '${{ github.event.release.tag_name }}'
+          $releaseTag = if ($inputTag) { $inputTag } elseif ($eventTag) { $eventTag } else { "v$productVersion" }
+          "release_tag=$releaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload Windows Embedded workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: OPL-Fleet-Bridge-Windows-Embedded-${{ steps.package.outputs.release_tag }}
+          path: dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Windows Embedded assets to GitHub Release
+        if: ${{ github.event_name == 'release' || inputs.upload_assets }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.package.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload "$RELEASE_TAG" \
+            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.zip \
+            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.zip.sha256 \
+            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json \
+            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json.sha256 \
+            --repo "$GITHUB_REPOSITORY" --clobber

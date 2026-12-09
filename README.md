@@ -47,7 +47,7 @@ Fleet panels, node identity editing, and plugin management live here. The Bridge
 
 ## Upgrade from the standalone companions
 
-Bridge succeeds Fleet Agent, Fleet Link, Gateway Companion, and Fleet Host. The legacy Sparkle migrators use each predecessor's bundle ID and update signing key to deliver the handoff through its existing feed. The migrator installs the verified Bridge app, then retires the legacy app. The Bridge installer can repoint existing Fleet Host MCP symlinks and LaunchAgent paths to the bundled companion. Bridge defers its embedded Fleet Host helper while a legacy host or daemon still owns the service. [Legacy migrators](scripts/legacy-sparkle-migrator/) · [Bridge installer](scripts/install-from-opl-app.sh)
+Bridge succeeds Fleet Agent, Fleet Link, Gateway Companion, and Fleet Host. The Bridge installer can repoint existing Fleet Host MCP symlinks and LaunchAgent paths to the bundled companion. Bridge defers its embedded Fleet Host helper while a legacy host or daemon still owns the service. [Bridge installer](scripts/install-from-opl-app.sh)
 
 On macOS the handoff retains the existing state in place, so an existing phone pairing and Gateway login carry over. These paths also preserve existing client entry points.
 
