@@ -220,8 +220,35 @@ export function ensureSpaceFreeSymlinks(
     resolved[spec.domain] = linkPath;
   }
 
-  const hostExecTarget = path.join(repoDir, 'bin', 'opl-host-exec.sh');
-  if (fs.existsSync(hostExecTarget)) {
+  const hostExecSrcSh = path.join(repoDir, 'bin', 'opl-host-exec.sh');
+  const hostExecSrcMjs = path.join(repoDir, 'bin', 'opl-host-exec.mjs');
+  const hostExecSrcLibNode = path.join(repoDir, 'bin', 'lib-node.sh');
+  if (fs.existsSync(hostExecSrcSh)) {
+    // Stage self-contained opl-host-exec files under ~/.local/state/opl-fleet/host-exec so sandboxed clients
+    // whose connected folder boundary covers $HOME (but not /Applications) can execute ~/.local/bin/opl-host-exec directly.
+    let hostExecTarget = hostExecSrcSh;
+    if (fs.existsSync(hostExecSrcMjs) && fs.existsSync(hostExecSrcLibNode)) {
+      try {
+        const stagedDir = path.join(homeDir, '.local', 'state', 'opl-fleet', 'host-exec');
+        fs.mkdirSync(stagedDir, { recursive: true, mode: 0o755 });
+        for (const [fileName, mode] of [
+          ['opl-host-exec.sh', 0o755],
+          ['opl-host-exec.mjs', 0o755],
+          ['lib-node.sh', 0o644],
+        ] as const) {
+          const src = path.join(repoDir, 'bin', fileName);
+          const dst = path.join(stagedDir, fileName);
+          const tmp = `${dst}.tmp.${process.pid}`;
+          fs.copyFileSync(src, tmp);
+          fs.chmodSync(tmp, mode);
+          fs.renameSync(tmp, dst);
+        }
+        hostExecTarget = path.join(stagedDir, 'opl-host-exec.sh');
+      } catch {
+        hostExecTarget = hostExecSrcSh;
+      }
+    }
+
     upsertSymlink(hostExecTarget, path.join(binDir, 'opl-host-exec'));
     // Mirror ~/.local/bin/opl-host-exec inside Gemini sandbox homes (~/.gemini/users/<userN>/.local/bin/opl-host-exec)
     // so `~/.local/bin/opl-host-exec` resolves directly for any username without hardcoding `/Users/<name>`.

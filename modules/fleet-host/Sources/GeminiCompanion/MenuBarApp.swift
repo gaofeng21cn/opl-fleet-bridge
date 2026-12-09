@@ -1647,8 +1647,38 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
     private func ensureSpaceFreeMcpSymlinks() {
         let fm = FileManager.default
-        let binDir = "\(NSHomeDirectory())/.local/bin"
+        let home = NSHomeDirectory()
+        let binDir = "\(home)/.local/bin"
         try? fm.createDirectory(atPath: binDir, withIntermediateDirectories: true)
+
+        var stagedHostExecTarget: String? = nil
+        let stagedHostExecDir = "\(home)/.local/state/opl-fleet/host-exec"
+        let hostExecFiles = ["opl-host-exec.sh", "opl-host-exec.mjs", "lib-node.sh"]
+        if hostExecFiles.allSatisfy({ fm.fileExists(atPath: "\(runtimeLocation.path)/bin/\($0)") }) {
+            try? fm.createDirectory(atPath: stagedHostExecDir, withIntermediateDirectories: true)
+            var stagedAll = true
+            for fileName in hostExecFiles {
+                let src = "\(runtimeLocation.path)/bin/\(fileName)"
+                let dst = "\(stagedHostExecDir)/\(fileName)"
+                let tmp = "\(dst).tmp.\(UUID().uuidString)"
+                do {
+                    try fm.copyItem(atPath: src, toPath: tmp)
+                    let perms: Int = fileName == "lib-node.sh" ? 0o644 : 0o755
+                    try? fm.setAttributes([.posixPermissions: perms], ofItemAtPath: tmp)
+                    if rename(tmp, dst) != 0 {
+                        try? fm.removeItem(atPath: tmp)
+                        stagedAll = false
+                    }
+                } catch {
+                    try? fm.removeItem(atPath: tmp)
+                    stagedAll = false
+                }
+            }
+            if stagedAll {
+                stagedHostExecTarget = "\(stagedHostExecDir)/opl-host-exec.sh"
+            }
+        }
+
         let mappings = [
             ("opl-desktop-mcp", "desktop-mcp.sh"),
             ("opl-agent-runner-mcp", "agent-runner-mcp.sh"),
@@ -1657,7 +1687,8 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             ("opl-host-exec", "opl-host-exec.sh"),
         ]
         for (linkName, scriptName) in mappings {
-            let target = "\(runtimeLocation.path)/bin/\(scriptName)"
+            let target = (linkName == "opl-host-exec" ? stagedHostExecTarget : nil)
+                ?? "\(runtimeLocation.path)/bin/\(scriptName)"
             guard fm.isExecutableFile(atPath: target) else { continue }
             let linkPath = "\(binDir)/\(linkName)"
             if let existing = try? fm.destinationOfSymbolicLink(atPath: linkPath), existing == target {

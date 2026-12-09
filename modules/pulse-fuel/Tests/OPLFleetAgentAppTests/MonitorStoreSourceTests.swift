@@ -1,5 +1,6 @@
 import Foundation
 import OPLFleetAgentCore
+import OPLMacMenuBarKit
 import XCTest
 
 @testable import OPLFleetAgent
@@ -7,9 +8,9 @@ import XCTest
 @MainActor
 final class MonitorStoreSourceTests: XCTestCase {
   func testCombinesSourcesAndPersistsIndependentSourceToggles() async throws {
-    let suiteName = "opl-fleet-agent-app-tests-\(UUID().uuidString)"
-    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let isolated = try OPLIsolatedTestDefaults(prefix: "opl-fleet-agent-app-tests")
+    let defaults = isolated.defaults
+    defer { isolated.cleanup() }
 
     let root = FileManager.default.temporaryDirectory
       .appendingPathComponent("opl-fleet-store-tests-\(UUID().uuidString)", isDirectory: true)
@@ -65,9 +66,9 @@ final class MonitorStoreSourceTests: XCTestCase {
   }
 
   func testMigratedHardwareFingerprintUpdatesMachineIDAndRotatesDeviceKey() throws {
-    let suiteName = "opl-fleet-agent-migration-tests-\(UUID().uuidString)"
-    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let isolated = try OPLIsolatedTestDefaults(prefix: "opl-fleet-agent-migration-tests")
+    let defaults = isolated.defaults
+    defer { isolated.cleanup() }
 
     let root = FileManager.default.temporaryDirectory
       .appendingPathComponent("opl-fleet-migration-tests-\(UUID().uuidString)", isDirectory: true)

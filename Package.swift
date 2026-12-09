@@ -22,7 +22,7 @@ let package = Package(
         .executable(name: "OPLFleetAgentProvider", targets: ["OPLFleetAgentProvider"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/gaofeng21cn/opl-menubar-kit", exact: "0.9.1"),
+        .package(url: "https://github.com/gaofeng21cn/opl-menubar-kit", exact: "0.10.0"),
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.10.1"),
         .package(url: "https://github.com/LebJe/TOMLKit.git", from: "0.6.0"),
     ],
@@ -40,7 +40,7 @@ let package = Package(
         .executableTarget(name: "CodexModelManager", dependencies: ui + ["CodexModelCore"], path: "modules/gateway/Sources/CodexModelManager", linkerSettings: rpath),
         .executableTarget(name: "CodexModelSync", dependencies: ["CodexModelCore"], path: "modules/gateway/Sources/CodexModelSync"),
         .testTarget(name: "OPLFleetAgentCoreTests", dependencies: ["OPLFleetAgentCore"], path: "modules/pulse-fuel/Tests/OPLFleetAgentCoreTests"),
-        .testTarget(name: "OPLFleetAgentAppTests", dependencies: ["OPLFleetAgent", "OPLFleetAgentCore"], path: "modules/pulse-fuel/Tests/OPLFleetAgentAppTests"),
+        .testTarget(name: "OPLFleetAgentAppTests", dependencies: ["OPLFleetAgent", "OPLFleetAgentCore", menuBar], path: "modules/pulse-fuel/Tests/OPLFleetAgentAppTests"),
         .testTarget(name: "OPLFleetLinkMenuBarTests", dependencies: ["OPLFleetLinkMenuBar"], path: "modules/fleet-link/Tests/OPLFleetLinkMenuBarTests"),
         .testTarget(name: "GeminiCompanionTests", dependencies: ["GeminiCompanion", bridge], path: "modules/fleet-host/Tests/GeminiCompanionTests"),
         .testTarget(name: "CodexModelManagerTests", dependencies: ["CodexModelManager", "CodexModelCore"], path: "modules/gateway/Tests/CodexModelManagerTests"),
