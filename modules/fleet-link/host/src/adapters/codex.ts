@@ -10,6 +10,12 @@ import type { CanonicalThread, Fields, HarnessDescriptor, PendingRequest, Thread
 import { AdapterEvents, WORKSPACE_CAPABILITIES, preferCanonicalThread, queryThreads, threadFields } from "./common.js";
 import { OwnerRpc } from "./process.js";
 import { classifyCodexError, isWriterLockConflict } from "./failure.js";
+import {
+  normalizeUpstreamModelId,
+  queryUpstreamCatalog,
+  resolveCodexUpstreamAccess,
+  type UpstreamCatalogCache,
+} from "./upstream-models.js";
 import { resolveMacProxyEnv } from "../shellenv.js";
 
 const run = promisify(execFile);
@@ -36,26 +42,38 @@ export function applyConfiguredModelDefaults(rawModels: unknown, rawConfig: unkn
   const cfg = Object.keys(nestedCfg).length > 0 ? nestedCfg : rootCfg;
   const configuredModel = string(cfg.model);
   const configuredEffort = string(cfg.model_reasoning_effort ?? cfg.modelReasoningEffort);
-  if (!configuredModel && !configuredEffort) return rawModels;
-
   const result = fields(rawModels);
   const list = array(result.data).map(fields);
+  if (!configuredModel && !configuredEffort) {
+    if (list.length === 0 && "defaultModel" in result) {
+      const cleaned = { ...result };
+      delete cleaned.defaultModel;
+      return cleaned;
+    }
+    return rawModels;
+  }
+
   const matchedModel = Boolean(configuredModel && list.some(m => string(m.model) === configuredModel || string(m.id) === configuredModel));
-  const patchedData = list.map(entry => {
+  const hasExistingDefault = list.some(m => m.isDefault === true);
+  const patchedData: Fields[] = list.map((entry, idx): Fields => {
     const isMatch = Boolean(configuredModel && (string(entry.model) === configuredModel || string(entry.id) === configuredModel));
+    const promoteFallbackDefault = !matchedModel && !hasExistingDefault && idx === 0;
     const applyEffort = Boolean(configuredEffort && supportsEffort(entry, configuredEffort));
     return {
       ...entry,
-      ...(matchedModel ? { isDefault: isMatch } : {}),
+      ...(matchedModel ? { isDefault: isMatch } : (promoteFallbackDefault ? { isDefault: true } : {})),
       ...(applyEffort ? { defaultReasoningEffort: configuredEffort } : {}),
     };
   });
-  return {
-    ...result,
-    data: patchedData,
-    ...(configuredModel ? { defaultModel: configuredModel } : {}),
-    ...(configuredEffort ? { defaultReasoningEffort: configuredEffort } : {}),
-  };
+  const fallbackDefaultEntry = patchedData.find(m => m.isDefault === true) ?? patchedData[0];
+  const resolvedDefaultModel = matchedModel
+    ? configuredModel
+    : (fallbackDefaultEntry ? (string(fallbackDefaultEntry.model) || string(fallbackDefaultEntry.id)) : "");
+  const out: Fields = { ...result, data: patchedData };
+  if (resolvedDefaultModel) out.defaultModel = resolvedDefaultModel;
+  else delete out.defaultModel;
+  if (configuredEffort) out.defaultReasoningEffort = configuredEffort;
+  return out;
 }
 
 export async function isLiveSocket(path: string): Promise<boolean> {
@@ -89,6 +107,7 @@ export class CodexAdapter extends AdapterEvents {
   private readonly unsubscribing = new Set<string>();
   private readonly unsubscribeInFlight = new Map<string, Promise<void>>();
   private readonly closedWaiters = new Map<string, Set<() => void>>();
+  private readonly upstreamCache: UpstreamCatalogCache = new Map();
 
   constructor(private readonly options: {
     env?: NodeJS.ProcessEnv;
@@ -97,6 +116,7 @@ export class CodexAdapter extends AdapterEvents {
     initializeTimeout?: number;
     approvalMode?: "auto" | "manual";
     idleUnloadMs?: number;
+    fetch?: typeof globalThis.fetch;
   } = {}) {
     super();
     this.home = options.home ?? this.env.CODEX_HOME ?? join(homedir(), ".codex");
@@ -185,6 +205,7 @@ export class CodexAdapter extends AdapterEvents {
     const current = this.rpc;
     this.rpc = undefined;
     this.pending.clear();
+    this.upstreamCache.clear();
     await current?.close();
   }
 
@@ -586,7 +607,32 @@ export class CodexAdapter extends AdapterEvents {
       this.request("model/list", { limit: 100 }),
       this.request("config/read", {}).catch(() => null),
     ]);
-    return applyConfiguredModelDefaults(models, config);
+    const access = resolveCodexUpstreamAccess({
+      codexHome: this.home,
+      env: this.env,
+      rpcConfig: config,
+    });
+    let filteredModels: unknown = models;
+    if (access.active) {
+      const decision = await queryUpstreamCatalog({
+        access,
+        kind: "codex",
+        fetchImpl: this.options.fetch,
+        cache: this.upstreamCache,
+      });
+      const root = fields(models);
+      if (decision.mode === "empty") {
+        filteredModels = { ...root, data: [] };
+      } else if (decision.mode === "intersect") {
+        const rows = array(root.data).map(fields).filter(row => {
+          const id = normalizeUpstreamModelId(row.id);
+          const model = normalizeUpstreamModelId(row.model);
+          return Boolean((id && decision.ids.has(id)) || (model && decision.ids.has(model)));
+        });
+        filteredModels = { ...root, data: rows };
+      }
+    }
+    return applyConfiguredModelDefaults(filteredModels, config);
   }
   async renameThread(threadId: string, name: string) {
     await this.request("thread/name/set", { threadId, name }); return { threadId, name };

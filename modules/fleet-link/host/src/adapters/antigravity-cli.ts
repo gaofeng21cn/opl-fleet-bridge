@@ -9,6 +9,14 @@ import { AntigravityBrain, cleanTitleCandidate, contentText, isTemporaryWorkspac
 import { AdapterEvents, WORKSPACE_CAPABILITIES, physicalWorkspace, queryThreads, threadFields } from "./common.js";
 import { OwnerRpc } from "./process.js";
 
+import {
+  AGY_NON_CHAT_MODEL_RE,
+  isAgyGatewayFallbackModelAdmitted,
+  queryUpstreamCatalog,
+  resolveAgyUpstreamAccess,
+  type UpstreamCatalogCache,
+} from "./upstream-models.js";
+
 const run = promisify(execFile);
 
 interface Session { thread: CanonicalThread; current?: ConversationTurn; loading?: Promise<void>; loaded: boolean; active: boolean; block?: TimelineItem; currentModelId?: string }
@@ -16,7 +24,8 @@ const CAPABILITIES = ["listThreads", "readThread", "startTurn", "interruptTurn",
 
 const AGY_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
 const AGY_PREFERRED_EFFORTS = ["high", "medium", "xhigh", "low", "max", "ultra"] as const;
-const AGY_NON_CHAT_RE = /embedding|imagen|tts|veo|aqa|robotics/i;
+const AGY_FALLBACK_GATEWAY_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
+const AGY_NON_CHAT_RE = AGY_NON_CHAT_MODEL_RE;
 const AGY_EFFORT_SUFFIX_RE = /^(.+)-(low|medium|high|xhigh|max|ultra)$/i;
 const AGY_EFFORT_LABEL_SUFFIX_RE = /\s*\((?:Low|Medium|High|XHigh|Extra High|Max|Maximum|Ultra)\)\s*$/i;
 
@@ -237,10 +246,20 @@ export class AntigravityCliAdapter extends AdapterEvents {
   private available = false;
   private stopped = false;
   private statusDetail?: string;
-  private modelCache?: { expiresAt: number; catalog: ReturnType<typeof buildAgyModelsCatalog> };
+  private activeCatalog?: ReturnType<typeof buildAgyModelsCatalog>;
+  private cliRawCache?: { expiresAt: number; entries: AgyRawModelEntry[] };
   private acpRawModels?: { entries: AgyRawModelEntry[]; currentModelId?: string };
+  private readonly upstreamCache: UpstreamCatalogCache = new Map();
   private readonly pending = new Map<string | number, { id: string | number; method: string; params: Fields }>();
-  constructor(private readonly options: { home?: string; cwd?: string; env?: NodeJS.ProcessEnv; initializeTimeout?: number; dataDir?: string; approvalMode?: "auto" | "manual" } = {}) {
+  constructor(private readonly options: {
+    home?: string;
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    initializeTimeout?: number;
+    dataDir?: string;
+    approvalMode?: "auto" | "manual";
+    fetch?: typeof globalThis.fetch;
+  } = {}) {
     super();
     this.home = options.home ?? this.env.ANTIGRAVITY_CLI_HOME ?? join(homedir(), ".gemini", "antigravity-cli");
     this.brain = new AntigravityBrain(
@@ -272,8 +291,10 @@ export class AntigravityCliAdapter extends AdapterEvents {
     const rpc = this.rpc;
     this.rpc = undefined;
     this.sessions.clear();
-    this.modelCache = undefined;
+    this.activeCatalog = undefined;
+    this.cliRawCache = undefined;
     this.acpRawModels = undefined;
+    this.upstreamCache.clear();
     await rpc?.close();
   }
 
@@ -291,7 +312,7 @@ export class AntigravityCliAdapter extends AdapterEvents {
       entries.push({ modelId, ...(name ? { name } : {}) });
     }
 
-    let resolvedCurrent = currentModelId;
+    let resolvedCurrent = currentModelId && !AGY_NON_CHAT_RE.test(currentModelId) ? currentModelId : undefined;
     if (entries.length === 0) {
       const configOpts = array(payload.configOptions).map(fields);
       const modelOpt = configOpts.find(opt => string(opt.id) === "model" || string(opt.category) === "model");
@@ -299,15 +320,15 @@ export class AntigravityCliAdapter extends AdapterEvents {
       const thoughtValues = array(thoughtOpt?.options).map(item => string(fields(item).value ?? fields(item).id).trim().toLowerCase()).filter(Boolean);
       const currentBase = string(modelOpt?.currentValue).trim();
       const currentThought = string(thoughtOpt?.currentValue).trim().toLowerCase();
-      if (currentBase) {
-        resolvedCurrent ??= currentThought && !/orchestrator/i.test(currentBase) ? `${currentBase}-${currentThought}` : currentBase;
+      if (currentBase && !AGY_NON_CHAT_RE.test(currentBase)) {
+        resolvedCurrent ??= currentThought ? `${currentBase}-${currentThought}` : currentBase;
       }
       for (const opt of array(modelOpt?.options)) {
         const obj = fields(opt);
         const base = string(obj.value ?? obj.id).trim();
-        if (!base) continue;
+        if (!base || AGY_NON_CHAT_RE.test(base)) continue;
         const label = string(obj.name).trim();
-        if (thoughtValues.length > 0 && !/orchestrator/i.test(base)) {
+        if (thoughtValues.length > 0) {
           for (const effort of thoughtValues) {
             entries.push({ modelId: `${base}-${effort}`, ...(label ? { name: `${label} (${effort})` } : {}) });
           }
@@ -319,10 +340,7 @@ export class AntigravityCliAdapter extends AdapterEvents {
 
     if (entries.length > 0) {
       this.acpRawModels = { entries, currentModelId: resolvedCurrent };
-      this.modelCache = {
-        expiresAt: Date.now() + 60_000,
-        catalog: buildAgyModelsCatalog(entries, resolvedCurrent),
-      };
+      this.activeCatalog ??= buildAgyModelsCatalog(entries, resolvedCurrent);
     } else if (resolvedCurrent && this.acpRawModels?.entries.length) {
       this.acpRawModels = { entries: this.acpRawModels.entries, currentModelId: resolvedCurrent };
     }
@@ -332,17 +350,14 @@ export class AntigravityCliAdapter extends AdapterEvents {
     }
   }
 
-  async readModels() {
-    if (!this.binary) await this.detect();
-    if (!this.binary) return { data: [], nextCursor: null };
-    if (this.modelCache && this.modelCache.expiresAt > Date.now()) {
-      return this.modelCache.catalog.response;
-    }
+  private async resolveRawCliEntries(): Promise<AgyRawModelEntry[]> {
     if (this.acpRawModels?.entries.length) {
-      const catalog = buildAgyModelsCatalog(this.acpRawModels.entries, this.acpRawModels.currentModelId);
-      this.modelCache = { expiresAt: Date.now() + 60_000, catalog };
-      return catalog.response;
+      return this.acpRawModels.entries;
     }
+    if (this.cliRawCache && this.cliRawCache.expiresAt > Date.now()) {
+      return this.cliRawCache.entries;
+    }
+    if (!this.binary) return [];
     try {
       const output = await run(this.binary, ["models"], {
         env: { ...this.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
@@ -350,16 +365,76 @@ export class AntigravityCliAdapter extends AdapterEvents {
         maxBuffer: 256 * 1024,
       });
       const parsed = parseAgyCliModelsText(String(output.stdout ?? ""));
-      const catalog = buildAgyModelsCatalog(parsed, this.acpRawModels?.currentModelId);
-      this.modelCache = { expiresAt: Date.now() + (catalog.response.data.length > 0 ? 60_000 : 15_000), catalog };
-      return catalog.response;
+      this.cliRawCache = {
+        expiresAt: Date.now() + (parsed.length > 0 ? 60_000 : 15_000),
+        entries: parsed,
+      };
+      return parsed;
     } catch {
-      if (this.acpRawModels?.entries.length) {
-        const catalog = buildAgyModelsCatalog(this.acpRawModels.entries, this.acpRawModels.currentModelId);
-        return catalog.response;
-      }
+      return this.acpRawModels?.entries ?? [];
+    }
+  }
+
+  async readModels() {
+    if (!this.binary) await this.detect();
+    if (!this.binary) return { data: [], nextCursor: null };
+
+    const rawEntries = await this.resolveRawCliEntries();
+    const currentModelId = this.acpRawModels?.currentModelId;
+    const access = resolveAgyUpstreamAccess({ agyHome: this.home, env: this.env });
+
+    if (!access.active) {
+      const catalog = buildAgyModelsCatalog(rawEntries, currentModelId);
+      this.activeCatalog = catalog;
+      return catalog.response;
+    }
+
+    const decision = await queryUpstreamCatalog({
+      access,
+      kind: "agy",
+      fetchImpl: this.options.fetch,
+      cache: this.upstreamCache,
+    });
+
+    if (decision.mode === "empty") {
+      this.activeCatalog = buildAgyModelsCatalog([]);
       return { data: [], nextCursor: null };
     }
+
+    if (decision.mode === "fail_open") {
+      const catalog = buildAgyModelsCatalog(rawEntries, currentModelId);
+      this.activeCatalog = catalog;
+      return catalog.response;
+    }
+
+    let intersectedEntries: AgyRawModelEntry[];
+    if (rawEntries.length > 0) {
+      intersectedEntries = rawEntries.filter(entry => {
+        const lowerFull = entry.modelId.trim().toLowerCase();
+        const lowerBase = splitModelEffort(entry.modelId).base.toLowerCase();
+        return decision.ids.has(lowerFull) || decision.ids.has(lowerBase);
+      });
+    } else {
+      intersectedEntries = [];
+      for (const upstream of decision.items) {
+        if (!isAgyGatewayFallbackModelAdmitted(upstream.id, this.env)) continue;
+        const split = splitModelEffort(upstream.id);
+        if (split.effort) {
+          intersectedEntries.push({ modelId: upstream.id, ...(upstream.displayName ? { name: upstream.displayName } : {}) });
+        } else {
+          for (const effort of AGY_FALLBACK_GATEWAY_EFFORTS) {
+            intersectedEntries.push({
+              modelId: `${upstream.id}-${effort}`,
+              ...(upstream.displayName ? { name: `${upstream.displayName} (${effort})` } : {}),
+            });
+          }
+        }
+      }
+    }
+
+    const catalog = buildAgyModelsCatalog(intersectedEntries, currentModelId);
+    this.activeCatalog = catalog;
+    return catalog.response;
   }
 
   private async connection() {
@@ -607,8 +682,8 @@ export class AntigravityCliAdapter extends AdapterEvents {
         model: input.model,
         reasoningEffort: input.reasoningEffort,
         currentModelId: session.currentModelId ?? this.acpRawModels?.currentModelId,
-        knownIds: this.modelCache?.catalog.knownIds,
-        variantIds: this.modelCache?.catalog.variantIds,
+        knownIds: this.activeCatalog?.knownIds,
+        variantIds: this.activeCatalog?.variantIds,
       });
       if (wire.modelId && wire.modelId !== session.currentModelId) {
         try {

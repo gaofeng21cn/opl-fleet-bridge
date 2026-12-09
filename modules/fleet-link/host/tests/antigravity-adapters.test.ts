@@ -401,14 +401,14 @@ test("Antigravity CLI advertises readCodexModels, groups models, and applies ses
     "text-embedding-004\tEmbedding",
   ].join("\n"));
   assert.equal(parsed.some(item => item.modelId.includes("embedding")), false);
+  assert.equal(parsed.some(item => /orchestrator/i.test(item.modelId)), false);
   const built = buildAgyModelsCatalog(parsed);
   assert.equal(built.response.defaultModel, "gemini-4-neon");
   assert.equal(built.response.defaultReasoningEffort, "high");
   const neon = built.response.data.find(m => m.id === "gemini-4-neon")!;
   assert.equal(neon.displayName, "Gemini 4 Neon");
   assert.deepEqual(neon.supportedReasoningEfforts.map(e => e.reasoningEffort), ["low", "high", "xhigh"]);
-  const orch = built.response.data.find(m => m.id === "gemini-pro-orchestrator-neon")!;
-  assert.deepEqual(orch.supportedReasoningEfforts, []);
+  assert.equal(built.response.data.some(m => /orchestrator/i.test(m.id)), false);
   assert.deepEqual(
     resolveAgyWireModelId({ model: "claude-opus-5-5", reasoningEffort: "high", knownIds: built.knownIds, variantIds: built.variantIds }),
     { modelId: "claude-opus-5-5-high", baseModel: "claude-opus-5-5", effort: "high" },
@@ -467,7 +467,11 @@ test("Antigravity CLI advertises readCodexModels, groups models, and applies ses
 
   const home = await temporary(t);
   const binary = await mockBinary(home, "agy", mockAgyWithModels);
-  const adapter = new AntigravityCliAdapter({ home, cwd: home, env: { ...process.env, OPL_AGY_BIN: binary } });
+  const adapter = new AntigravityCliAdapter({
+    home,
+    cwd: home,
+    env: { ...process.env, OPL_AGY_BIN: binary, GOOGLE_GEMINI_BASE_URL: "", GEMINI_BASE_URL: "", GEMINI_HOME: "" },
+  });
   t.after(() => adapter.stop());
   await adapter.start();
   assert.ok(adapter.descriptor().capabilities.includes("readCodexModels"));
@@ -475,6 +479,7 @@ test("Antigravity CLI advertises readCodexModels, groups models, and applies ses
   const catalog = await adapter.readModels();
   assert.equal(catalog.defaultModel, "gemini-4-neon");
   assert.ok(catalog.data.some(m => m.id === "claude-opus-5-5"));
+  assert.equal(catalog.data.some(m => /orchestrator/i.test(m.id)), false);
 
   const doneFirst = new Promise<void>(resolve => {
     const onEv = (ev: { method: string }) => {
