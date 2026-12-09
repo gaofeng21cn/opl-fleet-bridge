@@ -109,6 +109,9 @@ export async function manageService(
   home = homedir(),
   behavior: ServiceBehavior = {}
 ) {
+  if (platform === "win32" && action === "status") {
+    return { file: null, installed: false, active: false, platform: "win32" };
+  }
   if (platform !== "darwin" && platform !== "linux") throw new LinkError("link_platform_unsupported", "Service management supports macOS and Linux");
   const mac = platform === "darwin";
   const file = mac ? join(home, "Library", "LaunchAgents", LAUNCH_LABEL + ".plist")

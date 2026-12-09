@@ -1,5 +1,12 @@
-param([string]$Configuration = "Release")
+param(
+    [string]$Configuration = "Release",
+    [switch]$PackageEmbedded
+)
 $ErrorActionPreference = "Stop"
+if ($PackageEmbedded) {
+    & (Join-Path $PSScriptRoot "package-embedded.ps1") -Configuration $Configuration
+    exit $LASTEXITCODE
+}
 $Root = Split-Path $PSScriptRoot -Parent
 $HostPackage = Join-Path $Root "modules/fleet-link/host"
 npm ci --prefix $HostPackage

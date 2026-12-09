@@ -26,7 +26,7 @@
   <ItemGroup>
     <EmbeddedResource Include="app.ico"
                       LogicalName="OPLFleetAgent.AppIcon.ico" />
-    <EmbeddedResource Include="..\..\..\Resources\AppIcon.png"
+    <EmbeddedResource Include="..\..\..\..\modules\pulse-fuel\Resources\AppIcon.png"
                       LogicalName="OPLFleetAgent.AppIcon.png" />
   </ItemGroup>
   <ItemGroup Condition="Exists('..\..\.winsparkle\0.9.4\win-x64\WinSparkle.dll')">

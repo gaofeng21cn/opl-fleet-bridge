@@ -38,7 +38,7 @@
     <None Include="..\..\scripts\generate-windows-appcast.ps1"
           Link="LaunchContracts\generate-windows-appcast.ps1"
           CopyToOutputDirectory="PreserveNewest" />
-    <None Include="..\..\..\Resources\Info.plist"
+    <None Include="..\..\..\..\modules\pulse-fuel\Resources\Info.plist"
           Link="LaunchContracts\Info.plist"
           CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

@@ -19,6 +19,7 @@ public sealed class SessionScanner
         TokenEventParser.RelevantMarkers.Select(Encoding.UTF8.GetBytes).ToArray();
 
     private readonly object gate = new();
+    private readonly IReadOnlyList<string> sessionRoots;
     private readonly Dictionary<string, FileCursor> cursors =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTimeOffset> seenDeduplicationKeys =
@@ -26,21 +27,56 @@ public sealed class SessionScanner
     private readonly List<UsageEvent> events = [];
     private int malformedRelevantLines;
 
-    public SessionScanner(string? codexHome = null)
+    public SessionScanner(string? codexHome = null, IEnumerable<string>? additionalSessionRoots = null)
     {
         CodexHome = ResolveCodexHome(codexHome);
         SessionsRoot = Path.Combine(CodexHome, "sessions");
+        var roots = new List<string> { SessionsRoot };
+        if (additionalSessionRoots is not null)
+        {
+            foreach (var extra in additionalSessionRoots)
+            {
+                if (!string.IsNullOrWhiteSpace(extra) &&
+                    !roots.Contains(extra, StringComparer.OrdinalIgnoreCase))
+                {
+                    roots.Add(extra);
+                }
+            }
+        }
+        else if (string.IsNullOrWhiteSpace(codexHome) && OperatingSystem.IsWindows())
+        {
+            const string wslSessions = @"\\wsl.localhost\OPL-Linux\home\opl\.codex\sessions";
+            if (!roots.Contains(wslSessions, StringComparer.OrdinalIgnoreCase))
+            {
+                roots.Add(wslSessions);
+            }
+        }
+        sessionRoots = roots;
     }
 
     public string CodexHome { get; }
     public string SessionsRoot { get; }
+    public IReadOnlyList<string> SessionRoots => sessionRoots;
 
     public UsageSnapshot Refresh(DateTimeOffset? generatedAt = null)
     {
         lock (gate)
         {
             var now = generatedAt ?? DateTimeOffset.Now;
-            if (!Directory.Exists(SessionsRoot))
+            var existingRoots = new List<string>();
+            foreach (var candidateRoot in sessionRoots)
+            {
+                try
+                {
+                    if (Directory.Exists(candidateRoot))
+                    {
+                        existingRoots.Add(candidateRoot);
+                    }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            if (existingRoots.Count == 0)
             {
                 return UsageSnapshot.Empty(now, CollectionStatus.SessionsDirectoryMissing);
             }
@@ -48,10 +84,15 @@ public sealed class SessionScanner
             try
             {
                 var retentionStart = now.AddMinutes(-65);
-                var files = DiscoverSessionFiles(now);
+                var files = DiscoverSessionFiles(existingRoots, now);
                 foreach (var file in files)
                 {
-                    ReadAppendedContent(file, retentionStart);
+                    try
+                    {
+                        ReadAppendedContent(file, retentionStart);
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
                 }
 
                 events.RemoveAll(item => item.Timestamp < retentionStart);
@@ -114,22 +155,30 @@ public sealed class SessionScanner
         return Path.GetFullPath(expanded);
     }
 
-    private List<SessionFile> DiscoverSessionFiles(DateTimeOffset now)
+    private List<SessionFile> DiscoverSessionFiles(IReadOnlyList<string> roots, DateTimeOffset now)
     {
         var cutoff = now.AddMinutes(-65);
         var files = new List<SessionFile>();
-        foreach (var path in Directory.EnumerateFiles(
-                     SessionsRoot,
-                     "*.jsonl",
-                     SearchOption.AllDirectories))
+        foreach (var root in roots)
         {
-            var info = new FileInfo(path);
-            var modifiedAt = new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
-            if (modifiedAt < cutoff && !cursors.ContainsKey(path))
+            try
             {
-                continue;
+                foreach (var path in Directory.EnumerateFiles(
+                             root,
+                             "*.jsonl",
+                             SearchOption.AllDirectories))
+                {
+                    var info = new FileInfo(path);
+                    var modifiedAt = new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero);
+                    if (modifiedAt < cutoff && !cursors.ContainsKey(path))
+                    {
+                        continue;
+                    }
+                    files.Add(new SessionFile(path, Math.Max(info.Length, 0), modifiedAt));
+                }
             }
-            files.Add(new SessionFile(path, Math.Max(info.Length, 0), modifiedAt));
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
         return files.OrderBy(item => item.Path, StringComparer.OrdinalIgnoreCase).ToList();
     }
