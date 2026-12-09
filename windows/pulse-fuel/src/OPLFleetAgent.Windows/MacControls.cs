@@ -272,9 +272,20 @@ internal abstract class RoundedPopupForm : Form
     {
         control.Padding = ScalePadding(control.Padding, scale);
         control.Margin = ScalePadding(control.Margin, scale);
-        if (scaleBounds && !control.AutoSize && control.Dock == DockStyle.None)
+        if (scaleBounds && !control.AutoSize)
         {
-            control.Size = ScaleSize(control.Size, scale);
+            if (control.Dock == DockStyle.None)
+            {
+                control.Size = ScaleSize(control.Size, scale);
+            }
+            else if (control.Dock is DockStyle.Top or DockStyle.Bottom && control.Height > 1)
+            {
+                control.Height = ScaleValue(control.Height, scale);
+            }
+            else if (control.Dock is DockStyle.Left or DockStyle.Right && control.Width > 1)
+            {
+                control.Width = ScaleValue(control.Width, scale);
+            }
         }
         if (!control.MinimumSize.IsEmpty)
         {

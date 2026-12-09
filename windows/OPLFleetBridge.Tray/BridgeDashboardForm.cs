@@ -10,8 +10,8 @@ namespace OPLFleetBridge.Tray;
 
 internal sealed class BridgeDashboardForm : RoundedPopupForm
 {
-    private const int FormWidth = 424;
-    private const int FormHeight = 548;
+    private const int FormWidth = 480;
+    private const int FormHeight = 588;
     private const int WindowMargin = 12;
 
     private static readonly Color Bg = Color.White;
@@ -35,7 +35,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
     private readonly Label headerSubtitle = LabelText(8.75f, Secondary);
     private readonly Label footerStatus = LabelText(8.5f, Secondary);
 
-    private readonly Dictionary<BridgeTab, Button> tabButtons = new();
+    private readonly Dictionary<BridgeTab, TabPillButton> tabButtons = new();
     private readonly Panel contentHost = new()
     {
         Dock = DockStyle.Fill,
@@ -104,6 +104,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
     private readonly Dictionary<string, ToggleSwitch> moduleToggles = new(StringComparer.OrdinalIgnoreCase);
     private readonly ToggleSwitch startupToggle = new();
 
+    private readonly float layoutScale;
     private BridgeViewState? lastState;
     private BridgeTab activeTab = BridgeTab.Fuel;
     private bool suppressEvents;
@@ -136,13 +137,13 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
             BackColor = Bg,
             Margin = Padding.Empty,
         };
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 1));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 1));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 1));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
         Controls.Add(root);
 
         root.Controls.Add(BuildHeader(version), 0, 0);
@@ -170,9 +171,10 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
             }
         };
 
+        _ = Handle;
         SelectTab(BridgeTab.Fuel);
         var workingArea = Screen.FromPoint(Cursor.Position).WorkingArea;
-        ApplyInitialDpiScale(CalculateScale(workingArea.Size, DeviceDpi / 96f));
+        layoutScale = ApplyInitialDpiScale(CalculateScale(workingArea.Size, DeviceDpi / 96f));
     }
 
     public event EventHandler? RefreshRequested;
@@ -196,9 +198,8 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         foreach (var (id, button) in tabButtons)
         {
             var selected = id == tab;
-            button.BackColor = selected ? Color.White : Color.Transparent;
-            button.ForeColor = selected ? Accent : Secondary;
-            button.Font = new Font(UiFonts.UiTextFamily, 8.75f, selected ? FontStyle.Bold : FontStyle.Regular);
+            button.Selected = selected;
+            button.Invalidate();
         }
     }
 
@@ -287,6 +288,10 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         WindowState = FormWindowState.Normal;
     }
 
+    private int S(int logical) => (int)Math.Round(logical * layoutScale, MidpointRounding.AwayFromZero);
+    private Size SSize(int width, int height) => new(S(width), S(height));
+    private Padding SPad(int left, int top, int right, int bottom) => new(S(left), S(top), S(right), S(bottom));
+
     private static float CalculateScale(Size workingArea, float nativeScale)
     {
         var availW = Math.Max(1, workingArea.Width - (WindowMargin * 2));
@@ -301,12 +306,12 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
             Dock = DockStyle.Fill,
             ColumnCount = 3,
             BackColor = Bg,
-            Padding = new Padding(14, 10, 10, 8),
+            Padding = new Padding(14, 8, 10, 8),
             Margin = Padding.Empty,
         };
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 42));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 114));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
 
         var logo = new AppLogoControl(applicationImage) { Anchor = AnchorStyles.Left, Margin = Padding.Empty };
         header.Controls.Add(logo, 0, 0);
@@ -318,11 +323,14 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
             ColumnCount = 1,
             BackColor = Bg,
             Margin = Padding.Empty,
+            Padding = Padding.Empty,
         };
-        titles.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
-        titles.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
-        var title = LabelText(10.5f, Primary, FontStyle.Bold, "Segoe UI Semibold", $"OPL Fleet Bridge");
-        title.Anchor = AnchorStyles.Left | AnchorStyles.Bottom;
+        titles.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        titles.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+        var title = LabelText(10f, Primary, FontStyle.Bold, "Segoe UI Semibold", $"OPL Fleet Bridge");
+        title.Dock = DockStyle.Fill;
+        title.AutoSize = false;
+        title.TextAlign = ContentAlignment.BottomLeft;
         titles.Controls.Add(title, 0, 0);
 
         var subRow = new TableLayoutPanel
@@ -331,11 +339,16 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
             ColumnCount = 2,
             BackColor = Bg,
             Margin = Padding.Empty,
+            Padding = Padding.Empty,
         };
         subRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 12));
         subRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         headerDot.Anchor = AnchorStyles.Left;
-        headerSubtitle.Anchor = AnchorStyles.Left;
+        headerSubtitle.Font = new Font(UiFonts.UiTextFamily, 8.25f);
+        headerSubtitle.Dock = DockStyle.Fill;
+        headerSubtitle.AutoSize = false;
+        headerSubtitle.TextAlign = ContentAlignment.MiddleLeft;
+        headerSubtitle.AutoEllipsis = true;
         subRow.Controls.Add(headerDot, 0, 0);
         subRow.Controls.Add(headerSubtitle, 1, 0);
         titles.Controls.Add(subRow, 0, 1);
@@ -389,7 +402,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         var pill = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 4,
+            ColumnCount = 5,
             RowCount = 1,
             BackColor = SurfaceMuted,
             Padding = new Padding(3),
@@ -401,21 +414,16 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
             (BridgeTab.Link, "手机远控"),
             (BridgeTab.Gateway, "模型网关"),
             (BridgeTab.Fleet, "多机舰队"),
+            (BridgeTab.Plugins, "插件中心"),
         };
         for (var i = 0; i < defs.Length; i++)
         {
-            pill.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
+            pill.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
             var (tab, label) = defs[i];
-            var btn = new MacIconButton
+            var btn = new TabPillButton(label)
             {
                 Dock = DockStyle.Fill,
-                Text = label,
-                AccessibleName = label,
-                FlatStyle = FlatStyle.Flat,
-                Cursor = Cursors.Hand,
-                Margin = new Padding(1),
             };
-            btn.FlatAppearance.BorderSize = 0;
             btn.Click += (_, _) => SelectTab(tab);
             tabButtons[tab] = btn;
             pill.Controls.Add(btn, i, 0);
@@ -448,14 +456,14 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
             if (lastState is not null) UpdateFuelView(lastState);
         };
 
-        var heroBox = new Panel { Dock = DockStyle.Top, Height = 64, BackColor = Bg, Padding = new Padding(0, 8, 0, 4) };
+        var heroBox = new Panel { Dock = DockStyle.Top, Height = 68, BackColor = Bg, Padding = new Padding(0, 8, 0, 4) };
         heroMetrics.Dock = DockStyle.Fill;
         heroBox.Controls.Add(heroMetrics);
 
         var metrics = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 60,
+            Height = 64,
             ColumnCount = 4,
             BackColor = Bg,
             Padding = new Padding(0, 6, 0, 6),
@@ -469,7 +477,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         var summaryRow = new TableLayoutPanel
         {
             Dock = DockStyle.Top,
-            Height = 26,
+            Height = 28,
             ColumnCount = 2,
             BackColor = Bg,
         };
@@ -481,7 +489,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         summaryRow.Controls.Add(cacheRatioSummary, 1, 0);
 
         var readoutCard = CardPanel();
-        readoutCard.Height = 46;
+        readoutCard.Height = 48;
         readoutCard.Padding = new Padding(12, 8, 12, 8);
         var readoutRow = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, BackColor = SurfaceMuted };
         readoutRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -498,10 +506,12 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         readoutCard.Controls.Add(readoutRow);
 
         var gatewayBannerCard = CardPanel();
-        gatewayBannerCard.Height = 42;
+        gatewayBannerCard.Height = 46;
         gatewayBannerCard.Padding = new Padding(12, 8, 12, 8);
         fuelGatewayBanner.Dock = DockStyle.Fill;
+        fuelGatewayBanner.AutoSize = false;
         fuelGatewayBanner.TextAlign = ContentAlignment.MiddleLeft;
+        fuelGatewayBanner.AutoEllipsis = true;
         gatewayBannerCard.Controls.Add(fuelGatewayBanner);
 
         // WinForms Dock=Top adds bottom-to-top, so add in reverse visual order.
@@ -518,9 +528,9 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
     private void BuildLinkTab()
     {
         var hero = CardPanel();
-        hero.Height = 104;
+        hero.Height = 118;
         var heroLayout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 3, ColumnCount = 1, BackColor = SurfaceMuted };
-        heroLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+        heroLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
         heroLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
         heroLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
@@ -528,15 +538,29 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 14));
         statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         linkDot.Anchor = AnchorStyles.Left;
-        linkStatusLabel.Anchor = AnchorStyles.Left;
+        linkStatusLabel.Dock = DockStyle.Fill;
+        linkStatusLabel.AutoSize = false;
+        linkStatusLabel.TextAlign = ContentAlignment.MiddleLeft;
+        linkStatusLabel.AutoEllipsis = true;
         statusRow.Controls.Add(linkDot, 0, 0);
         statusRow.Controls.Add(linkStatusLabel, 1, 0);
         heroLayout.Controls.Add(statusRow, 0, 0);
 
-        linkAccountLabel.Anchor = AnchorStyles.Left;
+        linkAccountLabel.Dock = DockStyle.Fill;
+        linkAccountLabel.AutoSize = false;
+        linkAccountLabel.TextAlign = ContentAlignment.MiddleLeft;
+        linkAccountLabel.AutoEllipsis = true;
         heroLayout.Controls.Add(linkAccountLabel, 0, 1);
 
-        var btnRow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = false, BackColor = SurfaceMuted };
+        var btnRow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
+            BackColor = SurfaceMuted,
+            Margin = new Padding(0, 4, 0, 0),
+            Padding = Padding.Empty,
+        };
         linkToggleBtn.Click += (_, _) =>
         {
             var isEnabled = lastState?.Link?.RemoteEnabled == true;
@@ -556,7 +580,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         heroLayout.Controls.Add(btnRow, 0, 2);
         hero.Controls.Add(heroLayout);
 
-        pairingBox.Height = 148;
+        pairingBox.Height = 156;
         pairingBox.Visible = false;
         var pairGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, BackColor = SurfaceMuted };
         pairGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 134));
@@ -583,6 +607,9 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
 
         var harnessesHeader = SectionCaption("可远程控制的 AI 工具");
         var devicesHeader = SectionCaption("已配对手机与平板");
+        devicesEmptyLabel.Dock = DockStyle.Top;
+        devicesEmptyLabel.Padding = new Padding(2, 4, 2, 6);
+        devicesEmptyLabel.MaximumSize = new Size(FormWidth - 46, 0);
 
         linkPanel.Controls.Add(devicesEmptyLabel);
         linkPanel.Controls.Add(devicesList);
@@ -599,11 +626,11 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
     private void BuildGatewayTab()
     {
         var hero = CardPanel();
-        hero.Height = 142;
+        hero.Height = 166;
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 5, BackColor = SurfaceMuted };
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
-        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+        layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
@@ -611,14 +638,26 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 14));
         statusRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         gatewayDot.Anchor = AnchorStyles.Left;
-        gatewayStatusLabel.Anchor = AnchorStyles.Left;
+        gatewayStatusLabel.Dock = DockStyle.Fill;
+        gatewayStatusLabel.AutoSize = false;
+        gatewayStatusLabel.TextAlign = ContentAlignment.MiddleLeft;
+        gatewayStatusLabel.AutoEllipsis = true;
         statusRow.Controls.Add(gatewayDot, 0, 0);
         statusRow.Controls.Add(gatewayStatusLabel, 1, 0);
         layout.Controls.Add(statusRow, 0, 0);
 
-        gatewayAccountLabel.Anchor = AnchorStyles.Left;
-        gatewayBalanceLabel.Anchor = AnchorStyles.Left;
-        gatewayTargetsLabel.Anchor = AnchorStyles.Left;
+        gatewayAccountLabel.Dock = DockStyle.Fill;
+        gatewayAccountLabel.AutoSize = false;
+        gatewayAccountLabel.TextAlign = ContentAlignment.MiddleLeft;
+        gatewayAccountLabel.AutoEllipsis = true;
+        gatewayBalanceLabel.Dock = DockStyle.Fill;
+        gatewayBalanceLabel.AutoSize = false;
+        gatewayBalanceLabel.TextAlign = ContentAlignment.MiddleLeft;
+        gatewayBalanceLabel.AutoEllipsis = true;
+        gatewayTargetsLabel.Dock = DockStyle.Fill;
+        gatewayTargetsLabel.AutoSize = false;
+        gatewayTargetsLabel.TextAlign = ContentAlignment.MiddleLeft;
+        gatewayTargetsLabel.AutoEllipsis = true;
         layout.Controls.Add(gatewayAccountLabel, 0, 1);
         layout.Controls.Add(gatewayBalanceLabel, 0, 2);
         layout.Controls.Add(gatewayTargetsLabel, 0, 3);
@@ -632,11 +671,12 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         hero.Controls.Add(layout);
 
         gatewayErrorLabel.Dock = DockStyle.Top;
+        gatewayErrorLabel.MaximumSize = new Size(FormWidth - 46, 0);
         gatewayErrorLabel.Visible = false;
 
         var tip = LabelText(8.5f, Secondary, text: "说明：Windows 版通过 OPL-Linux 受管环境复用同一个 OPL Gateway 账号与配额，免去在宿主机额外维护 Python 环境。");
         tip.Dock = DockStyle.Top;
-        tip.MaximumSize = new Size(FormWidth - 36, 0);
+        tip.MaximumSize = new Size(FormWidth - 46, 0);
         tip.Padding = new Padding(0, 8, 0, 0);
 
         gatewayPanel.Controls.Add(tip);
@@ -647,18 +687,21 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
     private void BuildFleetTab()
     {
         var hero = CardPanel();
-        hero.Height = 76;
+        hero.Height = 88;
         var row = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, BackColor = SurfaceMuted };
         row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 52));
-        row.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+        row.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
         row.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
         var head = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, BackColor = SurfaceMuted };
         head.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 14));
         head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         fleetDot.Anchor = AnchorStyles.Left;
-        fleetStatusLabel.Anchor = AnchorStyles.Left;
+        fleetStatusLabel.Dock = DockStyle.Fill;
+        fleetStatusLabel.AutoSize = false;
+        fleetStatusLabel.TextAlign = ContentAlignment.MiddleLeft;
+        fleetStatusLabel.AutoEllipsis = true;
         head.Controls.Add(fleetDot, 0, 0);
         head.Controls.Add(fleetStatusLabel, 1, 0);
         row.Controls.Add(head, 0, 0);
@@ -670,6 +713,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         };
         row.Controls.Add(fleetModuleToggle, 1, 0);
         fleetSummaryLabel.Anchor = AnchorStyles.Left;
+        fleetSummaryLabel.MaximumSize = new Size(FormWidth - 68, 0);
         row.Controls.Add(fleetSummaryLabel, 0, 1);
         row.SetColumnSpan(fleetSummaryLabel, 2);
         hero.Controls.Add(row);
@@ -695,15 +739,15 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         {
             var (id, title, desc) = defs[i];
             var card = CardPanel();
-            card.Height = 64;
+            card.Height = 74;
             var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, BackColor = SurfaceMuted };
             grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 52));
-            grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+            grid.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
             grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             var titleLbl = LabelText(9.25f, Primary, FontStyle.Bold, text: title);
             var descLbl = LabelText(8f, Secondary, text: desc);
-            descLbl.MaximumSize = new Size(FormWidth - 110, 0);
+            descLbl.MaximumSize = new Size(FormWidth - 116, 0);
             var toggle = new ToggleSwitch { Anchor = AnchorStyles.Right };
             toggle.CheckedChanged += (_, _) =>
             {
@@ -735,7 +779,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         };
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 50));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 52));
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 30));
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 30));
 
@@ -882,6 +926,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         }
 
         // Harnesses list
+        var rowWidth = S(FormWidth - 46);
         harnessesList.SuspendLayout();
         harnessesList.Controls.Clear();
         if (link?.Harnesses.Count > 0)
@@ -899,12 +944,23 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
                     "claude" => "Claude Code",
                     _ => h.Name,
                 };
-                var row = new TableLayoutPanel { Width = FormWidth - 36, Height = 32, ColumnCount = 2, BackColor = SurfaceMuted, Padding = new Padding(8, 4, 8, 4), Margin = new Padding(0, 0, 0, 4) };
+                var row = new TableLayoutPanel
+                {
+                    Width = rowWidth,
+                    Height = S(36),
+                    ColumnCount = 2,
+                    BackColor = SurfaceMuted,
+                    Padding = SPad(10, 4, 10, 4),
+                    Margin = SPad(0, 0, 0, 5),
+                };
                 row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-                row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 50));
+                row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(54)));
                 var textLbl = LabelText(8.75f, Primary, text: $"{label} · {(h.Online ? "在线" : h.Enabled ? "已开启" : "已停用")}");
-                textLbl.Anchor = AnchorStyles.Left;
-                var sw = new ToggleSwitch { Checked = h.Enabled, Anchor = AnchorStyles.Right };
+                textLbl.Dock = DockStyle.Fill;
+                textLbl.AutoSize = false;
+                textLbl.TextAlign = ContentAlignment.MiddleLeft;
+                textLbl.AutoEllipsis = true;
+                var sw = new ToggleSwitch { Checked = h.Enabled, Size = SSize(44, 22), Anchor = AnchorStyles.Right };
                 var targetGroup = groupKey;
                 sw.CheckedChanged += (_, _) =>
                 {
@@ -929,14 +985,27 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         devicesEmptyLabel.Visible = devs.Count == 0;
         foreach (var dev in devs)
         {
-            var row = new TableLayoutPanel { Width = FormWidth - 36, Height = 36, ColumnCount = 2, BackColor = SurfaceMuted, Padding = new Padding(8, 4, 8, 4), Margin = new Padding(0, 0, 0, 4) };
+            var row = new TableLayoutPanel
+            {
+                Width = rowWidth,
+                Height = S(40),
+                ColumnCount = 2,
+                BackColor = SurfaceMuted,
+                Padding = SPad(10, 4, 10, 4),
+                Margin = SPad(0, 0, 0, 5),
+            };
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 60));
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(66)));
             var lbl = LabelText(8.75f, Primary, text: string.IsNullOrWhiteSpace(dev.Name) ? dev.Id : dev.Name);
-            lbl.Anchor = AnchorStyles.Left;
+            lbl.Dock = DockStyle.Fill;
+            lbl.AutoSize = false;
+            lbl.TextAlign = ContentAlignment.MiddleLeft;
+            lbl.AutoEllipsis = true;
             var revokeBtn = SecondaryButton("断开");
-            revokeBtn.Width = 54;
-            revokeBtn.Height = 24;
+            revokeBtn.MinimumSize = SSize(56, 26);
+            revokeBtn.Padding = SPad(8, 2, 8, 2);
+            revokeBtn.Margin = Padding.Empty;
+            revokeBtn.Anchor = AnchorStyles.Right;
             var deviceId = dev.Id;
             revokeBtn.Click += (_, _) => LinkActionRequested?.Invoke("revoke", new() { ["id"] = deviceId });
             row.Controls.Add(lbl, 0, 0);
@@ -984,16 +1053,29 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
             ? (total > 0 ? $"在线节点 {online} / {total}" : "已接入本地 WSL2 算力守护")
             : "单机默认关闭以节省后台资源；开启后即可参与多机算力调度。";
 
+        var rowWidth = S(FormWidth - 46);
         fleetNodesList.SuspendLayout();
         fleetNodesList.Controls.Clear();
         if (state.Host?.Nodes is { Count: > 0 } nodes)
         {
             foreach (var n in nodes)
             {
-                var row = new TableLayoutPanel { Width = FormWidth - 36, Height = 44, ColumnCount = 2, BackColor = SurfaceMuted, Padding = new Padding(8, 4, 8, 4), Margin = new Padding(0, 0, 0, 4) };
+                var row = new TableLayoutPanel
+                {
+                    Width = rowWidth,
+                    Height = S(46),
+                    ColumnCount = 2,
+                    BackColor = SurfaceMuted,
+                    Padding = SPad(10, 4, 10, 4),
+                    Margin = SPad(0, 0, 0, 5),
+                };
                 row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-                row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 84));
+                row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(90)));
                 var name = LabelText(8.75f, Primary, FontStyle.Bold, text: $"{(string.IsNullOrWhiteSpace(n.DisplayName) ? n.NodeId : n.DisplayName)} · {n.GpuSummary ?? n.HardwareSummary ?? ""}");
+                name.Dock = DockStyle.Fill;
+                name.AutoSize = false;
+                name.TextAlign = ContentAlignment.MiddleLeft;
+                name.AutoEllipsis = true;
                 var badge = LabelText(8.25f, n.LiveState.StartsWith("ready", StringComparison.OrdinalIgnoreCase) ? CacheAccent : Secondary, text: n.LiveState);
                 badge.Anchor = AnchorStyles.Right;
                 row.Controls.Add(name, 0, 0);
@@ -1121,4 +1203,71 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         >= 10 => $"{value:0}",
         _ => $"{value:0.0}",
     };
+
+    private sealed class TabPillButton : Button
+    {
+        private bool hovered;
+
+        public TabPillButton(string text)
+        {
+            Text = text;
+            AccessibleName = text;
+            DoubleBuffered = true;
+            Font = new Font(UiFonts.UiTextFamily, 8.5f, FontStyle.Regular);
+            FlatStyle = FlatStyle.Flat;
+            Cursor = Cursors.Hand;
+            Margin = new Padding(1);
+            Padding = Padding.Empty;
+            FlatAppearance.BorderSize = 0;
+        }
+
+        protected override bool ShowFocusCues => false;
+
+        public bool Selected { get; set; }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            hovered = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            hovered = false;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Parent?.BackColor ?? SurfaceMuted);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var rect = new Rectangle(1, 1, Math.Max(4, Width - 3), Math.Max(4, Height - 3));
+            if (Selected)
+            {
+                using var path = RoundedPopupForm.RoundedRectangle(rect, 6f);
+                using var fill = new SolidBrush(Color.White);
+                using var border = new Pen(Color.FromArgb(214, 220, 230));
+                g.FillPath(fill, path);
+                g.DrawPath(border, path);
+            }
+            else if (hovered)
+            {
+                using var path = RoundedPopupForm.RoundedRectangle(rect, 6f);
+                using var fill = new SolidBrush(Color.FromArgb(236, 239, 244));
+                g.FillPath(fill, path);
+            }
+
+            using var drawFont = new Font(Font.FontFamily, Font.Size, Selected ? FontStyle.Bold : FontStyle.Regular, Font.Unit);
+            TextRenderer.DrawText(
+                g,
+                Text,
+                drawFont,
+                ClientRectangle,
+                Selected ? Accent : Secondary,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+        }
+    }
 }
