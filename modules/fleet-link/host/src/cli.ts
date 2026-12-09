@@ -17,7 +17,7 @@ import { DshAdapter } from "./adapters/dsh.js";
 import { createLinkCompanion, EPHEMERAL_IDLE_TTL, isEphemeralDevice, projectDevice, readDeviceState } from "./companion.js";
 import { SUPPORTED_HARNESS_IDS, loadHostConfig, normalizeHostConfig, saveHostConfig, type HostConfig } from "./config.js";
 import { createControlServer, invokeControl, invokePrivateSocket } from "./control.js";
-import { autoConfigureRustDesk, configureRustDesk, readDesktopInfo } from "./desktop.js";
+import { autoConfigureRustDesk, configureCrossDesk, configureRustDesk, DEFAULT_CROSSDESK_HOST, DEFAULT_CROSSDESK_PORT, readDesktopInfo } from "./desktop.js";
 import { authorizeLinkHost, CREDENTIAL_FILE, createLinkInternet, loginGatewayForHost, relayOrigin } from "./internet.js";
 import type { LinkHandler } from "./loopback.js";
 import { MultiHarnessRouter } from "./router.js";
@@ -47,6 +47,7 @@ const help = [
   "  desktop status [--data-dir PATH] [--json]",
   "  desktop configure --host HOST [--relay-host HOST] [--api URL] --key KEY [--password PWD | --generate-password] [--data-dir PATH] [--json]",
   "  desktop auto-configure [--install] [--rotate-password] [--elevate-password] [--desk-origin URL] [--data-dir PATH] [--json]",
+  "  desktop crossdesk-configure [--host HOST] [--port PORT] [--device-id ID] [--force-host] [--data-dir PATH] [--json]",
   "  service <install|uninstall|start|stop|restart|status> [start options]",
   "",
   "Harness IDs: " + HARNESS_IDS.join(", "),
@@ -685,7 +686,8 @@ export async function main(args = process.argv.slice(2)) {
     "local-only": { type: "boolean" }, "direct-port": { type: "string" }, "approval-mode": { type: "string" },
     host: { type: "string" }, "relay-host": { type: "string" }, api: { type: "string" },
     key: { type: "string" }, password: { type: "string" }, "generate-password": { type: "boolean" },
-    install: { type: "boolean" }, "rotate-password": { type: "boolean" }, "elevate-password": { type: "boolean" }, "desk-origin": { type: "string" }
+    install: { type: "boolean" }, "rotate-password": { type: "boolean" }, "elevate-password": { type: "boolean" }, "desk-origin": { type: "string" },
+    port: { type: "string" }, "device-id": { type: "string" }, "force-host": { type: "boolean" }
   } });
   const [command, argument, ...extra] = positionals;
   if (!command || command === "help" || values.help) { console.log(help); return; }
@@ -760,6 +762,14 @@ export async function main(args = process.argv.slice(2)) {
           console.log("RustDesk " + (info.available ? "available" : "unavailable") + (info.deviceId ? " · ID " + info.deviceId : ""));
           if (info.serverHost) console.log("Server " + info.serverHost + (info.apiServer ? " · API " + info.apiServer : ""));
           console.log("Managed password " + (info.hasManagedPassword ? "configured" : "none"));
+          if (info.crossdesk) {
+            console.log(
+              "CrossDesk "
+              + (info.crossdesk.installed ? "installed" : "not-installed")
+              + (info.crossdesk.selfHosted && info.crossdesk.serverHost ? ` · ${info.crossdesk.serverHost}:${info.crossdesk.serverPort ?? 443}` : "")
+              + (info.crossdesk.deviceId ? ` · ID ${info.crossdesk.deviceId}` : ""),
+            );
+          }
           if (info.reason) console.log("Note: " + info.reason);
         }
         return;
@@ -812,7 +822,29 @@ export async function main(args = process.argv.slice(2)) {
         }
         return;
       }
-      throw new LinkError("invalid_link_cli", "Choose desktop status, desktop configure, or desktop auto-configure");
+      if (argument === "crossdesk-configure") {
+        const hostValue = values.host === undefined ? DEFAULT_CROSSDESK_HOST : required(values.host, "host", 253);
+        const portValue = values.port === undefined ? DEFAULT_CROSSDESK_PORT : portNumber(values.port)!;
+        const result = await configureCrossDesk({
+          dataDir: directory,
+          serverHost: hostValue,
+          serverPort: portValue,
+          ...(values["device-id"] !== undefined ? { deviceId: required(values["device-id"], "device-id", 32) } : {}),
+          forceHost: Boolean(values["force-host"]),
+        });
+        if (values.json) json(result);
+        else {
+          console.log(
+            (result.preservedExistingHost ? "Preserved existing CrossDesk server " : "Configured CrossDesk for ")
+            + `${result.serverHost}:${result.serverPort}`
+            + (result.deviceId ? ` · ID ${result.deviceId}` : ""),
+          );
+          console.log("config.ini: " + result.configPath);
+          for (const warning of result.warnings) console.log("Warning: " + warning);
+        }
+        return;
+      }
+      throw new LinkError("invalid_link_cli", "Choose desktop status, desktop configure, desktop auto-configure, or desktop crossdesk-configure");
     }
     case "service": {
       if (!argument || !SERVICE_ACTIONS.includes(argument)) throw new LinkError("invalid_link_cli", "Choose a service action");

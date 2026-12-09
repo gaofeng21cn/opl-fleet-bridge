@@ -14,6 +14,8 @@ export const DESKTOP_STATE_SCHEMA = "opl_link_desktop.v1";
 export const DESKTOP_STATE_FILE = "desktop.json";
 export const DEFAULT_DESK_ORIGIN = "https://desk.medopl.com";
 export const DEFAULT_DESK_URL = DEFAULT_DESK_ORIGIN;
+export const DEFAULT_CROSSDESK_HOST = "desk.medopl.com";
+export const DEFAULT_CROSSDESK_PORT = 443;
 
 const DEVICE_ID_RE = /^[A-Za-z0-9_-]{6,32}$/;
 const PASSWORD_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -36,12 +38,37 @@ export interface DesktopConfigState {
   configApplied?: boolean;
   autoConfigured?: boolean;
   rustdeskConfigPath?: string;
+  linkHostId?: string;
+  crossdeskDeviceId?: string;
   updatedAt: string;
+}
+
+export interface CrossDeskStatus {
+  installed: boolean;
+  selfHosted: boolean;
+  serverHost?: string;
+  serverPort?: number;
+  configPath?: string;
+  deviceId?: string;
+}
+
+export interface ConfigureCrossDeskResult {
+  configured: true;
+  preservedExistingHost?: boolean;
+  installed: boolean;
+  selfHosted: boolean;
+  serverHost: string;
+  serverPort: number;
+  configPath: string;
+  deviceId?: string;
+  warnings: string[];
 }
 
 export interface DesktopInfo {
   available: boolean;
   protocol: "rustdesk";
+  linkHostId?: string;
+  crossdesk?: CrossDeskStatus;
   deviceId?: string;
   hostname: string;
   platform: string;
@@ -627,11 +654,314 @@ export async function installRustDeskBinary(options: {
   return { installed: false, warning: "Automatic RustDesk installation is unavailable on this Linux distribution" };
 }
 
+/** Resolve CrossDesk config.ini path across macOS, Windows, WSL, and Linux. */
+export async function resolveCrossDeskConfigPath(options: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+} = {}): Promise<string> {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const resolvedHome = options.home ?? (cleanString(env.HOME) || homedir());
+
+  if (platform === "win32") {
+    const localAppData = cleanString(env.LOCALAPPDATA) ?? join(resolvedHome, "AppData", "Local");
+    return join(localAppData, "CrossDesk", "config.ini");
+  }
+  if (isWsl(platform, env)) {
+    const overrideLocal = cleanString(env.OPL_WINDOWS_LOCALAPPDATA);
+    const convertedOverride = overrideLocal ? windowsPathToWsl(overrideLocal) : undefined;
+    if (convertedOverride) {
+      return posixPath.join(convertedOverride, "CrossDesk", "config.ini");
+    }
+    try {
+      const { stdout } = await execFile("cmd.exe", ["/c", "echo", "%LOCALAPPDATA%"], { timeout: 3000, windowsHide: true, env });
+      const rawLocal = cleanString(stdout.split(/\r?\n/)[0]);
+      if (rawLocal && !rawLocal.includes("%LOCALAPPDATA%")) {
+        const wslLocal = windowsPathToWsl(rawLocal);
+        if (wslLocal && existsSync(posixPath.dirname(wslLocal))) {
+          return posixPath.join(wslLocal, "CrossDesk", "config.ini");
+        }
+      }
+    } catch {
+      // Fall back to Linux XDG cache path if cmd.exe is unavailable in WSL.
+    }
+  }
+  const cacheHome = cleanString(env.XDG_CACHE_HOME) ?? join(resolvedHome, ".cache");
+  return join(cacheHome, "CrossDesk", "config.ini");
+}
+
+/** Locate CrossDesk desktop binary across macOS, Windows, WSL, and Linux PATH. */
+export async function findCrossDeskBinary(options: {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+} = {}): Promise<string | undefined> {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const explicit = cleanString(env.OPL_CROSSDESK_BIN);
+  if (explicit) return findBinary(explicit, env);
+  if (platform === "darwin") {
+    const macBinary = await findBinary("/Applications/CrossDesk.app/Contents/MacOS/CrossDesk", env);
+    if (macBinary) return macBinary;
+  } else if (platform === "win32") {
+    const winBinary = await findBinary("C:\\Program Files\\CrossDesk\\CrossDesk.exe", env);
+    if (winBinary) return winBinary;
+  } else if (isWsl(platform, env)) {
+    const wslWinBin = "/mnt/c/Program Files/CrossDesk/CrossDesk.exe";
+    try {
+      if ((await stat(wslWinBin)).isFile()) return wslWinBin;
+    } catch { /* Fall through to native PATH lookup. */ }
+  }
+  return findBinary("crossdesk", env);
+}
+
+interface ParsedCrossDeskIni {
+  enableSelfHosted?: boolean;
+  signalServerHost?: string;
+  signalServerPort?: number;
+}
+
+async function readCrossDeskIni(filePath: string): Promise<ParsedCrossDeskIni | undefined> {
+  let content: string;
+  try {
+    content = await readFile(filePath, "utf8");
+  } catch {
+    return undefined;
+  }
+  const cleanContent = content.replace(/^\uFEFF/, "");
+  const out: ParsedCrossDeskIni = {};
+  let section = "";
+  for (const rawLine of cleanContent.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith(";")) continue;
+    const secMatch = /^\[([^\]]+)\]$/.exec(trimmed);
+    if (secMatch) {
+      section = secMatch[1].trim().toLowerCase();
+      continue;
+    }
+    if (section && section !== "settings") continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = trimmed.slice(0, eqIdx).trim();
+    const val = trimmed.slice(eqIdx + 1).trim();
+    if (key === "enable_self_hosted") {
+      out.enableSelfHosted = /^(true|1|yes)$/i.test(val);
+    } else if (key === "signal_server_host" && val) {
+      out.signalServerHost = val;
+    } else if (key === "signal_server_port") {
+      const parsedPort = Number.parseInt(val, 10);
+      if (Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535) {
+        out.signalServerPort = parsedPort;
+      }
+    }
+  }
+  return out;
+}
+
+async function writeCrossDeskIni(
+  filePath: string,
+  { serverHost, serverPort, selfHosted = true }: { serverHost: string; serverPort: number; selfHosted?: boolean },
+): Promise<void> {
+  const existing = await readFile(filePath, "utf8").catch(() => "");
+  const cleanHost = serverHost.replace(/[\r\n\0]/g, "").trim();
+  const hasBom = existing.startsWith("\uFEFF");
+  const rawBody = hasBom ? existing.slice(1) : existing;
+  const lines = rawBody ? rawBody.replace(/\r\n/g, "\n").split("\n") : [];
+  while (lines.length > 0 && lines.at(-1) === "") lines.pop();
+
+  const managed = new Map<string, string>([
+    ["enable_self_hosted", selfHosted ? "true" : "false"],
+    ["signal_server_host", cleanHost],
+    ["signal_server_port", String(serverPort)],
+  ]);
+
+  const settingsStart = lines.findIndex(line => line.trim().toLowerCase() === "[settings]");
+  let nextLines: string[];
+  if (settingsStart === -1) {
+    nextLines = [
+      ...lines,
+      ...(lines.length > 0 ? [""] : []),
+      "[Settings]",
+      ...Array.from(managed.entries()).map(([k, v]) => `${k} = ${v}`),
+    ];
+  } else {
+    let settingsEnd = lines.findIndex((line, idx) => idx > settingsStart && /^\[[^\]]+\]\s*$/.test(line.trim()));
+    if (settingsEnd === -1) settingsEnd = lines.length;
+    const seen = new Set<string>();
+    const before = lines.slice(0, settingsStart + 1);
+    const body = lines.slice(settingsStart + 1, settingsEnd).map(line => {
+      const eqIdx = line.indexOf("=");
+      if (eqIdx === -1) return line;
+      const key = line.slice(0, eqIdx).trim();
+      if (managed.has(key)) {
+        seen.add(key);
+        return `${key} = ${managed.get(key)}`;
+      }
+      return line;
+    });
+    while (body.length > 0 && body.at(-1) === "") body.pop();
+    for (const [k, v] of managed.entries()) {
+      if (!seen.has(k)) body.push(`${k} = ${v}`);
+    }
+    const after = lines.slice(settingsEnd);
+    nextLines = [...before, ...body, ...(after.length > 0 ? ["", ...after] : [])];
+  }
+
+  const output = (hasBom ? "\uFEFF" : "") + nextLines.join("\n") + "\n";
+  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
+  const tempPath = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    const file = await open(tempPath, "wx", 0o600);
+    try {
+      await file.writeFile(output, "utf8");
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await rename(tempPath, filePath);
+  } finally {
+    await rm(tempPath, { force: true });
+  }
+}
+
+/** Read local CrossDesk self-hosted status fail-open. */
+export async function readCrossDeskStatus({
+  dataDir,
+  env = process.env,
+  platform = process.platform,
+  home,
+  binaryOverride,
+}: {
+  dataDir?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  home?: string;
+  binaryOverride?: string | null;
+} = {}): Promise<CrossDeskStatus> {
+  const [configPath, binary, stored] = await Promise.all([
+    resolveCrossDeskConfigPath({ platform, env, home }),
+    binaryOverride !== undefined ? Promise.resolve(cleanString(binaryOverride)) : findCrossDeskBinary({ env, platform }),
+    dataDir ? readStoredDesktopState(dataDir) : Promise.resolve(undefined),
+  ]);
+  const ini = await readCrossDeskIni(configPath);
+  const deviceId = normalizeDeviceId(stored?.crossdeskDeviceId);
+  return {
+    installed: Boolean(binary),
+    selfHosted: ini?.enableSelfHosted === true,
+    ...(ini?.signalServerHost ? { serverHost: ini.signalServerHost } : {}),
+    ...(ini?.signalServerPort ? { serverPort: ini.signalServerPort } : {}),
+    ...(ini ? { configPath } : {}),
+    ...(deviceId ? { deviceId } : {}),
+  };
+}
+
+/** Configure local CrossDesk self-hosted settings while preserving existing self-hosted servers unless forceHost=true. */
+export async function configureCrossDesk({
+  dataDir,
+  serverHost = DEFAULT_CROSSDESK_HOST,
+  serverPort = DEFAULT_CROSSDESK_PORT,
+  deviceId: deviceIdInput,
+  forceHost = false,
+  env = process.env,
+  platform = process.platform,
+  home,
+  binaryOverride,
+}: {
+  dataDir: string;
+  serverHost?: string;
+  serverPort?: number;
+  deviceId?: string;
+  forceHost?: boolean;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  home?: string;
+  binaryOverride?: string | null;
+}): Promise<ConfigureCrossDeskResult> {
+  const cleanHost = required(serverHost, "host", 253).trim();
+  if (!Number.isInteger(serverPort) || serverPort < 1 || serverPort > 65535) {
+    throw new LinkError("invalid_link_request", "port must be between 1 and 65535");
+  }
+  const cleanDeviceId = deviceIdInput !== undefined ? normalizeDeviceId(deviceIdInput) : undefined;
+  if (deviceIdInput !== undefined && !cleanDeviceId) {
+    throw new LinkError("invalid_link_request", "deviceId must be 6-32 alphanumeric characters");
+  }
+
+  const [configPath, binary, stored] = await Promise.all([
+    resolveCrossDeskConfigPath({ platform, env, home }),
+    binaryOverride !== undefined ? Promise.resolve(cleanString(binaryOverride)) : findCrossDeskBinary({ env, platform }),
+    readStoredDesktopState(dataDir),
+  ]);
+  const existingIni = await readCrossDeskIni(configPath);
+  const warnings: string[] = [];
+
+  let effectiveHost = cleanHost;
+  let effectivePort = serverPort;
+  let preservedExistingHost = false;
+
+  if (!forceHost && existingIni?.enableSelfHosted === true && existingIni.signalServerHost) {
+    effectiveHost = existingIni.signalServerHost;
+    effectivePort = existingIni.signalServerPort ?? serverPort;
+    preservedExistingHost = true;
+    if (effectiveHost !== cleanHost || effectivePort !== serverPort) {
+      warnings.push(
+        `Preserved existing CrossDesk self-hosted server ${effectiveHost}:${effectivePort} to avoid regenerating device ID; pass --force-host to switch`,
+      );
+    }
+  } else {
+    await writeCrossDeskIni(configPath, { serverHost: effectiveHost, serverPort: effectivePort, selfHosted: true });
+  }
+
+  if (cleanDeviceId) {
+    const stateFile = join(dataDir, DESKTOP_STATE_FILE);
+    const nextState: DesktopConfigState = {
+      schema: DESKTOP_STATE_SCHEMA,
+      protocol: "rustdesk",
+      serverHost: cleanString(stored?.serverHost) ?? DEFAULT_CROSSDESK_HOST,
+      relayHost: cleanString(stored?.relayHost) ?? DEFAULT_CROSSDESK_HOST,
+      apiServer: cleanString(stored?.apiServer) ?? DEFAULT_DESK_ORIGIN,
+      key: cleanString(stored?.key) ?? "",
+      configString: cleanString(stored?.configString) ?? "",
+      deskUrl: cleanString(stored?.deskUrl) ?? DEFAULT_DESK_URL,
+      ...(stored?.deviceId ? { deviceId: stored.deviceId } : {}),
+      ...(typeof stored?.password === "string" && stored.password ? { password: stored.password } : {}),
+      ...(stored?.cliApplied !== undefined ? { cliApplied: stored.cliApplied } : {}),
+      ...(stored?.tomlApplied !== undefined ? { tomlApplied: stored.tomlApplied } : {}),
+      ...(stored?.passwordApplied !== undefined ? { passwordApplied: stored.passwordApplied } : {}),
+      ...(stored?.configApplied !== undefined ? { configApplied: stored.configApplied } : {}),
+      ...(stored?.autoConfigured !== undefined ? { autoConfigured: stored.autoConfigured } : {}),
+      ...(stored?.rustdeskConfigPath ? { rustdeskConfigPath: stored.rustdeskConfigPath } : {}),
+      ...(stored?.linkHostId ? { linkHostId: stored.linkHostId } : {}),
+      crossdeskDeviceId: cleanDeviceId,
+      updatedAt: new Date().toISOString(),
+    };
+    await privateDirectory(dataDir);
+    await writePrivateJson(stateFile, nextState);
+  }
+
+  const effectiveDeviceId = cleanDeviceId ?? normalizeDeviceId(stored?.crossdeskDeviceId);
+  if (!binary) {
+    warnings.push("CrossDesk binary not found; saved configuration only");
+  }
+
+  return {
+    configured: true,
+    ...(preservedExistingHost ? { preservedExistingHost: true } : {}),
+    installed: Boolean(binary),
+    selfHosted: true,
+    serverHost: effectiveHost,
+    serverPort: effectivePort,
+    configPath,
+    ...(effectiveDeviceId ? { deviceId: effectiveDeviceId } : {}),
+    warnings,
+  };
+}
+
 /** Read host RustDesk desktop info fail-open for Noise RPC and local CLI status. */
 export async function readDesktopInfo({
   dataDir,
   includeSecret = false,
   hostName = hostname(),
+  linkHostId,
   env = process.env,
   platform = process.platform,
   binaryOverride,
@@ -640,21 +970,24 @@ export async function readDesktopInfo({
   dataDir: string;
   includeSecret?: boolean;
   hostName?: string;
+  linkHostId?: string;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   binaryOverride?: string | null;
   home?: string;
 }): Promise<DesktopInfo> {
-  const [stored, paths, binary] = await Promise.all([
+  const [stored, paths, binary, crossdesk] = await Promise.all([
     readStoredDesktopState(dataDir),
     resolveTomlPaths({ platform, env, home }),
     binaryOverride !== undefined ? Promise.resolve(cleanString(binaryOverride)) : findRustDeskBinary({ env, platform }),
+    readCrossDeskStatus({ dataDir, env, platform, home }),
   ]);
   const [liveId, liveToml] = await Promise.all([
     readRustDeskDeviceId(binary, { env, platform, home, primaryToml: paths.primaryToml }),
     readRustDesk2Config(paths.networkToml),
   ]);
   const deviceId = liveId ?? normalizeDeviceId(stored?.deviceId);
+  const resolvedLinkHostId = cleanString(linkHostId) ?? cleanString(stored?.linkHostId);
   const available = Boolean(binary || deviceId);
 
   const serverHost = cleanString(liveToml?.customRendezvousServer) ?? cleanString(stored?.serverHost);
@@ -678,6 +1011,8 @@ export async function readDesktopInfo({
   return {
     available,
     protocol: "rustdesk",
+    ...(resolvedLinkHostId ? { linkHostId: resolvedLinkHostId } : {}),
+    crossdesk,
     ...(deviceId ? { deviceId } : {}),
     hostname: hostName,
     platform,

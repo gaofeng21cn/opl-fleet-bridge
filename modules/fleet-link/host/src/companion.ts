@@ -478,6 +478,7 @@ export async function createLinkCompanion({
         dataDir,
         includeSecret: payload.includeSecret === true,
         hostName: host.name,
+        linkHostId: remoteHost?.id ?? host.id,
       });
     }
     if (method === "configureDesktop") {
@@ -496,6 +497,7 @@ export async function createLinkCompanion({
         dataDir,
         includeSecret: true,
         hostName: host.name,
+        linkHostId: remoteHost?.id ?? host.id,
       });
       return { ...configured, info };
     }
