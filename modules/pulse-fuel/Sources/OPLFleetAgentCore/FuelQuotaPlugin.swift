@@ -73,6 +73,16 @@ public struct FuelQuotaPluginSnapshot: Codable, Equatable, Sendable {
     }
   }
 
+  /// Returns `true` when at least one rate window carries a concrete `resetsAt` timestamp
+  /// and every concrete `resetsAt` across present windows is already at or before `now`.
+  public func hasAllWindowsExpired(at now: Date) -> Bool {
+    let windows = [primaryWindow, secondaryWindow].compactMap { $0 }
+    guard !windows.isEmpty else { return false }
+    let resetDates = windows.compactMap(\.resetsAt)
+    guard !resetDates.isEmpty else { return false }
+    return resetDates.allSatisfy { $0 <= now }
+  }
+
   public func withStaleState(isStale: Bool, now: Date) -> FuelQuotaPluginSnapshot {
     func refreshWindow(_ win: SubscriptionRateWindow?) -> SubscriptionRateWindow? {
       guard let win else { return nil }
@@ -960,6 +970,7 @@ private final class ProbeMemoCache: @unchecked Sendable {
     defer { lock.unlock() }
     guard let lastGood else { return nil }
     guard now.timeIntervalSince(lastGood.observedAt) <= maxAge else { return nil }
+    guard !lastGood.snapshot.hasAllWindowsExpired(at: now) else { return nil }
     return lastGood.snapshot.withStaleState(isStale: true, now: now)
   }
 }
@@ -1101,7 +1112,9 @@ public struct CodexBarQuotaPlugin: FuelQuotaPlugin {
         snapshotTTL: maxStaleSnapshotAgeSeconds,
         now: now
       )
-      if let matched = parsed[providerID], matched.hasWindows {
+      if let matched = parsed[providerID], matched.hasWindows,
+        !matched.hasAllWindowsExpired(at: now)
+      {
         return matched.withStaleState(isStale: true, now: now)
       }
     }
@@ -1217,14 +1230,15 @@ public struct CodexBarQuotaPlugin: FuelQuotaPlugin {
       else {
         continue
       }
+      let container = (entry["usage"] as? [String: Any]) ?? entry
       let entryDate =
         AntigravityLocalServerQuotaPlugin.parseTimestamp(
-          entry["updatedAt"] ?? entry["generatedAt"])
+          entry["updatedAt"] ?? entry["generatedAt"]
+            ?? container["updatedAt"] ?? container["generatedAt"])
         ?? outerDate
       if let entryDate, now.timeIntervalSince(entryDate) > snapshotTTL {
         continue
       }
-      let container = (entry["usage"] as? [String: Any]) ?? entry
       if let snap = parseWindowPair(container, pluginID: pluginID, observedAt: entryDate, now: now)
       {
         result[canonical] = snap
@@ -1744,6 +1758,7 @@ private final class CodexOAuthMemoCache: @unchecked Sendable {
     defer { lock.unlock() }
     guard let entry = lastGoodByHome[homeKey] else { return nil }
     guard now.timeIntervalSince(entry.observedAt) <= maxAge else { return nil }
+    guard !entry.snapshot.hasAllWindowsExpired(at: now) else { return nil }
     return entry.snapshot.withStaleState(isStale: true, now: now)
   }
 }
@@ -1751,6 +1766,10 @@ private final class CodexOAuthMemoCache: @unchecked Sendable {
 // MARK: - 3C. Native Gemini App Web Quota Plugin (Safari / Optional Header -> GEMINI_WEB_GRAPHQL)
 
 public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
+  public static let querySignature = "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg="
+  public static let queryVariablesJSON =
+    #"{"includeUsageLimits":true,"g1Request":{"entrypoints":["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER"]},"workspaceRequest":{"recommendationsForSurfaceRequests":[]}}"#
+
   public enum GraphQLParseOutcome: Equatable, Sendable {
     case ok(FuelQuotaPluginSnapshot)
     case retryNextAccount
@@ -2173,75 +2192,194 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
     }.joined(separator: "; ")
   }
 
+  fileprivate static func extractBalancedJSONObjects(from raw: String) -> [Any] {
+    let chars = Array(raw)
+    let count = chars.count
+    var results: [Any] = []
+    var i = 0
+    while i < count {
+      let ch = chars[i]
+      guard ch == "{" || ch == "[" else {
+        i += 1
+        continue
+      }
+      var depth = 0
+      var inString = false
+      var escaped = false
+      var endIdx: Int?
+      for j in i..<count {
+        let c = chars[j]
+        if inString {
+          if escaped {
+            escaped = false
+          } else if c == "\\" {
+            escaped = true
+          } else if c == "\"" {
+            inString = false
+          }
+          continue
+        }
+        if c == "\"" {
+          inString = true
+        } else if c == "{" || c == "[" {
+          depth += 1
+        } else if c == "}" || c == "]" {
+          depth -= 1
+          if depth == 0 {
+            endIdx = j + 1
+            break
+          }
+        }
+      }
+      guard let endIdx else { break }
+      let slice = String(chars[i..<endIdx])
+      if let parsed = try? JSONSerialization.jsonObject(with: Data(slice.utf8)) {
+        results.append(parsed)
+        i = endIdx
+      } else {
+        i += 1
+      }
+    }
+    return results
+  }
+
+  fileprivate static func extractGraphQLChunks(from text: String) -> [[String: Any]] {
+    var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleaned.hasPrefix(")]}'") {
+      cleaned = String(cleaned.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    guard !cleaned.isEmpty else { return [] }
+
+    var topValues: [Any] = []
+    if let single = try? JSONSerialization.jsonObject(with: Data(cleaned.utf8)) {
+      topValues.append(single)
+    } else {
+      let strippedLines = cleaned
+        .components(separatedBy: .newlines)
+        .map { line -> String in
+          let trimmed = line.trimmingCharacters(in: .whitespaces)
+          if trimmed.hasPrefix(")]}'") {
+            return String(trimmed.dropFirst(4))
+          }
+          return line
+        }
+        .joined(separator: "\n")
+      topValues.append(contentsOf: extractBalancedJSONObjects(from: strippedLines))
+    }
+
+    var chunks: [[String: Any]] = []
+    func appendChunk(_ raw: Any) {
+      guard let dict = raw as? [String: Any] else { return }
+      chunks.append(dict)
+      if let incremental = dict["incremental"] as? [[String: Any]] {
+        chunks.append(contentsOf: incremental)
+      }
+    }
+    for value in topValues {
+      if let arr = value as? [Any] {
+        for item in arr { appendChunk(item) }
+      } else {
+        appendChunk(value)
+      }
+    }
+    return chunks
+  }
+
   public static func parseGraphQLResponseData(
     _ data: Data,
     pluginID: String = "gemini-web",
     now: Date = Date()
   ) -> GraphQLParseOutcome {
-    guard var text = String(data: data, encoding: .utf8) else {
+    guard let text = String(data: data, encoding: .utf8) else {
       return .invalid
     }
-    text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    if text.hasPrefix(")]}'") {
-      text = String(text.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    guard !text.isEmpty,
-      let json = try? JSONSerialization.jsonObject(with: Data(text.utf8))
-    else {
+    let chunks = extractGraphQLChunks(from: text)
+    guard !chunks.isEmpty else {
       return .invalid
     }
 
-    let entry: [String: Any]?
-    if let arr = json as? [[String: Any]] {
-      entry = arr.first { ($0["data"] as? [String: Any])?.keys.contains("viewer") == true }
-    } else if let dict = json as? [String: Any],
-      (dict["data"] as? [String: Any])?.keys.contains("viewer") == true
-    {
-      entry = dict
-    } else {
-      entry = nil
+    let viewerChunks = chunks.filter {
+      ($0["data"] as? [String: Any])?.keys.contains("viewer") == true
     }
-    guard let entry, let dataObj = entry["data"] as? [String: Any] else {
-      return .invalid
-    }
-
-    if dataObj["viewer"] is NSNull {
-      return .signedOut
-    }
-    guard let viewer = dataObj["viewer"] as? [String: Any] else {
-      return .invalid
-    }
-
-    let rpcs = viewer["rpcs"] as? [String: Any]
-    if rpcs?["getUsageInfo"] is NSNull {
-      let errors = (entry["errors"] as? [[String: Any]]) ?? []
-      let usageErrors = errors.filter { err in
-        (err["path"] as? [String]) == ["viewer", "rpcs", "getUsageInfo"]
+    let hasDeferredViewerPath = chunks.contains { chunk in
+      guard let path = chunk["path"] as? [Any], let first = path.first as? String else {
+        return false
       }
-      if !usageErrors.isEmpty,
-        usageErrors.allSatisfy({ err in
-          let code =
-            ((err["extensions"] as? [String: Any])?["status"] as? [String: Any])?["code"]
-            as? NSNumber
-          return code?.intValue == 7 || code?.intValue == 16
-        })
-      {
-        return .retryNextAccount
-      }
+      return first == "viewer"
+    }
+    guard !viewerChunks.isEmpty || hasDeferredViewerPath else {
       return .invalid
     }
 
-    guard
-      let snap = SidecarDirectoryQuotaPlugin.parseGeminiAppPools(
-        entry,
+    var viewers: [[String: Any]] = []
+    for vc in viewerChunks {
+      guard let dataObj = vc["data"] as? [String: Any] else { continue }
+      if dataObj["viewer"] is NSNull {
+        return .signedOut
+      }
+      guard let viewer = dataObj["viewer"] as? [String: Any] else {
+        return .invalid
+      }
+      viewers.append(viewer)
+    }
+
+    var rawPools: [[String: Any]] = []
+    for chunk in chunks {
+      if let dataObj = chunk["data"] as? [String: Any] {
+        SidecarDirectoryQuotaPlugin.collectGeminiUsagePools(from: dataObj, into: &rawPools)
+        if let path = chunk["path"] as? [Any],
+          path.contains(where: { ($0 as? String) == "getUsageInfo" }),
+          let directPools = dataObj["pools"] as? [[String: Any]]
+        {
+          rawPools.append(contentsOf: directPools)
+        }
+      }
+    }
+
+    if !rawPools.isEmpty,
+      let snap = SidecarDirectoryQuotaPlugin.parseGeminiAppPoolArray(
+        rawPools,
         pluginID: pluginID,
         observedAt: now,
         now: now
       )
-    else {
-      return .invalid
+    {
+      return .ok(snap)
     }
-    return .ok(snap)
+
+    var usageErrors: [[String: Any]] = []
+    for chunk in chunks {
+      guard let errors = chunk["errors"] as? [[String: Any]] else { continue }
+      for err in errors {
+        if let path = err["path"] as? [Any],
+          path.contains(where: { ($0 as? String) == "getUsageInfo" })
+        {
+          usageErrors.append(err)
+        }
+      }
+    }
+    if !usageErrors.isEmpty,
+      usageErrors.allSatisfy({ err in
+        let code =
+          ((err["extensions"] as? [String: Any])?["status"] as? [String: Any])?["code"]
+          as? NSNumber
+        return code?.intValue == 7 || code?.intValue == 16
+      })
+    {
+      return .retryNextAccount
+    }
+
+    if !viewers.isEmpty,
+      viewers.allSatisfy({ v in
+        v.keys.contains("if_can_see_usage_limits")
+          && (v["if_can_see_usage_limits"] is NSNull)
+          && v["rpcs"] == nil
+      })
+    {
+      return .retryNextAccount
+    }
+
+    return .invalid
   }
 
   private static func fetchUsageGraphQL(
@@ -2249,9 +2387,8 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
     cookieHeader: String
   ) -> (statusCode: Int, location: String?, body: Data)? {
     #if os(macOS)
-      let signature = "2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g="
-      let variables =
-        #"{"g1Request":{"entrypoints":["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER"]},"workspaceRequest":{"recommendationsForSurfaceRequests":[]}}"#
+      let signature = Self.querySignature
+      let variables = Self.queryVariablesJSON
       var components = URLComponents()
       components.scheme = "https"
       components.host = "gemini.google.com"
@@ -2399,6 +2536,7 @@ private final class GeminiWebMemoCache: @unchecked Sendable {
     defer { lock.unlock() }
     guard let entry = lastGoodByKey[key] else { return nil }
     guard now.timeIntervalSince(entry.observedAt) <= maxAge else { return nil }
+    guard !entry.snapshot.hasAllWindowsExpired(at: now) else { return nil }
     return entry.snapshot.withStaleState(isStale: true, now: now)
   }
 }
@@ -2482,7 +2620,13 @@ public struct SidecarDirectoryQuotaPlugin: FuelQuotaPlugin {
         snapshotTTL: maxAge,
         now: now
       ) {
-        return isStale ? snap.withStaleState(isStale: true, now: now) : snap
+        if isStale {
+          if snap.hasAllWindowsExpired(at: now) {
+            continue
+          }
+          return snap.withStaleState(isStale: true, now: now)
+        }
+        return snap
       }
     }
     return nil
@@ -2527,6 +2671,25 @@ public struct SidecarDirectoryQuotaPlugin: FuelQuotaPlugin {
     return nil
   }
 
+  fileprivate static func collectGeminiUsagePools(
+    from node: [String: Any],
+    into sink: inout [[String: Any]],
+    depth: Int = 0
+  ) {
+    guard depth <= 8 else { return }
+    if let usageInfo = node["getUsageInfo"] as? [String: Any],
+      let pools = usageInfo["pools"] as? [[String: Any]]
+    {
+      sink.append(contentsOf: pools)
+    }
+    for (key, value) in node {
+      if key == "pools" || key == "errors" { continue }
+      if let child = value as? [String: Any] {
+        collectGeminiUsagePools(from: child, into: &sink, depth: depth + 1)
+      }
+    }
+  }
+
   /// Parses Gemini App (`gemini.google.com/usage`) `GXU_FIVE_HOURLY` & `GXU_WEEKLY` budget pools.
   public static func parseGeminiAppPools(
     _ root: [String: Any],
@@ -2534,11 +2697,32 @@ public struct SidecarDirectoryQuotaPlugin: FuelQuotaPlugin {
     observedAt: Date? = nil,
     now: Date = Date()
   ) -> FuelQuotaPluginSnapshot? {
-    let pools: [[String: Any]]? =
-      (root["pools"] as? [[String: Any]])
-      ?? (((((root["data"] as? [String: Any])?["viewer"] as? [String: Any])?["rpcs"]
-        as? [String: Any])?["getUsageInfo"] as? [String: Any])?["pools"] as? [[String: Any]])
-    guard let pools, !pools.isEmpty else { return nil }
+    var collected: [[String: Any]] = []
+    if let directPools = root["pools"] as? [[String: Any]] {
+      collected.append(contentsOf: directPools)
+    }
+    collectGeminiUsagePools(from: root, into: &collected)
+    if let chunks = root["incremental"] as? [[String: Any]] {
+      for chunk in chunks {
+        collectGeminiUsagePools(from: chunk, into: &collected)
+      }
+    }
+    guard !collected.isEmpty else { return nil }
+    return parseGeminiAppPoolArray(
+      collected,
+      pluginID: pluginID,
+      observedAt: observedAt,
+      now: now
+    )
+  }
+
+  fileprivate static func parseGeminiAppPoolArray(
+    _ pools: [[String: Any]],
+    pluginID: String,
+    observedAt: Date?,
+    now: Date
+  ) -> FuelQuotaPluginSnapshot? {
+    guard !pools.isEmpty else { return nil }
 
     var primary: SubscriptionRateWindow?
     var secondary: SubscriptionRateWindow?
@@ -2574,6 +2758,7 @@ public struct SidecarDirectoryQuotaPlugin: FuelQuotaPlugin {
           ?? pool["windowRefreshesAt"]
           ?? pool["window_refreshes_at"]
           ?? pool["resetsAt"]
+          ?? pool["resets_at"]
       )
 
       let makeWin = { (label: String) -> SubscriptionRateWindow in
@@ -2590,9 +2775,9 @@ public struct SidecarDirectoryQuotaPlugin: FuelQuotaPlugin {
         )
       }
 
-      if poolType.contains("GXU_FIVE_HOURLY") || poolType.contains("5H") {
+      if primary == nil && (poolType.contains("GXU_FIVE_HOURLY") || poolType.contains("5H")) {
         primary = makeWin("5h 会话窗口")
-      } else if poolType.contains("GXU_WEEKLY") || poolType.contains("WEEKLY") {
+      } else if secondary == nil && (poolType.contains("GXU_WEEKLY") || poolType.contains("WEEKLY")) {
         secondary = makeWin("7d 周限额")
       }
     }

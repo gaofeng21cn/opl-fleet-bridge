@@ -5,7 +5,15 @@ import { requestDaemon } from './daemon-client.ts';
 import { executeRemoteComputeTool, remoteToolTimeout, remoteTools } from './remote-compute.ts';
 
 type Fields = Record<string, unknown>;
-export const serverInfo = { name: 'opl-remote-compute', version: '0.3.7' };
+const PACKAGE_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '1.0.18';
+  } catch {
+    return '1.0.18';
+  }
+})();
+export const serverInfo = { name: 'opl-remote-compute', version: PACKAGE_VERSION };
 let initializedClientCarrier: string | undefined;
 
 export function normalizeCarrierName(raw: unknown): string | undefined {

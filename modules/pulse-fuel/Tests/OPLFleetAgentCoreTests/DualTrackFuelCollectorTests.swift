@@ -1259,4 +1259,211 @@ final class DualTrackFuelCollectorTests: XCTestCase {
     XCTAssertNil(presentGemini.primaryWindow)
     XCTAssertNil(presentGemini.secondaryWindow)
   }
+
+  func testGeminiWebGraphQLV2DeferProtocolAndAllExpiredStaleCacheFallsBackToPendingRefresh() throws {
+    // 1. Verify updated query signature and variables include `includeUsageLimits: true`
+    XCTAssertEqual(
+      GeminiWebQuotaPlugin.querySignature,
+      "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg="
+    )
+    let varsData = try XCTUnwrap(GeminiWebQuotaPlugin.queryVariablesJSON.data(using: .utf8))
+    let varsObj = try XCTUnwrap(
+      try JSONSerialization.jsonObject(with: varsData) as? [String: Any]
+    )
+    XCTAssertEqual(varsObj["includeUsageLimits"] as? Bool, true)
+
+    let now = Date(timeIntervalSince1970: 1_796_900_000)
+    let iso = ISO8601DateFormatter()
+    let r5hISO = iso.string(from: now.addingTimeInterval(3 * 3600))
+    let r7dISO = iso.string(from: now.addingTimeInterval(5 * 86_400))
+
+    // 2. Parse new `viewer.if_can_see_usage_limits.rpcs` + `@defer` chunked response
+    let deferredV2Body = Data(
+      """
+      )]}'
+      [
+        {
+          "data": {
+            "viewer": {
+              "if_can_see_usage_limits": {
+                "rpcs": {
+                  "id": "ViewerRpcs__viewer_rpcs_v1"
+                }
+              }
+            }
+          },
+          "path": []
+        },
+        {
+          "data": {
+            "__typename": "ViewerRpcs",
+            "getUsageInfo": {
+              "subscriptionTier": "TIER1",
+              "pools": [
+                { "poolType": "GXU_FIVE_HOURLY", "percentageUsed": 0.31, "gxu": { "windowRefreshesAt": "\(r5hISO)" } },
+                { "poolType": "GXU_WEEKLY", "percentageUsed": 0.48, "gxu": { "windowRefreshesAt": "\(r7dISO)" } }
+              ]
+            }
+          },
+          "path": ["viewer", "if_can_see_usage_limits", "rpcs", "__defer__:0:UsagePage_usageLimitsViewer$defer$UsageLimitsSection_rpcs"]
+        }
+      ]
+      """.utf8
+    )
+    switch GeminiWebQuotaPlugin.parseGraphQLResponseData(deferredV2Body, now: now) {
+    case .ok(let snap):
+      XCTAssertEqual(try XCTUnwrap(snap.primaryWindow?.remainingPercent), 69.0, accuracy: 0.01)
+      XCTAssertEqual(try XCTUnwrap(snap.secondaryWindow?.remainingPercent), 52.0, accuracy: 0.01)
+    default:
+      XCTFail("Expected .ok outcome for @defer v2 GraphQL response")
+    }
+
+    // 3. New error path (`if_can_see_usage_limits.rpcs.getUsageInfo`) & `if_can_see_usage_limits: null` return `.retryNextAccount`
+    let v2PermErrBody = Data(
+      """
+      [
+        {
+          "data": {
+            "viewer": {
+              "if_can_see_usage_limits": {
+                "rpcs": { "getUsageInfo": null },
+                "if_extra_usage_enabled": { "rpcs": { "getUsageInfo": null } }
+              }
+            }
+          },
+          "errors": [
+            { "path": ["viewer", "if_can_see_usage_limits", "rpcs", "getUsageInfo"], "extensions": { "status": { "code": 7 } } },
+            { "path": ["viewer", "if_can_see_usage_limits", "if_extra_usage_enabled", "rpcs", "getUsageInfo"], "extensions": { "status": { "code": 7 } } }
+          ],
+          "path": []
+        }
+      ]
+      """.utf8
+    )
+    XCTAssertEqual(
+      GeminiWebQuotaPlugin.parseGraphQLResponseData(v2PermErrBody, now: now),
+      .retryNextAccount
+    )
+
+    let dasherNullLimits = Data(
+      #"[{"data":{"viewer":{"if_can_see_usage_limits":null}},"path":[]}]"#.utf8
+    )
+    XCTAssertEqual(
+      GeminiWebQuotaPlugin.parseGraphQLResponseData(dasherNullLimits, now: now),
+      .retryNextAccount
+    )
+
+    // 4. Stale `.codexbar-cli-cache.json` and stale `gemini_app.json` whose windows have ALL expired
+    //    must fall back to `"Google AI 订阅 · 待刷新"` instead of fake 100% `"已重置"`.
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("dual-track-all-expired-stale-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let staleDir = root.appendingPathComponent(".local/state/opl-fleet/fuel-plugins", isDirectory: true)
+    try FileManager.default.createDirectory(at: staleDir, withIntermediateDirectories: true)
+
+    let staleCacheTime = now.addingTimeInterval(-2 * 86_400)
+    let staleUpdatedISO = iso.string(from: staleCacheTime)
+    let expired5hISO = iso.string(from: now.addingTimeInterval(-40 * 3600))
+    let expired7dISO = iso.string(from: now.addingTimeInterval(-12 * 3600))
+
+    // Case A: Stale `.codexbar-cli-cache.json` (reproducing 12-07 stale cache on 12-10)
+    let cliCacheURL = staleDir.appendingPathComponent(".codexbar-cli-cache.json")
+    let staleCliCacheJSON = """
+      [
+        {
+          "source": "Gemini app",
+          "provider": "gemini",
+          "usage": {
+            "updatedAt": "\(staleUpdatedISO)",
+            "primary": { "windowMinutes": 300, "usedPercent": 24.0, "resetsAt": "\(expired5hISO)" },
+            "secondary": { "windowMinutes": 10080, "usedPercent": 54.73, "resetsAt": "\(expired7dISO)" }
+          }
+        }
+      ]
+      """
+    try Data(staleCliCacheJSON.utf8).write(to: cliCacheURL)
+    try FileManager.default.setAttributes(
+      [.modificationDate: staleCacheTime],
+      ofItemAtPath: cliCacheURL.path
+    )
+
+    let collector = DualTrackFuelCollector(
+      homeDirectory: root,
+      enableLiveAntigravityServerProbe: false,
+      snapshotTTL: 45 * 60
+    )
+    let fromExpiredCliCache = collector.collect(now: now)
+    let pendingFromCliCache = try XCTUnwrap(
+      fromExpiredCliCache.first { $0.providerID == FuelProviderID.geminiApp }
+    )
+    XCTAssertEqual(pendingFromCliCache.accountOrEndpointLabel, "Google AI 订阅 · 待刷新")
+    XCTAssertNil(pendingFromCliCache.primaryWindow)
+    XCTAssertNil(pendingFromCliCache.secondaryWindow)
+
+    // Case B: Stale `gemini_app.json` sidecar with all windows expired also falls back to pending refresh
+    let sidecarURL = staleDir.appendingPathComponent("gemini_app.json")
+    let staleSidecarJSON = """
+      {
+        "schema": "opl.fleet.fuel.sidecar.v1",
+        "provider": "gemini_app",
+        "updatedAt": "\(staleUpdatedISO)",
+        "primary": { "windowMinutes": 300, "usedPercent": 35.0, "resetsAt": "\(expired5hISO)" },
+        "secondary": { "windowMinutes": 10080, "usedPercent": 62.0, "resetsAt": "\(expired7dISO)" }
+      }
+      """
+    try Data(staleSidecarJSON.utf8).write(to: sidecarURL)
+    let fromExpiredSidecar = collector.collect(now: now)
+    let pendingFromSidecar = try XCTUnwrap(
+      fromExpiredSidecar.first { $0.providerID == FuelProviderID.geminiApp }
+    )
+    XCTAssertEqual(pendingFromSidecar.accountOrEndpointLabel, "Google AI 订阅 · 待刷新")
+    XCTAssertNil(pendingFromSidecar.primaryWindow)
+    XCTAssertNil(pendingFromSidecar.secondaryWindow)
+
+    // Case C: In-memory `GeminiWebQuotaPlugin` backoff memo cache also drops lastGood once all windows expire
+    let cfgDir = root.appendingPathComponent(".config/opl-fleet", isDirectory: true)
+    try FileManager.default.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+    try Data("SID=sid-ok; __Secure-1PSID=psid-ok".utf8)
+      .write(to: cfgDir.appendingPathComponent("gemini-app-header.txt"))
+    try FileManager.default.removeItem(at: sidecarURL)
+    try FileManager.default.removeItem(at: cliCacheURL)
+
+    final class ModeBox: @unchecked Sendable {
+      var succeed = true
+    }
+    let mode = ModeBox()
+    let short5hISO = iso.string(from: now.addingTimeInterval(600))
+    let short7dISO = iso.string(from: now.addingTimeInterval(1200))
+    let shortOkBody = Data(
+      """
+      [{"data":{"viewer":{"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"pools":[
+        {"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.2,"gxu":{"windowRefreshesAt":"\(short5hISO)"}},
+        {"poolType":"GXU_WEEKLY","percentageUsed":0.5,"gxu":{"windowRefreshesAt":"\(short7dISO)"}}
+      ]}}}}},"path":[]}]
+      """.utf8
+    )
+    let webPlugin = GeminiWebQuotaPlugin(
+      homeDirectory: root,
+      refreshInterval: 60,
+      enableLiveNetworkProbe: false,
+      customFetcher: { _, _ in
+        mode.succeed ? (200, nil, shortOkBody) : nil
+      }
+    )
+    let initialSnap = try XCTUnwrap(webPlugin.fetchQuota(for: FuelProviderID.geminiApp, now: now))
+    XCTAssertFalse(initialSnap.isStale)
+    mode.succeed = false
+    // At +900s: 5h expired (600s), 7d still valid (1200s) -> stale snapshot retained
+    let partialStale = try XCTUnwrap(
+      webPlugin.fetchQuota(for: FuelProviderID.geminiApp, now: now.addingTimeInterval(900))
+    )
+    XCTAssertTrue(partialStale.isStale)
+    XCTAssertEqual(partialStale.primaryWindow?.resetHint, "已重置")
+    XCTAssertEqual(try XCTUnwrap(partialStale.secondaryWindow?.remainingPercent), 50.0, accuracy: 0.01)
+    // At +1800s: both 5h and 7d expired -> nil instead of fake 100%
+    XCTAssertNil(
+      webPlugin.fetchQuota(for: FuelProviderID.geminiApp, now: now.addingTimeInterval(1800))
+    )
+  }
 }

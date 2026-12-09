@@ -12,6 +12,8 @@ import {
   executeRemoteComputeTool,
   extractAntigravityQuotaSidecar,
   extractCodexOAuthQuotaSidecar,
+  GEMINI_WEB_GRAPHQL_QUERY_SIGNATURE,
+  GEMINI_WEB_GRAPHQL_VARIABLES,
   mergeFuelQuotaEntries,
   parseGeminiWebGraphQLResponse,
   parseSafariBinaryCookiesForDomains,
@@ -1925,5 +1927,221 @@ exit 1
 
   const gqlSignedOutBody = `)]}'\n${JSON.stringify([{ data: { viewer: null } }])}`;
   assert.equal(parseGeminiWebGraphQLResponse(gqlSignedOutBody).status, 'signed_out');
+});
+
+test('Gemini Web GraphQL v2 signature, includeUsageLimits, @defer chunks, expired cache eviction, and sync-gemini-app-quota.py parity', () => {
+  assert.equal(
+    GEMINI_WEB_GRAPHQL_QUERY_SIGNATURE,
+    '2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=',
+  );
+  assert.equal(GEMINI_WEB_GRAPHQL_VARIABLES.includeUsageLimits, true);
+
+  // 1. New inline `viewer.if_can_see_usage_limits.rpcs.getUsageInfo` + duplicated `if_extra_usage_enabled` pools
+  const inlineV2Body = JSON.stringify([
+    {
+      data: {
+        viewer: {
+          if_can_see_usage_limits: {
+            rpcs: {
+              getUsageInfo: {
+                subscriptionTier: 'TIER1',
+                pools: [
+                  { poolType: 'GXU_FIVE_HOURLY', percentageUsed: 0.18, gxu: { windowRefreshesAt: '2026-12-10T04:00:00Z' } },
+                  { poolType: 'GXU_WEEKLY', percentageUsed: 0.41, gxu: { windowRefreshesAt: '2026-12-15T00:00:00Z' } },
+                ],
+              },
+            },
+            if_extra_usage_enabled: {
+              __typename: 'Viewer',
+              rpcs: {
+                getUsageInfo: {
+                  subscriptionTier: 'TIER1',
+                  pools: [
+                    { poolType: 'GXU_FIVE_HOURLY', percentageUsed: 0.18, gxu: { windowRefreshesAt: '2026-12-10T04:00:00Z' } },
+                    { poolType: 'GXU_WEEKLY', percentageUsed: 0.41, gxu: { windowRefreshesAt: '2026-12-15T00:00:00Z' } },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      },
+      path: [],
+    },
+  ]);
+  const parsedInlineV2 = parseGeminiWebGraphQLResponse(inlineV2Body, '2026-12-10T00:00:00Z');
+  assert.equal(parsedInlineV2.status, 'ok');
+  if (parsedInlineV2.status === 'ok') {
+    assert.equal((parsedInlineV2.payload.pools as unknown[]).length, 2);
+    assert.ok(Math.abs((parsedInlineV2.payload.primary as { usedPercent: number }).usedPercent - 18) < 0.01);
+    assert.ok(Math.abs((parsedInlineV2.payload.secondary as { usedPercent: number }).usedPercent - 41) < 0.01);
+  }
+
+  // 2. `@defer` chunked response (root chunk + deferred ViewerRpcs chunk + standard `incremental` chunk)
+  const deferredBody = `)]}'\n${JSON.stringify([
+    {
+      data: {
+        viewer: {
+          if_can_see_usage_limits: {
+            rpcs: { id: 'ViewerRpcs__viewer_rpcs_v1' },
+          },
+        },
+      },
+      path: [],
+    },
+    {
+      data: {
+        __typename: 'ViewerRpcs',
+        getUsageInfo: {
+          subscriptionTier: 'TIER1',
+          pools: [
+            { poolType: 'GXU_FIVE_HOURLY', percentageUsed: 0.32, gxu: { windowRefreshesAt: '2026-12-10T05:00:00Z' } },
+          ],
+        },
+      },
+      path: [
+        'viewer',
+        'if_can_see_usage_limits',
+        'rpcs',
+        '__defer__:0:UsagePage_usageLimitsViewer$defer$UsageLimitsSection_rpcs',
+      ],
+    },
+    {
+      incremental: [
+        {
+          data: {
+            pools: [
+              { poolType: 'GXU_WEEKLY', percentageUsed: 0.63, gxu: { windowRefreshesAt: '2026-12-16T00:00:00Z' } },
+            ],
+          },
+          path: ['viewer', 'if_can_see_usage_limits', 'rpcs', 'getUsageInfo', '__defer__:1:pools'],
+        },
+      ],
+      hasNext: false,
+    },
+  ])}`;
+  const parsedDeferred = parseGeminiWebGraphQLResponse(deferredBody, '2026-12-10T00:00:00Z');
+  assert.equal(parsedDeferred.status, 'ok');
+  if (parsedDeferred.status === 'ok') {
+    assert.ok(Math.abs((parsedDeferred.payload.primary as { usedPercent: number }).usedPercent - 32) < 0.01);
+    assert.ok(Math.abs((parsedDeferred.payload.secondary as { usedPercent: number }).usedPercent - 63) < 0.01);
+  }
+
+  // 3. New error path & Dasher `if_can_see_usage_limits: null` trigger `retry_next_account`
+  const v2PermDeniedBody = JSON.stringify([
+    {
+      data: {
+        viewer: {
+          if_can_see_usage_limits: {
+            rpcs: { getUsageInfo: null },
+            if_extra_usage_enabled: { rpcs: { getUsageInfo: null } },
+          },
+        },
+      },
+      errors: [
+        {
+          path: ['viewer', 'if_can_see_usage_limits', 'rpcs', 'getUsageInfo'],
+          extensions: { status: { code: 7 } },
+        },
+        {
+          path: ['viewer', 'if_can_see_usage_limits', 'if_extra_usage_enabled', 'rpcs', 'getUsageInfo'],
+          extensions: { status: { code: 7 } },
+        },
+      ],
+      path: [],
+    },
+  ]);
+  assert.equal(parseGeminiWebGraphQLResponse(v2PermDeniedBody).status, 'retry_next_account');
+
+  const dasherNullLimitsBody = JSON.stringify([
+    { data: { viewer: { if_can_see_usage_limits: null } }, path: [] },
+  ]);
+  assert.equal(parseGeminiWebGraphQLResponse(dasherNullLimitsBody).status, 'retry_next_account');
+
+  // 4. mergeFuelQuotaEntries drops prior entries whose windows have ALL expired or whose updatedAt is stale
+  const nowMs = Date.parse('2026-12-10T00:00:00Z');
+  const expiredGeminiPrev = [
+    {
+      provider: 'gemini',
+      source: 'Gemini app',
+      usage: {
+        updatedAt: '2026-12-07T04:46:51Z',
+        primary: { windowMinutes: 300, usedPercent: 24, resetsAt: '2026-12-07T08:36:39Z' },
+        secondary: { windowMinutes: 10080, usedPercent: 54.73, resetsAt: '2026-12-08T18:36:39Z' },
+      },
+    },
+  ];
+  const mergedAfterExpiry = mergeFuelQuotaEntries(
+    [{ provider: 'codex', source: 'oauth', primary: { usedPercent: 3 } }],
+    expiredGeminiPrev,
+    true,
+    nowMs,
+  );
+  assert.deepEqual(mergedAfterExpiry.map((e) => e.provider), ['codex']);
+
+  // 5. sync-gemini-app-quota.py parity (v2 signature, includeUsageLimits, @defer, /u/0 -> /u/1 retry & legacy compat)
+  const pyScript = path.resolve(repo, '..', 'pulse-fuel', 'scripts', 'sync-gemini-app-quota.py');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-py-gemini-sync-'));
+  try {
+    const headerFile = path.join(tmpDir, 'header.txt');
+    const outDir = path.join(tmpDir, 'fuel-plugins');
+    fs.writeFileSync(headerFile, 'SID=sid-test; __Secure-1PSID=psid-test', { mode: 0o600 });
+
+    const pyTest = spawnSync(
+      'python3',
+      [
+        '-c',
+        [
+          'import importlib.util, io, json, os, urllib.parse, urllib.request',
+          `spec = importlib.util.spec_from_file_location("sync_mod", ${JSON.stringify(pyScript)})`,
+          'mod = importlib.util.module_from_spec(spec)',
+          'spec.loader.exec_module(mod)',
+          'assert mod.QUERY_ID == "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg="',
+          'assert mod.VARIABLES.get("includeUsageLimits") is True',
+          '# Legacy format compatibility',
+          'st_leg, pay_leg = mod.parse_gemini_graphql_response(")]}' + "'" + '\\n" + json.dumps([{"data":{"viewer":{"rpcs":{"getUsageInfo":{"pools":[{"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.25,"gxu":{"windowRefreshesAt":"2026-12-10T05:00:00Z"}}]}}}}}]), "2026-12-10T00:00:00Z")',
+          'assert st_leg == "ok" and abs(pay_leg["primary"]["usedPercent"] - 25.0) < 0.01',
+          '# Mock opener verifying /u/0 retry -> /u/1 @defer success',
+          'seen_urls = []',
+          'class FakeResp:',
+          '    def __init__(self, body): self.status = 200; self._b = body.encode("utf-8")',
+          '    def read(self): return self._b',
+          '    def __enter__(self): return self',
+          '    def __exit__(self, *a): return False',
+          'class FakeOpener:',
+          '    def open(self, req, timeout=8):',
+          '        seen_urls.append(req.full_url)',
+          '        parsed_u = urllib.parse.urlparse(req.full_url)',
+          '        qs = urllib.parse.parse_qs(parsed_u.query)',
+          '        assert qs["query_signature"][0] == mod.QUERY_ID',
+          '        assert json.loads(qs["variables"][0])["includeUsageLimits"] is True',
+          '        if "/u/1/" not in parsed_u.path:',
+          `            return FakeResp(${JSON.stringify(v2PermDeniedBody)})`,
+          `        return FakeResp(${JSON.stringify(deferredBody)})`,
+          'urllib.request.build_opener = lambda *a: FakeOpener()',
+          'assert mod.main() == 0',
+          'assert len(seen_urls) == 2 and "/u/1/" in seen_urls[1]',
+        ].join('\n'),
+      ],
+      {
+        env: {
+          ...process.env,
+          OPL_GEMINI_APP_HEADER_FILE: headerFile,
+          OPL_FLEET_FUEL_PLUGIN_DIR: outDir,
+        },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(pyTest.status, 0, pyTest.stderr || pyTest.stdout);
+    const pySidecar = path.join(outDir, 'gemini_app.json');
+    assert.equal(fs.existsSync(pySidecar), true);
+    assert.equal(fs.statSync(pySidecar).mode & 0o777, 0o600);
+    const pyWritten = JSON.parse(fs.readFileSync(pySidecar, 'utf8'));
+    assert.equal(pyWritten.provider, 'gemini_app');
+    assert.ok(Math.abs(pyWritten.primary.usedPercent - 32) < 0.01);
+    assert.ok(Math.abs(pyWritten.secondary.usedPercent - 63) < 0.01);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
