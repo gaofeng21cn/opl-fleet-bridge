@@ -33,7 +33,14 @@ import {
 import { executeRunnerTool } from './runner-core.ts';
 import type { RunnerToolArgs } from './runner-core.ts';
 
-export const DAEMON_VERSION = '0.3.7';
+export const DAEMON_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '1.0.18';
+  } catch {
+    return '1.0.18';
+  }
+})();
 const MAX_RPC_LINE_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_BRIDGE_STATE_DIR = '/tmp/opl-gemini-companion';
 const DEFAULT_STATE_KEEPALIVE_MS = 60_000;

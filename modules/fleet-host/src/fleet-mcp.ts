@@ -18,9 +18,18 @@ import type { RunnerToolArgs } from './runner-core.ts';
 
 type Fields = Record<string, unknown>;
 
+const PACKAGE_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '1.0.18';
+  } catch {
+    return '1.0.18';
+  }
+})();
+
 export const FLEET_SERVER_INFO = {
   name: 'opl-fleet-mcp',
-  version: '0.3.7',
+  version: PACKAGE_VERSION,
 };
 
 const runnerToolNames = new Set(buildRunnerTools(['codex']).map((t) => t.name));

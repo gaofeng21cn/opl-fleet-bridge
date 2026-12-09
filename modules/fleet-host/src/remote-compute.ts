@@ -3341,10 +3341,43 @@ export function hasLocalFullDiskAccess(userHome = home()): boolean {
   return false;
 }
 
+function isCachedFuelEntryStillViable(entry: Fields, nowMs: number): boolean {
+  if (entry.error) return false;
+  const usage = object(entry.usage);
+  const tsIso = parseIsoOrEpochToIso(
+    entry.updatedAt ?? entry.generatedAt ?? usage.updatedAt ?? usage.generatedAt,
+  );
+  if (tsIso !== undefined) {
+    const tsMs = Date.parse(tsIso);
+    if (Number.isFinite(tsMs) && nowMs - tsMs > 45 * 60_000) {
+      return false;
+    }
+  }
+
+  const container = Object.keys(usage).length > 0 ? usage : entry;
+  const resetTimes: number[] = [];
+  for (const key of ['primary', 'secondary'] as const) {
+    const win = object(container[key]);
+    const resetIso = parseIsoOrEpochToIso(
+      win.resetsAt ?? win.resets_at ?? win.resetAt ?? win.reset_at,
+    );
+    if (!resetIso) continue;
+    const resetMs = Date.parse(resetIso);
+    if (Number.isFinite(resetMs) && resetMs > 86_400_000) {
+      resetTimes.push(resetMs);
+    }
+  }
+  if (resetTimes.length > 0 && resetTimes.every((resetMs) => resetMs <= nowMs)) {
+    return false;
+  }
+  return true;
+}
+
 export function mergeFuelQuotaEntries(
   freshEntries: Fields[],
   prevEntries: unknown,
   preservePrevWithinTTL: boolean,
+  nowMs = Date.now(),
 ): Fields[] {
   if (!preservePrevWithinTTL || !Array.isArray(prevEntries)) {
     return freshEntries;
@@ -3353,7 +3386,9 @@ export function mergeFuelQuotaEntries(
   for (const item of prevEntries) {
     const obj = object(item);
     const prov = string(obj.provider);
-    if (prov && !obj.error) prevHealthy.set(prov, obj);
+    if (prov && isCachedFuelEntryStillViable(obj, nowMs)) {
+      prevHealthy.set(prov, obj);
+    }
   }
   if (prevHealthy.size === 0) return freshEntries;
 
@@ -3879,90 +3914,225 @@ async function syncCodexOAuthNativeSidecar(userHome: string, cacheDir: string): 
   }
 }
 
+export const GEMINI_WEB_GRAPHQL_QUERY_SIGNATURE =
+  '2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=';
+
+export const GEMINI_WEB_GRAPHQL_VARIABLES = {
+  includeUsageLimits: true,
+  g1Request: { entrypoints: ['GEMINI_USAGE_SETTINGS_UPGRADE_BANNER'] },
+  workspaceRequest: { recommendationsForSurfaceRequests: [] },
+} as const;
+
 export type GeminiWebGraphQLParseResult =
   | { status: 'ok'; payload: Fields }
   | { status: 'retry_next_account' }
   | { status: 'signed_out' }
   | { status: 'invalid' };
 
+function extractBalancedJsonValues(raw: string): unknown[] {
+  const values: unknown[] = [];
+  const len = raw.length;
+  let i = 0;
+  while (i < len) {
+    const ch = raw[i];
+    if (ch !== '{' && ch !== '[') {
+      i += 1;
+      continue;
+    }
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let j = i; j < len; j += 1) {
+      const c = raw[j];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (c === '\\') {
+          escaped = true;
+        } else if (c === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (c === '"') {
+        inString = true;
+      } else if (c === '{' || c === '[') {
+        depth += 1;
+      } else if (c === '}' || c === ']') {
+        depth -= 1;
+        if (depth === 0) {
+          end = j + 1;
+          break;
+        }
+      }
+    }
+    if (end === -1) break;
+    try {
+      values.push(JSON.parse(raw.slice(i, end)));
+      i = end;
+    } catch {
+      i += 1;
+    }
+  }
+  return values;
+}
+
+function extractGeminiGraphQLChunks(bodyText: string): Fields[] {
+  const cleaned = bodyText.trim().replace(/^\)\]\}'\s*/, '');
+  if (!cleaned) return [];
+
+  const topValues: unknown[] = [];
+  try {
+    topValues.push(JSON.parse(cleaned));
+  } catch {
+    const strippedFrames = cleaned.replace(/(?:^|\r?\n)\)\]\}'\s*/g, '\n');
+    topValues.push(...extractBalancedJsonValues(strippedFrames));
+  }
+
+  const chunks: Fields[] = [];
+  const pushChunk = (candidate: unknown) => {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return;
+    const obj = candidate as Fields;
+    chunks.push(obj);
+    if (Array.isArray(obj.incremental)) {
+      for (const inc of obj.incremental) {
+        if (inc && typeof inc === 'object' && !Array.isArray(inc)) {
+          chunks.push(inc as Fields);
+        }
+      }
+    }
+  };
+
+  for (const val of topValues) {
+    if (Array.isArray(val)) {
+      for (const item of val) pushChunk(item);
+    } else {
+      pushChunk(val);
+    }
+  }
+  return chunks;
+}
+
+function normalizeGeminiPoolType(pool: Fields): string {
+  return (
+    string(pool.poolType) ||
+    string(pool.pool_type) ||
+    string(pool.budgetPoolType) ||
+    string(pool.budget_pool_type) ||
+    string(pool.type) ||
+    ''
+  ).toUpperCase();
+}
+
+function extractGeminiPoolUsedPercent(pool: Fields): number | undefined {
+  const directPct = pool.usedPercent ?? pool.used_percent;
+  const fracOrPct = pool.percentageUsed ?? pool.pct_used;
+  if (typeof directPct === 'number' && Number.isFinite(directPct) && directPct >= 0) {
+    return Math.min(100, Math.max(0, directPct));
+  }
+  if (typeof fracOrPct === 'number' && Number.isFinite(fracOrPct) && fracOrPct >= 0) {
+    const scaled = fracOrPct <= 1.0 ? fracOrPct * 100 : fracOrPct;
+    return Math.min(100, Math.max(0, scaled));
+  }
+  return undefined;
+}
+
+function collectGeminiUsagePoolsFromData(
+  node: unknown,
+  sink: Fields[],
+  depth = 0,
+): void {
+  if (!node || typeof node !== 'object' || Array.isArray(node) || depth > 8) return;
+  const obj = node as Fields;
+  if (Object.hasOwn(obj, 'getUsageInfo')) {
+    const rawUsage = obj.getUsageInfo;
+    if (rawUsage && typeof rawUsage === 'object' && !Array.isArray(rawUsage)) {
+      const rawPools = (rawUsage as Fields).pools;
+      if (Array.isArray(rawPools)) {
+        for (const item of rawPools) {
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            sink.push(item as Fields);
+          }
+        }
+      }
+    }
+  }
+  for (const [key, child] of Object.entries(obj)) {
+    if (key === 'pools' || key === 'errors') continue;
+    if (child && typeof child === 'object' && !Array.isArray(child)) {
+      collectGeminiUsagePoolsFromData(child, sink, depth + 1);
+    }
+  }
+}
+
 export function parseGeminiWebGraphQLResponse(
   bodyText: string,
   nowISO = new Date().toISOString(),
 ): GeminiWebGraphQLParseResult {
-  let parsed: unknown;
-  try {
-    const cleaned = bodyText.trim().replace(/^\)\]\}'\s*/, '');
-    if (!cleaned) return { status: 'invalid' };
-    parsed = JSON.parse(cleaned);
-  } catch {
+  const chunks = extractGeminiGraphQLChunks(bodyText);
+  if (chunks.length === 0) return { status: 'invalid' };
+
+  const viewerChunks = chunks.filter((item) => Object.hasOwn(object(item.data), 'viewer'));
+  const hasDeferredViewerPath = chunks.some(
+    (item) => Array.isArray(item.path) && item.path[0] === 'viewer',
+  );
+  if (viewerChunks.length === 0 && !hasDeferredViewerPath) {
     return { status: 'invalid' };
   }
 
-  let entry: Fields | undefined;
-  if (Array.isArray(parsed)) {
-    entry = parsed.map(object).find((item) => Object.hasOwn(object(item.data), 'viewer'));
-  } else {
-    const rootObj = object(parsed);
-    if (Object.hasOwn(object(rootObj.data), 'viewer')) {
-      entry = rootObj;
+  const viewers: Fields[] = [];
+  for (const vc of viewerChunks) {
+    const rawViewer = object(vc.data).viewer;
+    if (rawViewer === null) {
+      return { status: 'signed_out' };
     }
+    if (!rawViewer || typeof rawViewer !== 'object' || Array.isArray(rawViewer)) {
+      return { status: 'invalid' };
+    }
+    viewers.push(rawViewer as Fields);
   }
-  if (!entry) return { status: 'invalid' };
 
-  const viewer = object(entry.data).viewer;
-  if (viewer === null) return { status: 'signed_out' };
-  if (typeof viewer !== 'object' || Array.isArray(viewer)) return { status: 'invalid' };
-
-  const rawUsage = object(object(viewer).rpcs).getUsageInfo;
-  if (rawUsage === null) {
-    const errors = Array.isArray(entry.errors) ? entry.errors.map(object) : [];
-    const usageErrors = errors.filter(
-      (err) => JSON.stringify(err.path) === '["viewer","rpcs","getUsageInfo"]',
-    );
+  const rawPools: Fields[] = [];
+  for (const chunk of chunks) {
+    const dataObj = object(chunk.data);
+    collectGeminiUsagePoolsFromData(dataObj, rawPools);
     if (
-      usageErrors.length > 0 &&
-      usageErrors.every((err) => {
-        const code = object(object(err.extensions).status).code;
-        return code === 7 || code === 16;
-      })
+      Array.isArray(chunk.path) &&
+      chunk.path.some((seg) => seg === 'getUsageInfo') &&
+      Array.isArray(dataObj.pools)
     ) {
-      return { status: 'retry_next_account' };
+      for (const item of dataObj.pools) {
+        if (item && typeof item === 'object' && !Array.isArray(item)) {
+          rawPools.push(item as Fields);
+        }
+      }
     }
-    return { status: 'invalid' };
-  }
-  if (typeof rawUsage !== 'object' || Array.isArray(rawUsage)) return { status: 'invalid' };
-
-  const usage = object(rawUsage);
-  const pools = Array.isArray(usage.pools) ? usage.pools : null;
-  if (!pools || pools.length === 0) {
-    return { status: 'invalid' };
   }
 
-  const convertPoolWindow = (targetPoolType: string, windowMinutes: number): Fields | undefined => {
-    const matched = pools
-      .map(object)
-      .find((pool: Fields) => {
-        const rawType = (
-          string(pool.poolType) ||
-          string(pool.pool_type) ||
-          string(pool.budgetPoolType) ||
-          string(pool.budget_pool_type) ||
-          string(pool.type) ||
-          ''
-        ).toUpperCase();
-        return rawType === targetPoolType || rawType.includes(targetPoolType);
-      });
+  const pools: Fields[] = [];
+  const seenTypedPools = new Set<string>();
+  for (const pool of rawPools) {
+    const normType = normalizeGeminiPoolType(pool);
+    const hasPct = extractGeminiPoolUsedPercent(pool) !== undefined;
+    if (normType && hasPct) {
+      if (seenTypedPools.has(normType)) continue;
+      seenTypedPools.add(normType);
+    }
+    pools.push(pool);
+  }
+
+  const convertPoolWindow = (
+    targetTokens: string[],
+    windowMinutes: number,
+  ): Fields | undefined => {
+    const matched = pools.find((pool) => {
+      const rawType = normalizeGeminiPoolType(pool);
+      return targetTokens.some((tok) => rawType === tok || rawType.includes(tok));
+    });
     if (!matched) return undefined;
 
-    let usedPercent: number | undefined;
-    const directPct = matched.usedPercent ?? matched.used_percent;
-    const fracOrPct = matched.percentageUsed ?? matched.pct_used;
-    if (typeof directPct === 'number' && Number.isFinite(directPct) && directPct >= 0) {
-      usedPercent = Math.min(100, Math.max(0, directPct));
-    } else if (typeof fracOrPct === 'number' && Number.isFinite(fracOrPct) && fracOrPct >= 0) {
-      const scaled = fracOrPct <= 1.0 ? fracOrPct * 100 : fracOrPct;
-      usedPercent = Math.min(100, Math.max(0, scaled));
-    }
+    const usedPercent = extractGeminiPoolUsedPercent(matched);
     if (usedPercent === undefined) return undefined;
 
     const gxu = object(matched.gxu);
@@ -3971,7 +4141,8 @@ export function parseGeminiWebGraphQLResponse(
         gxu.window_refreshes_at ??
         matched.windowRefreshesAt ??
         matched.window_refreshes_at ??
-        matched.resetsAt,
+        matched.resetsAt ??
+        matched.resets_at,
     );
     return {
       windowMinutes,
@@ -3980,19 +4151,53 @@ export function parseGeminiWebGraphQLResponse(
     };
   };
 
-  const primary = convertPoolWindow('GXU_FIVE_HOURLY', 300);
-  const secondary = convertPoolWindow('GXU_WEEKLY', 10_080);
-  if (!primary && !secondary) return { status: 'invalid' };
+  const primary = convertPoolWindow(['GXU_FIVE_HOURLY', '5H'], 300);
+  const secondary = convertPoolWindow(['GXU_WEEKLY', 'WEEKLY'], 10_080);
+  if (primary || secondary) {
+    const payload: Fields = {
+      schema: 'opl.fleet.fuel.sidecar.v1',
+      provider: 'gemini_app',
+      updatedAt: nowISO,
+      pools,
+    };
+    if (primary) payload.primary = primary;
+    if (secondary) payload.secondary = secondary;
+    return { status: 'ok', payload };
+  }
 
-  const payload: Fields = {
-    schema: 'opl.fleet.fuel.sidecar.v1',
-    provider: 'gemini_app',
-    updatedAt: nowISO,
-    pools,
-  };
-  if (primary) payload.primary = primary;
-  if (secondary) payload.secondary = secondary;
-  return { status: 'ok', payload };
+  const usageErrors: Fields[] = [];
+  for (const chunk of chunks) {
+    if (!Array.isArray(chunk.errors)) continue;
+    for (const rawErr of chunk.errors) {
+      const err = object(rawErr);
+      if (Array.isArray(err.path) && err.path.some((seg) => seg === 'getUsageInfo')) {
+        usageErrors.push(err);
+      }
+    }
+  }
+  if (
+    usageErrors.length > 0 &&
+    usageErrors.every((err) => {
+      const code = object(object(err.extensions).status).code;
+      return code === 7 || code === 16;
+    })
+  ) {
+    return { status: 'retry_next_account' };
+  }
+
+  if (
+    viewers.length > 0 &&
+    viewers.every(
+      (v) =>
+        Object.hasOwn(v, 'if_can_see_usage_limits') &&
+        v.if_can_see_usage_limits === null &&
+        !Object.hasOwn(v, 'rpcs'),
+    )
+  ) {
+    return { status: 'retry_next_account' };
+  }
+
+  return { status: 'invalid' };
 }
 
 const GEMINI_APP_SIDECAR_FRESH_WINDOW_MS = 150_000;
@@ -4076,14 +4281,9 @@ async function syncGeminiAppNativeSidecar(
   }
   if (!cookieHeader) return false;
 
-  const signature = '2/dWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g=';
-  const variables = JSON.stringify({
-    g1Request: { entrypoints: ['GEMINI_USAGE_SETTINGS_UPGRADE_BANNER'] },
-    workspaceRequest: { recommendationsForSurfaceRequests: [] },
-  });
   const queryString = new URLSearchParams({
-    query_signature: signature,
-    variables,
+    query_signature: GEMINI_WEB_GRAPHQL_QUERY_SIGNATURE,
+    variables: JSON.stringify(GEMINI_WEB_GRAPHQL_VARIABLES),
   }).toString();
 
   for (const prefix of ['', '/u/1', '/u/2', '/u/3']) {

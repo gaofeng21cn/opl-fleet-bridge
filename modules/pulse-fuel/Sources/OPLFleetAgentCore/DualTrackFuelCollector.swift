@@ -179,11 +179,16 @@ public struct DualTrackFuelCollector: Sendable {
   ) -> FuelQuotaPluginSnapshot? {
     for plugin in plugins where plugin.supportedProviderIDs.contains(providerID) {
       if let snapshot = plugin.fetchQuota(for: providerID, now: now), snapshot.hasWindows {
+        if snapshot.isStale && snapshot.hasAllWindowsExpired(at: now) {
+          continue
+        }
         return snapshot
       }
     }
     for plugin in plugins where plugin.supportedProviderIDs.contains(providerID) {
-      if let stale = plugin.fetchStaleQuota(for: providerID, now: now), stale.hasWindows {
+      if let stale = plugin.fetchStaleQuota(for: providerID, now: now), stale.hasWindows,
+        !stale.hasAllWindowsExpired(at: now)
+      {
         return stale
       }
     }
@@ -461,6 +466,25 @@ public struct DualTrackFuelCollector: Sendable {
       if fm.fileExists(atPath: sidecarDirectoryURL.appendingPathComponent(sidecarName).path) {
         return true
       }
+    }
+    let hostCacheURL = sidecarDirectoryURL.appendingPathComponent(".codexbar-cli-cache.json")
+    if fm.fileExists(atPath: hostCacheURL.path),
+      let data = try? Data(contentsOf: hostCacheURL, options: [.mappedIfSafe]),
+      data.count <= 2_097_152,
+      let entries = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]],
+      entries.contains(where: { entry in
+        let rawProvider =
+          (entry["provider"] as? String)
+          ?? (entry["providerID"] as? String)
+          ?? (entry["id"] as? String)
+        guard let rawProvider else { return false }
+        return CodexBarQuotaPlugin.canonicalProviderID(
+          rawProvider: rawProvider,
+          rawSource: entry["source"] as? String
+        ) == FuelProviderID.geminiApp
+      })
+    {
+      return true
     }
     return false
   }

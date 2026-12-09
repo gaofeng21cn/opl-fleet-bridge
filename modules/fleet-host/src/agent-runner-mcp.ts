@@ -19,9 +19,18 @@ export interface McpToolResult {
   isError?: boolean;
 }
 
+const PACKAGE_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: unknown };
+    return typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '1.0.18';
+  } catch {
+    return '1.0.18';
+  }
+})();
+
 export const SERVER_INFO = {
   name: 'opl-agent-runner',
-  version: '0.3.7',
+  version: PACKAGE_VERSION,
 };
 
 const SUPPORTED_PROTOCOL_VERSION = '2024-11-05';
