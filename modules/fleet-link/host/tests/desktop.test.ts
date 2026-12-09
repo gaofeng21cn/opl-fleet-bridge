@@ -369,6 +369,115 @@ exit 0
   assert.equal(info.tomlApplied, true);
   assert.equal(info.passwordApplied, false);
   assert.equal(info.serverHost, "desk.medopl.com");
+  assert.equal(info.serverKey, "PUBKEY_XYZ");
+});
+
+test("autoConfigureRustDesk supports elevatePassword on macOS and short-circuits once applied", async t => {
+  const dir = await temporary(t);
+  const dataDir = join(dir, "data");
+  await mkdir(dataDir, { mode: 0o700 });
+  const binPath = join(dir, "admin-refusal-rustdesk");
+  await writeFile(
+    binPath,
+    `#!/bin/sh
+if [ "$1" = "--get-id" ]; then
+  printf '888999000\\n'
+  exit 0
+fi
+printf 'Installation and administrative privileges required!\\n'
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  await chmod(binPath, 0o755);
+
+  const pubKey = "ywZMxqwxIDZqwf18QM3L2gb2Xtb6yA83UVpjO7pL52I=";
+  const encoded = encodeRustDeskConfig({
+    host: "desk.medopl.com",
+    relayHost: "desk.medopl.com",
+    apiServer: "https://desk.medopl.com",
+    key: pubKey,
+  });
+  const server = createServer((req, res) => {
+    if (req.url === "/api/rustdesk/public-config") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        ok: true,
+        configured: true,
+        host: "desk.medopl.com",
+        relay: "desk.medopl.com",
+        api_server: "https://desk.medopl.com",
+        key: pubKey,
+        encoded_config: encoded,
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  const deskOrigin = `http://127.0.0.1:${addr.port}`;
+
+  let elevateCalls = 0;
+  const cancelled = await autoConfigureRustDesk({
+    dataDir,
+    deskOrigin,
+    elevatePassword: true,
+    platform: "darwin",
+    binaryOverride: binPath,
+    home: dir,
+    elevateImplementation: async () => {
+      elevateCalls++;
+      return {
+        ok: false,
+        cancelled: true,
+        warning: "Administrator authorization was cancelled; server config is active via RustDesk2.toml, permanent password remains pending",
+      };
+    },
+  });
+  assert.equal(elevateCalls, 1);
+  assert.equal(cancelled.tomlApplied, true);
+  assert.equal(cancelled.passwordApplied, false);
+  assert.equal(cancelled.serverKey, pubKey);
+  assert.equal(cancelled.warnings.some(w => /cancelled/i.test(w)), true);
+
+  const applied = await autoConfigureRustDesk({
+    dataDir,
+    deskOrigin,
+    elevatePassword: true,
+    platform: "darwin",
+    binaryOverride: binPath,
+    home: dir,
+    elevateImplementation: async ({ password }) => {
+      elevateCalls++;
+      assert.ok(password.length >= 6);
+      return { ok: true };
+    },
+  });
+  assert.equal(elevateCalls, 2);
+  assert.equal(applied.tomlApplied, true);
+  assert.equal(applied.passwordApplied, true);
+  assert.equal(applied.alreadyConfigured, undefined);
+
+  const idempotent = await autoConfigureRustDesk({
+    dataDir,
+    deskOrigin,
+    elevatePassword: true,
+    platform: "darwin",
+    binaryOverride: binPath,
+    home: dir,
+    elevateImplementation: async () => {
+      elevateCalls++;
+      return { ok: true };
+    },
+  });
+  assert.equal(elevateCalls, 2);
+  assert.equal(idempotent.alreadyConfigured, true);
+  assert.equal(idempotent.passwordApplied, true);
+  assert.equal(idempotent.serverKey, pubKey);
 });
 
 test("autoConfigureRustDesk discovers public config, optionally installs, and stays idempotent", async t => {

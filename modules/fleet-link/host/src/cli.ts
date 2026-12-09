@@ -46,7 +46,7 @@ const help = [
   "  revoke DEVICE_ID [--data-dir PATH]",
   "  desktop status [--data-dir PATH] [--json]",
   "  desktop configure --host HOST [--relay-host HOST] [--api URL] --key KEY [--password PWD | --generate-password] [--data-dir PATH] [--json]",
-  "  desktop auto-configure [--install] [--rotate-password] [--desk-origin URL] [--data-dir PATH] [--json]",
+  "  desktop auto-configure [--install] [--rotate-password] [--elevate-password] [--desk-origin URL] [--data-dir PATH] [--json]",
   "  service <install|uninstall|start|stop|restart|status> [start options]",
   "",
   "Harness IDs: " + HARNESS_IDS.join(", "),
@@ -464,6 +464,7 @@ async function start(config: Config) {
             deskOrigin: rawOrigin,
             installIfMissing: request.installIfMissing === true,
             rotatePassword: request.rotatePassword === true,
+            elevatePassword: request.elevatePassword === true,
           });
         });
         case "authorizeAccount": return mutate(async () => {
@@ -684,7 +685,7 @@ export async function main(args = process.argv.slice(2)) {
     "local-only": { type: "boolean" }, "direct-port": { type: "string" }, "approval-mode": { type: "string" },
     host: { type: "string" }, "relay-host": { type: "string" }, api: { type: "string" },
     key: { type: "string" }, password: { type: "string" }, "generate-password": { type: "boolean" },
-    install: { type: "boolean" }, "rotate-password": { type: "boolean" }, "desk-origin": { type: "string" }
+    install: { type: "boolean" }, "rotate-password": { type: "boolean" }, "elevate-password": { type: "boolean" }, "desk-origin": { type: "string" }
   } });
   const [command, argument, ...extra] = positionals;
   if (!command || command === "help" || values.help) { console.log(help); return; }
@@ -796,6 +797,7 @@ export async function main(args = process.argv.slice(2)) {
           deskOrigin: deskOriginValue,
           installIfMissing: Boolean(values.install),
           rotatePassword: Boolean(values["rotate-password"]),
+          elevatePassword: Boolean(values["elevate-password"]),
         });
         if (values.json) json(result);
         else {

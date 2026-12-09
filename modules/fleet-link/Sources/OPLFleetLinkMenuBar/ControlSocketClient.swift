@@ -86,10 +86,13 @@ public final class ControlSocketClient: @unchecked Sendable {
         _ = try await invokeRaw(command: "setHarnesses", params: ["harnesses": AnyCodableValue(ids)], timeout: 10.0)
     }
 
-    public func configureDesktop(installIfMissing: Bool = true) async throws {
+    public func configureDesktop(installIfMissing: Bool = true, elevatePassword: Bool = false) async throws {
         _ = try await invokeRaw(
             command: "configureDesktop",
-            params: ["installIfMissing": AnyCodableValue(installIfMissing)],
+            params: [
+                "installIfMissing": AnyCodableValue(installIfMissing),
+                "elevatePassword": AnyCodableValue(elevatePassword),
+            ],
             timeout: 190.0
         )
     }

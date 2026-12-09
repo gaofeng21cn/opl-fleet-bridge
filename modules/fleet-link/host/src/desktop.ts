@@ -2,7 +2,7 @@ import { execFile as execFileCallback } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
-import { homedir, hostname } from "node:os";
+import { homedir, hostname, tmpdir } from "node:os";
 import { dirname, join, posix as posixPath } from "node:path";
 import { promisify } from "node:util";
 import { findBinary, privateDirectory, readPrivateJson, writePrivateJson } from "./runtime.js";
@@ -48,6 +48,7 @@ export interface DesktopInfo {
   serverHost?: string;
   relayHost?: string;
   apiServer?: string;
+  serverKey?: string;
   deskUrl: string;
   configString?: string;
   hasManagedPassword: boolean;
@@ -75,11 +76,18 @@ export interface ConfigureRustDeskResult {
   serverHost: string;
   relayHost: string;
   apiServer: string;
+  serverKey: string;
   deskUrl: string;
   configString: string;
   stateFile: string;
   rustdeskConfigPath?: string;
   warnings: string[];
+}
+
+export interface ElevatePasswordResult {
+  ok: boolean;
+  cancelled?: boolean;
+  warning?: string;
 }
 
 export interface DiscoveredPublicDeskConfig {
@@ -423,6 +431,75 @@ async function runRustDeskCli(
   }
 }
 
+/** Prompt macOS administrator authorization once to persist permanent password via RustDesk CLI. */
+export async function applyRustDeskPasswordElevated({
+  binary,
+  password,
+  env = process.env,
+  platform = process.platform,
+}: {
+  binary: string;
+  password: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+}): Promise<ElevatePasswordResult> {
+  if (platform !== "darwin") {
+    return {
+      ok: false,
+      warning: "Interactive password elevation is only supported on macOS; set permanent password in RustDesk Settings -> Security",
+    };
+  }
+  const tmpPath = join(tmpdir(), `opl-rd-pwd-${randomUUID()}.tmp`);
+  const script = [
+    "on run argv",
+    "  set tmpFile to item 1 of argv",
+    "  set rdBin to item 2 of argv",
+    "  set innerCmd to \"pwd=$(cat \\\"$1\\\") && rm -f \\\"$1\\\" && exec \\\"$2\\\" --password \\\"$pwd\\\"\"",
+    "  set shellCmd to \"/bin/sh -c \" & quoted form of innerCmd & \" _ \" & quoted form of tmpFile & \" \" & quoted form of rdBin",
+    "  do shell script shellCmd with administrator privileges with prompt \"OPL Fleet Link 需要一次性管理员授权，以将托管连接码写入本机 RustDesk 固定密码。\"",
+    "end run",
+  ].join("\n");
+
+  try {
+    const file = await open(tmpPath, "wx", 0o600);
+    try {
+      await file.writeFile(password, "utf8");
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+
+    const { stdout, stderr } = await execFile("/usr/bin/osascript", ["-e", script, tmpPath, binary], {
+      timeout: 60_000,
+      env,
+    });
+    const combined = `${stdout ?? ""}\n${stderr ?? ""}`;
+    if (ADMIN_REFUSAL_RE.test(combined)) {
+      return {
+        ok: false,
+        warning: "RustDesk CLI still requires administrator privileges; confirm permanent password in RustDesk Settings -> Security",
+      };
+    }
+    return { ok: true };
+  } catch (error) {
+    const errRec = isRecord(error) ? error : {};
+    const combined = `${typeof errRec.message === "string" ? errRec.message : ""}\n${typeof errRec.stderr === "string" ? errRec.stderr : ""}`;
+    if (/-128\b|user cancel|canceled/i.test(combined)) {
+      return {
+        ok: false,
+        cancelled: true,
+        warning: "Administrator authorization was cancelled; server config is active via RustDesk2.toml, permanent password remains pending",
+      };
+    }
+    return {
+      ok: false,
+      warning: "Elevated RustDesk password update failed; set/confirm permanent password in RustDesk Settings -> Security",
+    };
+  } finally {
+    await rm(tmpPath, { force: true });
+  }
+}
+
 async function readRustDeskDeviceId(
   binary: string | undefined,
   options: { env?: NodeJS.ProcessEnv; platform?: NodeJS.Platform; home?: string; primaryToml?: string } = {},
@@ -607,6 +684,7 @@ export async function readDesktopInfo({
     ...(serverHost ? { serverHost } : {}),
     ...(relayHost ? { relayHost } : {}),
     ...(apiServer ? { apiServer } : {}),
+    ...(key ? { serverKey: key } : {}),
     deskUrl,
     ...(configString ? { configString } : {}),
     hasManagedPassword,
@@ -631,10 +709,12 @@ export async function configureRustDesk({
   generatePassword = false,
   autoConfigured = false,
   installed = false,
+  elevatePassword = false,
   env = process.env,
   platform = process.platform,
   binaryOverride,
   home,
+  elevateImplementation,
 }: {
   dataDir: string;
   host: string;
@@ -645,10 +725,17 @@ export async function configureRustDesk({
   generatePassword?: boolean;
   autoConfigured?: boolean;
   installed?: boolean;
+  elevatePassword?: boolean;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   binaryOverride?: string | null;
   home?: string;
+  elevateImplementation?: (options: {
+    binary: string;
+    password: string;
+    env: NodeJS.ProcessEnv;
+    platform: NodeJS.Platform;
+  }) => Promise<ElevatePasswordResult>;
 }): Promise<ConfigureRustDeskResult> {
   const serverHost = required(hostInput, "host", 253).trim();
   const key = required(keyInput, "key", 256).trim();
@@ -706,10 +793,22 @@ export async function configureRustDesk({
       );
     }
 
-    if (requestedPassword) {
-      const pwdRes = await runRustDeskCli(binary, ["--password", requestedPassword], env);
-      passwordApplied = pwdRes.ok;
-      if (!pwdRes.ok) {
+    const passwordToApply = requestedPassword ?? (elevatePassword && !passwordApplied ? finalPassword : undefined);
+    if (passwordToApply) {
+      const pwdRes = await runRustDeskCli(binary, ["--password", passwordToApply], env);
+      if (pwdRes.ok) {
+        passwordApplied = true;
+      } else if (pwdRes.requiresAdmin && elevatePassword && platform === "darwin") {
+        const elevator = elevateImplementation ?? applyRustDeskPasswordElevated;
+        const elev = await elevator({ binary, password: passwordToApply, env, platform });
+        if (elev.ok) {
+          passwordApplied = true;
+        } else {
+          passwordApplied = false;
+          warnings.push(elev.warning ?? "Failed to apply elevated RustDesk password");
+        }
+      } else if (requestedPassword) {
+        passwordApplied = false;
         // Never include command args or error message text that might echo the password.
         warnings.push(
           pwdRes.requiresAdmin
@@ -765,6 +864,7 @@ export async function configureRustDesk({
     serverHost,
     relayHost,
     apiServer,
+    serverKey: key,
     deskUrl: DEFAULT_DESK_URL,
     configString,
     stateFile,
@@ -779,23 +879,32 @@ export async function autoConfigureRustDesk({
   deskOrigin = DEFAULT_DESK_ORIGIN,
   installIfMissing = false,
   rotatePassword = false,
+  elevatePassword = false,
   env = process.env,
   platform = process.platform,
   home,
   binaryOverride,
   fetchImplementation = fetch,
   installImplementation,
+  elevateImplementation,
 }: {
   dataDir: string;
   deskOrigin?: string;
   installIfMissing?: boolean;
   rotatePassword?: boolean;
+  elevatePassword?: boolean;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   home?: string;
   binaryOverride?: string | null;
   fetchImplementation?: typeof fetch;
   installImplementation?: (options: { env: NodeJS.ProcessEnv; platform: NodeJS.Platform }) => Promise<{ installed: boolean; warning?: string }>;
+  elevateImplementation?: (options: {
+    binary: string;
+    password: string;
+    env: NodeJS.ProcessEnv;
+    platform: NodeJS.Platform;
+  }) => Promise<ElevatePasswordResult>;
 }): Promise<ConfigureRustDeskResult> {
   const discovered = await fetchDeskPublicConfig(deskOrigin, fetchImplementation);
   const paths = await resolveTomlPaths({ platform, env, home });
@@ -837,6 +946,7 @@ export async function autoConfigureRustDesk({
     && stored?.configString === discovered.encodedConfig
     && hasStoredPassword
     && !rotatePassword
+    && (!elevatePassword || stored?.passwordApplied === true)
   ) {
     return {
       configured: true,
@@ -853,6 +963,7 @@ export async function autoConfigureRustDesk({
       serverHost: discovered.host,
       relayHost: discovered.relayHost,
       apiServer: discovered.apiServer,
+      serverKey: discovered.key,
       deskUrl: DEFAULT_DESK_URL,
       configString: discovered.encodedConfig,
       stateFile: join(dataDir, DESKTOP_STATE_FILE),
@@ -870,10 +981,12 @@ export async function autoConfigureRustDesk({
     generatePassword: rotatePassword || !hasStoredPassword,
     autoConfigured: true,
     installed,
+    elevatePassword,
     env,
     platform,
     binaryOverride: binary ?? null,
     home,
+    elevateImplementation,
   });
 
   if (preWarnings.length > 0) {

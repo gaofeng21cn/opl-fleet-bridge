@@ -517,9 +517,9 @@ public final class MenuBarStore: ObservableObject {
         }
     }
 
-    public func configureDesktop(installIfMissing: Bool = true) {
+    public func configureDesktop(installIfMissing: Bool = true, elevatePassword: Bool = true) {
         mutate {
-            try await self.client.configureDesktop(installIfMissing: installIfMissing)
+            try await self.client.configureDesktop(installIfMissing: installIfMissing, elevatePassword: elevatePassword)
         }
     }
 

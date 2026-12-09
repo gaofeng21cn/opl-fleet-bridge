@@ -361,22 +361,37 @@ struct MenuBarPanelView: View {
     private var desktopSection: some View {
         let desktop = store.status?.desktop
         let isReady = (desktop?.available == true) && (desktop?.configApplied == true)
+        let passwordReady = desktop?.passwordApplied == true
         let subtitle: String = if store.status == nil {
             "连接后台后可自动托管本机 RustDesk"
+        } else if isReady && !passwordReady {
+            [
+                desktop?.deviceId.map { "ID \($0)" },
+                desktop?.serverHost,
+                "密码待写入",
+            ].compactMap { $0 }.joined(separator: " · ")
         } else if isReady {
             [
                 desktop?.deviceId.map { "ID \($0)" },
                 desktop?.serverHost,
+                "已就绪",
             ].compactMap { $0 }.joined(separator: " · ")
         } else if desktop?.available == true {
             "已检测到 RustDesk，点击一键接入自建服务"
         } else {
             "未安装，点击自动安装并接入自建服务"
         }
+        let buttonTitle = if isReady && !passwordReady {
+            "写入密码"
+        } else if isReady {
+            "重新同步"
+        } else {
+            "一键配置"
+        }
 
         return HStack(spacing: 8) {
             Image(systemName: "desktopcomputer")
-                .foregroundStyle(isReady ? MacLinkTheme.accent : .secondary)
+                .foregroundStyle(isReady && passwordReady ? MacLinkTheme.accent : (isReady ? .orange : .secondary))
             VStack(alignment: .leading, spacing: 2) {
                 Text("RustDesk 远程桌面")
                     .font(.subheadline.weight(.semibold))
@@ -386,8 +401,8 @@ struct MenuBarPanelView: View {
                     .lineLimit(1)
             }
             Spacer()
-            Button(isReady ? "重新同步" : "一键配置") {
-                store.configureDesktop(installIfMissing: true)
+            Button(buttonTitle) {
+                store.configureDesktop(installIfMissing: true, elevatePassword: !isReady || !passwordReady)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
