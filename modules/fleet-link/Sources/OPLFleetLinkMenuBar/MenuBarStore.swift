@@ -60,7 +60,19 @@ public final class MenuBarStore: ObservableObject {
 
     public func start() {
         guard pollTask == nil else { return }
+        isStoppingStore = false
         isOplAppInstalled = HostProcessSupervisor.findInstalledOplApp() != nil
+        if autoStart && EmbeddedLifecycle.enabled {
+            HostProcessSupervisor.onEmbeddedHostUnexpectedExit = { [weak self] exitStatus in
+                guard let self, !self.isStoppingStore else { return }
+                self.embeddedHostExitedUnexpectedly = true
+                self.healthySince = nil
+                if !self.isMutating {
+                    self.errorMessage = "远控后台意外退出（\(exitStatus)），正在自动恢复…"
+                }
+                Task { await self.attemptAutoRestartIfNeeded() }
+            }
+        }
         if autoStart {
             if status != nil { syncFleetBridgeSlotAndElection() }
             bridgeWatcher = FleetBridgeDirectoryWatcher(bus: fleetBridgeBus) { [weak self] in
@@ -85,6 +97,8 @@ public final class MenuBarStore: ObservableObject {
     }
 
     public func stop() {
+        isStoppingStore = true
+        HostProcessSupervisor.onEmbeddedHostUnexpectedExit = nil
         pollTask?.cancel()
         pollTask = nil
         bridgeWatcher?.stop()
@@ -158,6 +172,16 @@ public final class MenuBarStore: ObservableObject {
             }
             let snapshot = try await client.status(timeout: 6.0)
             consecutiveRefreshFailures = 0
+            embeddedHostExitedUnexpectedly = false
+            let now = Date()
+            if let healthySince {
+                if now.timeIntervalSince(healthySince) >= HostAutoRestartPolicy.stableResetInterval {
+                    autoRestartAttempt = 0
+                    nextAutoRestartAt = nil
+                }
+            } else {
+                healthySince = now
+            }
             status = snapshot
             optimisticRemoteEnabled = nil
             optimisticEnabledHarnesses = nil
@@ -168,6 +192,7 @@ public final class MenuBarStore: ObservableObject {
             }
         } catch {
             consecutiveRefreshFailures += 1
+            healthySince = nil
             if Self.shouldClearStatusAfterRefreshFailure(
                 consecutiveFailures: consecutiveRefreshFailures,
                 isStartingHost: isStartingHost
@@ -175,6 +200,7 @@ public final class MenuBarStore: ObservableObject {
                 status = nil
                 runningCount = 0
             }
+            await attemptAutoRestartIfNeeded()
         }
         updateVisualMode()
         if autoStart {
@@ -183,9 +209,34 @@ public final class MenuBarStore: ObservableObject {
     }
 
     private var consecutiveRefreshFailures = 0
+    private var isStoppingStore = false
+    private var embeddedHostExitedUnexpectedly = false
+    private var autoRestartAttempt = 0
+    private var nextAutoRestartAt: Date?
+    private var healthySince: Date?
 
     static func shouldClearStatusAfterRefreshFailure(consecutiveFailures: Int, isStartingHost: Bool) -> Bool {
         !isStartingHost && consecutiveFailures >= 4
+    }
+
+    private func attemptAutoRestartIfNeeded() async {
+        let now = Date()
+        guard HostAutoRestartPolicy.shouldAttemptAutoRestart(
+            autoStart: autoStart,
+            isStartingHost: isStartingHost,
+            isMutating: isMutating,
+            isStopping: isStoppingStore,
+            consecutiveRefreshFailures: consecutiveRefreshFailures,
+            embeddedProcessExited: embeddedHostExitedUnexpectedly,
+            now: now,
+            nextAllowedAttemptAt: nextAutoRestartAt
+        ) else {
+            return
+        }
+        autoRestartAttempt += 1
+        nextAutoRestartAt = now.addingTimeInterval(HostAutoRestartPolicy.delay(forAttempt: autoRestartAttempt))
+        embeddedHostExitedUnexpectedly = false
+        await bootDaemon(checkForUpdate: false)
     }
 
     @discardableResult
@@ -610,6 +661,10 @@ public final class MenuBarStore: ObservableObject {
 
     public func restartDaemon() {
         mutate {
+            HostProcessSupervisor.markIntentionalEmbeddedStop()
+            self.embeddedHostExitedUnexpectedly = false
+            self.autoRestartAttempt = 0
+            self.nextAutoRestartAt = nil
             if self.status?.service.installed == true {
                 try await self.client.serviceAction("restart")
             } else {
@@ -621,6 +676,9 @@ public final class MenuBarStore: ObservableObject {
     }
 
     public func quitEverything() {
+        isStoppingStore = true
+        HostProcessSupervisor.onEmbeddedHostUnexpectedExit = nil
+        HostProcessSupervisor.markIntentionalEmbeddedStop()
         Task {
             isMutating = true
             if status?.service.installed == true {

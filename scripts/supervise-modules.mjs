@@ -186,7 +186,11 @@ if (process.argv.includes("--help")) {
 }
 
 const children = new Map();
+const startedAt = new Map();
+const crashCounts = new Map();
 const retry = new Map();
+const RESTART_BACKOFF_MS = [2000, 5000, 10000, 20000, 30000];
+const STABLE_UPTIME_MS = 60_000;
 const shutdownSent = new Set();
 let stopping = false;
 let stdin = "";
@@ -223,6 +227,7 @@ function reconcile() {
     const spec = resolvePluginSpec(id);
     const current = children.get(id);
     if (!enabled[id] || !spec) {
+      crashCounts.delete(id);
       if (id === "fleet-link" && win && detectWslOplLinux() && !shutdownSent.has(id)) {
         shutdownSent.add(id);
         void windowsBridgeSync?.shutdownWslLink?.();
@@ -235,9 +240,12 @@ function reconcile() {
     if (current || (retry.get(id) ?? 0) > Date.now()) continue;
     const child = spawn(executable, args, { env: childEnv, cwd: root, stdio: ["ignore", "inherit", "inherit"], windowsHide: true });
     children.set(id, child);
+    startedAt.set(id, Date.now());
     child.on("error", error => console.error(`${id}: ${error.message}`));
     child.once("close", (code, signal) => {
       children.delete(id);
+      const uptimeMs = Date.now() - (startedAt.get(id) ?? Date.now());
+      startedAt.delete(id);
       const path = join(slots, `${slot}.json`);
       if (existsSync(path)) {
         try {
@@ -247,8 +255,11 @@ function reconcile() {
         }
       }
       if (enabled[id] && !stopping) {
-        console.error(`${id}: exited (${code ?? signal ?? "spawn failure"})`);
-        retry.set(id, Date.now() + 3000);
+        const nextCrashes = uptimeMs >= STABLE_UPTIME_MS ? 1 : (crashCounts.get(id) ?? 0) + 1;
+        crashCounts.set(id, nextCrashes);
+        const delayMs = RESTART_BACKOFF_MS[Math.min(nextCrashes - 1, RESTART_BACKOFF_MS.length - 1)];
+        console.error(`${id}: exited (${code ?? signal ?? "spawn failure"}), restarting in ${Math.round(delayMs / 1000)}s`);
+        retry.set(id, Date.now() + delayMs);
       }
     });
   }

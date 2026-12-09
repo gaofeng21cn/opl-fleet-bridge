@@ -14,6 +14,52 @@ final class MenuBarStateTests: XCTestCase {
         XCTAssertFalse(MenuBarStore.shouldClearStatusAfterRefreshFailure(consecutiveFailures: 4, isStartingHost: true))
     }
 
+    func testHostAutoRestartPolicyBackoffAndGating() {
+        XCTAssertEqual(HostAutoRestartPolicy.backoffSeconds, [2, 5, 10, 20, 30])
+        XCTAssertEqual(HostAutoRestartPolicy.delay(forAttempt: 0), 2)
+        XCTAssertEqual(HostAutoRestartPolicy.delay(forAttempt: 1), 2)
+        XCTAssertEqual(HostAutoRestartPolicy.delay(forAttempt: 2), 5)
+        XCTAssertEqual(HostAutoRestartPolicy.delay(forAttempt: 3), 10)
+        XCTAssertEqual(HostAutoRestartPolicy.delay(forAttempt: 4), 20)
+        XCTAssertEqual(HostAutoRestartPolicy.delay(forAttempt: 5), 30)
+        XCTAssertEqual(HostAutoRestartPolicy.delay(forAttempt: 9), 30)
+
+        let now = Date(timeIntervalSince1970: 1_000)
+        XCTAssertTrue(HostAutoRestartPolicy.shouldAttemptAutoRestart(
+            autoStart: true, isStartingHost: false, isMutating: false, isStopping: false,
+            consecutiveRefreshFailures: 0, embeddedProcessExited: true, now: now, nextAllowedAttemptAt: nil
+        ))
+        XCTAssertFalse(HostAutoRestartPolicy.shouldAttemptAutoRestart(
+            autoStart: true, isStartingHost: false, isMutating: false, isStopping: false,
+            consecutiveRefreshFailures: 1, embeddedProcessExited: false, now: now, nextAllowedAttemptAt: nil
+        ))
+        XCTAssertTrue(HostAutoRestartPolicy.shouldAttemptAutoRestart(
+            autoStart: true, isStartingHost: false, isMutating: false, isStopping: false,
+            consecutiveRefreshFailures: 2, embeddedProcessExited: false, now: now, nextAllowedAttemptAt: nil
+        ))
+        XCTAssertFalse(HostAutoRestartPolicy.shouldAttemptAutoRestart(
+            autoStart: false, isStartingHost: false, isMutating: false, isStopping: false,
+            consecutiveRefreshFailures: 3, embeddedProcessExited: true, now: now, nextAllowedAttemptAt: nil
+        ))
+        XCTAssertFalse(HostAutoRestartPolicy.shouldAttemptAutoRestart(
+            autoStart: true, isStartingHost: true, isMutating: false, isStopping: false,
+            consecutiveRefreshFailures: 3, embeddedProcessExited: true, now: now, nextAllowedAttemptAt: nil
+        ))
+        XCTAssertFalse(HostAutoRestartPolicy.shouldAttemptAutoRestart(
+            autoStart: true, isStartingHost: false, isMutating: true, isStopping: false,
+            consecutiveRefreshFailures: 3, embeddedProcessExited: true, now: now, nextAllowedAttemptAt: nil
+        ))
+        XCTAssertFalse(HostAutoRestartPolicy.shouldAttemptAutoRestart(
+            autoStart: true, isStartingHost: false, isMutating: false, isStopping: true,
+            consecutiveRefreshFailures: 3, embeddedProcessExited: true, now: now, nextAllowedAttemptAt: nil
+        ))
+        XCTAssertFalse(HostAutoRestartPolicy.shouldAttemptAutoRestart(
+            autoStart: true, isStartingHost: false, isMutating: false, isStopping: false,
+            consecutiveRefreshFailures: 3, embeddedProcessExited: true, now: now,
+            nextAllowedAttemptAt: now.addingTimeInterval(2)
+        ))
+    }
+
     func testVisualModeDistinguishesStandalonePausedAttentionAndAppCooperation() {
         let baseConfig = HostConfigState(
             remoteEnabled: true,
