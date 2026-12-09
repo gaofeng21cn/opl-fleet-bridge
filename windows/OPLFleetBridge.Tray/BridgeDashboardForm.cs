@@ -20,7 +20,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
     private static readonly Color Secondary = Color.FromArgb(110, 115, 126);
     private static readonly Color Tertiary = Color.FromArgb(156, 162, 174);
     private static readonly Color BorderColor = Color.FromArgb(226, 229, 236);
-    private static readonly Color Accent = Color.FromArgb(0, 122, 255);
+    private static readonly Color Accent = Color.FromArgb(3, 105, 161);
     private static readonly Color Success = Color.FromArgb(52, 199, 89);
     private static readonly Color Warning = Color.FromArgb(255, 149, 0);
     private static readonly Color Danger = Color.FromArgb(255, 59, 48);
@@ -247,9 +247,9 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
             var rateText = state.Usage.Status == CollectionStatus.Ready
                 ? $"{FormatDetailed(state.Usage.OneMinute.TokensPerSecond)} t/s"
                 : "待命中";
-            headerDot.DotColor = linkReady ? Success : state.Usage.Status == CollectionStatus.Ready ? Accent : Warning;
+            headerDot.DotColor = linkReady ? Accent : state.Usage.Status == CollectionStatus.Ready ? Accent : Warning;
             headerSubtitle.Text = linkReady
-                ? $"手机远控在线 · {rateText} · {activePlugins} 项模块开启"
+                ? $"OPL Link 在线 · {rateText} · {activePlugins} 项模块开启"
                 : $"{rateText} · {activePlugins} 项模块开启";
             footerStatus.Text = string.IsNullOrWhiteSpace(state.ActionError)
                 ? $"v{state.Version} · {(state.Gateway?.SignedIn == true ? state.Gateway.Email ?? "Gateway 已登录" : "本地工作台")}"
@@ -411,7 +411,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         var defs = new (BridgeTab Tab, string Title)[]
         {
             (BridgeTab.Fuel, "脉搏燃料"),
-            (BridgeTab.Link, "手机远控"),
+            (BridgeTab.Link, "OPL Link"),
             (BridgeTab.Gateway, "模型网关"),
             (BridgeTab.Fleet, "多机舰队"),
             (BridgeTab.Plugins, "插件中心"),
@@ -588,7 +588,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         pairGrid.Controls.Add(qrPicture, 0, 0);
 
         var pairMeta = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = SurfaceMuted, Padding = new Padding(6, 4, 0, 0) };
-        var pairTitle = LabelText(8.75f, Primary, FontStyle.Bold, text: "用 OPL Link 手机扫码连接");
+        var pairTitle = LabelText(8.75f, Primary, FontStyle.Bold, text: "用 OPL Link 客户端扫码连接");
         pairingCopyBtn.Click += (_, _) =>
         {
             var url = lastState?.Pairing?.PairingUrl;
@@ -730,7 +730,7 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         var defs = new (string Id, string Title, string Desc)[]
         {
             ("pulse-fuel", "脉搏与燃料", "实时统计 Windows 与 OPL-Linux 双端 Token 吞吐及缓存命中"),
-            ("fleet-link", "手机远控 (OPL Link)", "通过端到端加密通道连接手机 OPL Link 遥控 Codex 与 AGY"),
+            ("fleet-link", "OPL Link 远控", "通过端到端加密通道连接手机、平板或网页端 OPL Link 遥控 Codex 与 AGY"),
             ("gateway", "模型网关 (OPL Gateway)", "同步账号状态、余额与工具默认路由配置"),
             ("fleet-host", "算力宿主 (WSL2 Daemon)", "按需接入 OPL Fleet 多机算力调度网络（普通单机可按需开关）"),
         };
@@ -855,32 +855,32 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         if (!moduleEnabled)
         {
             linkDot.DotColor = Tertiary;
-            linkStatusLabel.Text = "手机远控插件已停用";
+            linkStatusLabel.Text = "OPL Link 插件已停用";
             linkAccountLabel.Text = "点击下方按钮或前往插件中心开启";
-            linkToggleBtn.Text = "启用手机远控";
+            linkToggleBtn.Text = "启用 OPL Link";
         }
         else if (link is null || !link.Running)
         {
             linkDot.DotColor = Warning;
-            linkStatusLabel.Text = "手机远控正在启动…";
+            linkStatusLabel.Text = "OPL Link 正在启动…";
             linkAccountLabel.Text = "正在连接本地或 WSL 运行环境";
-            linkToggleBtn.Text = "开启手机访问";
+            linkToggleBtn.Text = "开启远程访问";
         }
         else if (isReady)
         {
-            linkDot.DotColor = Success;
-            linkStatusLabel.Text = "手机访问已就绪";
+            linkDot.DotColor = Accent;
+            linkStatusLabel.Text = "OPL Link 已就绪";
             linkAccountLabel.Text = link.Account?.SignedIn == true && !string.IsNullOrEmpty(link.Account.Email)
                 ? $"已绑定账号：{link.Account.Email}"
-                : "同账号 OPL Link 可直接发现本机";
-            linkToggleBtn.Text = "关闭手机访问";
+                : "同账号登录 OPL Link 可直接发现本机";
+            linkToggleBtn.Text = "关闭远程访问";
         }
         else if (relayStatus == "account_required")
         {
             linkDot.DotColor = Warning;
-            linkStatusLabel.Text = "请先在 One Person Lab 登录 OPL 账号";
+            linkStatusLabel.Text = "请先在 One Person Lab 登录 OPL Cloud 账号";
             linkAccountLabel.Text = "登录后自动打通远程加密中继";
-            linkToggleBtn.Text = "开启手机访问";
+            linkToggleBtn.Text = "开启远程访问";
         }
         else if (link.RemoteEnabled)
         {

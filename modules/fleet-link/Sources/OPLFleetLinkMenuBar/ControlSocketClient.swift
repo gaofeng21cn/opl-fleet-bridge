@@ -86,10 +86,18 @@ public final class ControlSocketClient: @unchecked Sendable {
         _ = try await invokeRaw(command: "setHarnesses", params: ["harnesses": AnyCodableValue(ids)], timeout: 10.0)
     }
 
-    public func setPreferences(singleIconCooperation: Bool) async throws {
+    public func setPreferences(singleIconCooperation: Bool? = nil, approvalMode: String? = nil) async throws {
+        var params: [String: AnyCodableValue] = [:]
+        if let singleIconCooperation {
+            params["singleIconCooperation"] = AnyCodableValue(singleIconCooperation)
+        }
+        if let approvalMode {
+            params["approvalMode"] = AnyCodableValue(approvalMode)
+        }
+        guard !params.isEmpty else { return }
         _ = try await invokeRaw(
             command: "setPreferences",
-            params: ["singleIconCooperation": AnyCodableValue(singleIconCooperation)],
+            params: params,
             timeout: 6.0
         )
     }

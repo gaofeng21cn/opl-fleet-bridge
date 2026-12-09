@@ -22,7 +22,9 @@ private extension FleetBridgeTab {
         case .fuel:
             return scheme == .dark ? .cyan : .blue
         case .link:
-            return .indigo
+            return scheme == .dark
+                ? Color(red: 0.220, green: 0.741, blue: 0.973)
+                : Color(red: 0.012, green: 0.412, blue: 0.631)
         case .fleet:
             return .teal
         }
@@ -1762,7 +1764,7 @@ public struct FleetFuelPulseTabView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("登录后自动认领分组 API Key、联动余额并分发至本机 CLI。")
+                    Text("OPL Cloud 与 OPL Gateway 共用同一账号，登录后自动认领分组 API Key 并同步配额至本机 CLI。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
 
@@ -2100,24 +2102,24 @@ public struct FleetLinkWorkbenchTabView: View {
                 oplWorkbenchCollapsibleSection(link)
             } else {
                 HStack(spacing: 10) {
-                    OPLMenuBarSymbolIcon(systemImage: "iphone.radiowaves.left.and.right", tint: .indigo)
+                    OPLMenuBarSymbolIcon(systemImage: "iphone.radiowaves.left.and.right", tint: linkSwissAccent)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("OPL Fleet Link 尚未运行")
+                        Text("OPL Link 尚未运行")
                             .font(.subheadline.weight(.semibold))
                         Text("启动本机远控宿主后，手机、平板或网页版 OPL Link 即可端到端加密连接。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("启动远控") {
+                    Button("启动 OPL Link") {
                         onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "launch_link_app"))
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(.indigo)
+                    .tint(linkSwissAccent)
                     .controlSize(.small)
                 }
                 .padding(13)
-                .oplMenuBarCard(tint: .indigo, isHero: true, cornerRadius: 14)
+                .oplMenuBarCard(tint: linkSwissAccent, isHero: true, cornerRadius: 14)
             }
         }
         .padding(.horizontal, 12)
@@ -2146,7 +2148,7 @@ public struct FleetLinkWorkbenchTabView: View {
         let isDark = colorScheme == .dark
         let connected = link.remoteEnabled && link.connectedDevices > 0
         let ready = link.remoteEnabled && link.relayStatus == "ready"
-        let heroTint: Color = connected ? .indigo : (ready ? .indigo : .secondary)
+        let heroTint: Color = (connected || ready) ? linkSwissAccent : .secondary
 
         return VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 10) {
@@ -2154,7 +2156,7 @@ public struct FleetLinkWorkbenchTabView: View {
                     .fill(
                         LinearGradient(
                             colors: link.remoteEnabled
-                                ? [Color.indigo.opacity(isDark ? 0.32 : 0.18), Color.teal.opacity(isDark ? 0.20 : 0.11)]
+                                ? [linkSwissAccent.opacity(isDark ? 0.30 : 0.16), linkSwissAccent.opacity(isDark ? 0.16 : 0.08)]
                                 : [Color.secondary.opacity(0.16), Color.secondary.opacity(0.08)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
@@ -2164,7 +2166,7 @@ public struct FleetLinkWorkbenchTabView: View {
                     .overlay {
                         Image(systemName: "iphone.radiowaves.left.and.right")
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(link.remoteEnabled ? Color.indigo : .secondary)
+                            .foregroundStyle(link.remoteEnabled ? linkSwissAccent : .secondary)
                     }
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -2174,11 +2176,11 @@ public struct FleetLinkWorkbenchTabView: View {
                             .lineLimit(1)
                         Text(connected ? "已连 \(link.connectedDevices) 台设备" : (ready ? "远控就绪" : "未就绪"))
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(connected ? Color.indigo : (ready ? Color.teal : .secondary))
+                            .foregroundStyle((connected || ready) ? linkSwissAccent : .secondary)
                             .padding(.horizontal, 6.5)
                             .padding(.vertical, 1.5)
                             .background(
-                                (connected ? Color.indigo : (ready ? Color.teal : Color.secondary))
+                                ((connected || ready) ? linkSwissAccent : Color.secondary)
                                     .opacity(isDark ? 0.18 : 0.12),
                                 in: Capsule()
                             )
@@ -2209,7 +2211,7 @@ public struct FleetLinkWorkbenchTabView: View {
                 )
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .tint(.indigo)
+                .tint(linkSwissAccent)
                 .disabled(link.isMutating)
             }
 
@@ -2220,10 +2222,10 @@ public struct FleetLinkWorkbenchTabView: View {
                     Text("端到端加密通道")
                         .font(.system(size: 10.5, weight: .medium))
                 }
-                .foregroundStyle(ready ? Color.teal : .secondary)
+                .foregroundStyle(ready ? linkSwissAccent : .secondary)
                 .padding(.horizontal, 7.5)
                 .padding(.vertical, 3)
-                .background((ready ? Color.teal : Color.primary).opacity(isDark ? 0.14 : 0.09), in: Capsule())
+                .background((ready ? linkSwissAccent : Color.primary).opacity(isDark ? 0.14 : 0.09), in: Capsule())
 
                 Button {
                     withAnimation(.snappy(duration: 0.16)) {
@@ -2236,11 +2238,11 @@ public struct FleetLinkWorkbenchTabView: View {
                         Text(link.accountSignedIn ? "同账号免扫码已绑定" : "绑定账号免扫码")
                             .font(.system(size: 10.5, weight: .medium))
                     }
-                    .foregroundStyle(link.accountSignedIn ? Color.indigo : Color.orange)
+                    .foregroundStyle(link.accountSignedIn ? linkSwissAccent : Color.orange)
                     .padding(.horizontal, 7.5)
                     .padding(.vertical, 3)
                     .background(
-                        (link.accountSignedIn ? Color.indigo : Color.orange).opacity(isDark ? 0.15 : 0.10),
+                        (link.accountSignedIn ? linkSwissAccent : Color.orange).opacity(isDark ? 0.15 : 0.10),
                         in: Capsule()
                     )
                 }
@@ -2266,7 +2268,7 @@ public struct FleetLinkWorkbenchTabView: View {
                             .background(
                                 LinearGradient(
                                     colors: canPair
-                                        ? [Color.indigo, Color.blue.opacity(0.90)]
+                                        ? [linkSwissAccent, linkSwissAccent.opacity(0.86)]
                                         : [Color.secondary.opacity(0.20), Color.secondary.opacity(0.14)],
                                     startPoint: .leading,
                                     endPoint: .trailing
@@ -2303,11 +2305,11 @@ public struct FleetLinkWorkbenchTabView: View {
                     Spacer()
                     Text(remaining > 0 ? "有效 \(remaining)s" : "已过期")
                         .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(remaining > 15 ? Color.indigo : Color.orange)
+                        .foregroundStyle(remaining > 15 ? linkSwissAccent : Color.orange)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(
-                            (remaining > 15 ? Color.indigo : Color.orange).opacity(isDark ? 0.18 : 0.11),
+                            (remaining > 15 ? linkSwissAccent : Color.orange).opacity(isDark ? 0.18 : 0.11),
                             in: Capsule()
                         )
                 }
@@ -2352,7 +2354,7 @@ public struct FleetLinkWorkbenchTabView: View {
                                 ui.copiedPairing = true
                             }
                             .buttonStyle(.borderedProminent)
-                            .tint(.indigo)
+                            .tint(linkSwissAccent)
                             .controlSize(.mini)
 
                             Button("刷新") {
@@ -2378,7 +2380,7 @@ public struct FleetLinkWorkbenchTabView: View {
             )
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.indigo.opacity(isDark ? 0.24 : 0.16), lineWidth: 0.7)
+                    .strokeBorder(linkSwissAccent.opacity(isDark ? 0.24 : 0.16), lineWidth: 0.7)
             }
         }
     }
@@ -2390,86 +2392,116 @@ public struct FleetLinkWorkbenchTabView: View {
             title: "可用工具",
             systemImage: "cpu.fill",
             summary: "\(link.onlineHarnesses) 个可远控",
-            iconTint: .indigo,
+            iconTint: linkSwissAccent,
             cardStyle: true,
             attentionOnlyDot: true,
             isExpanded: $ui.isHarnessesExpanded
         ) {
-            if !link.harnesses.isEmpty {
-                VStack(spacing: 5) {
-                    ForEach(LinkHarnessItem.displayOrder(link.harnesses)) { item in
-                        let isEnabled = ui.optimisticHarnessEnabled[item.id] ?? item.isEnabled
-                        let visuals = harnessVisuals(for: item.name)
-                        let activeReady = isEnabled && item.online
-                        HStack(spacing: 8) {
-                            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                                .fill((isEnabled ? visuals.tint : Color.secondary).opacity(isDark ? 0.18 : 0.12))
-                                .frame(width: 21, height: 21)
-                                .overlay {
-                                    Image(systemName: visuals.symbol)
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(isEnabled ? visuals.tint : .secondary)
-                                }
-
-                            Text(item.name)
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .layoutPriority(1)
-
-                            Spacer(minLength: 4)
-
-                            let badgeLabel = item.isReadOnly ? "\(item.statusLabel) · 只读" : item.statusLabel
-                            Text(badgeLabel)
-                                .font(.system(size: 10, weight: activeReady ? .semibold : .regular))
-                                .foregroundStyle(activeReady ? Color.teal : .secondary)
-                                .padding(.horizontal, 6.5)
-                                .padding(.vertical, 2)
-                                .background(
-                                    activeReady
-                                        ? Color.teal.opacity(isDark ? 0.15 : 0.11)
-                                        : (isDark ? Color.white.opacity(0.06) : Color.white),
-                                    in: Capsule()
-                                )
-
-                            Toggle(
-                                item.name,
-                                isOn: Binding(
-                                    get: { ui.optimisticHarnessEnabled[item.id] ?? item.isEnabled },
-                                    set: { enabled in
-                                        ui.setOptimisticHarnesses(item.harnessIds, enabled: enabled)
-                                        onSendAction(
-                                            FleetBridgeActionCommand(
-                                                targetSlot: .link,
-                                                action: "set_harnesses_enabled",
-                                                arguments: [
-                                                    "ids": item.harnessIds.joined(separator: ","),
-                                                    "enabled": enabled ? "true" : "false",
-                                                ]
-                                            )
-                                        )
+            VStack(alignment: .leading, spacing: 8) {
+                if !link.harnesses.isEmpty {
+                    VStack(spacing: 5) {
+                        ForEach(LinkHarnessItem.displayOrder(link.harnesses)) { item in
+                            let isEnabled = ui.optimisticHarnessEnabled[item.id] ?? item.isEnabled
+                            let visuals = harnessVisuals(for: item.name)
+                            let activeReady = isEnabled && item.online
+                            HStack(spacing: 8) {
+                                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                    .fill((isEnabled ? visuals.tint : Color.secondary).opacity(isDark ? 0.18 : 0.12))
+                                    .frame(width: 21, height: 21)
+                                    .overlay {
+                                        Image(systemName: visuals.symbol)
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(isEnabled ? visuals.tint : .secondary)
                                     }
+
+                                Text(item.name)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .layoutPriority(1)
+
+                                Spacer(minLength: 4)
+
+                                let badgeLabel = item.isReadOnly ? "\(item.statusLabel) · 只读" : item.statusLabel
+                                Text(badgeLabel)
+                                    .font(.system(size: 10, weight: activeReady ? .semibold : .regular))
+                                    .foregroundStyle(activeReady ? linkSwissAccent : .secondary)
+                                    .padding(.horizontal, 6.5)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        activeReady
+                                            ? linkSwissAccent.opacity(isDark ? 0.15 : 0.11)
+                                            : (isDark ? Color.white.opacity(0.06) : Color.white),
+                                        in: Capsule()
+                                    )
+
+                                Toggle(
+                                    item.name,
+                                    isOn: Binding(
+                                        get: { ui.optimisticHarnessEnabled[item.id] ?? item.isEnabled },
+                                        set: { enabled in
+                                            ui.setOptimisticHarnesses(item.harnessIds, enabled: enabled)
+                                            onSendAction(
+                                                FleetBridgeActionCommand(
+                                                    targetSlot: .link,
+                                                    action: "set_harnesses_enabled",
+                                                    arguments: [
+                                                        "ids": item.harnessIds.joined(separator: ","),
+                                                        "enabled": enabled ? "true" : "false",
+                                                    ]
+                                                )
+                                            )
+                                        }
+                                    )
                                 )
+                                .labelsHidden()
+                                .toggleStyle(.switch)
+                                .tint(linkSwissAccent)
+                                .controlSize(.mini)
+                                .disabled(link.isMutating)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5.5)
+                            .background(
+                                OPLMenuBarStyle.subRowFillColor(isDark: isDark),
+                                in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
                             )
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .tint(.indigo)
-                            .controlSize(.mini)
-                            .disabled(link.isMutating)
+                            .opacity(isEnabled ? 1.0 : 0.56)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5.5)
-                        .background(
-                            OPLMenuBarStyle.subRowFillColor(isDark: isDark),
-                            in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
-                        )
-                        .opacity(isEnabled ? 1.0 : 0.56)
                     }
+                } else {
+                    Text("已启用 \(link.onlineHarnesses) 个可用工具。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
-            } else {
-                Text("已启用 \(link.onlineHarnesses) 个可用工具。")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("远程执行审批策略")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Picker(
+                        "远程执行审批策略",
+                        selection: Binding(
+                            get: { link.approvalMode == "manual" ? "manual" : "auto" },
+                            set: { mode in
+                                onSendAction(
+                                    FleetBridgeActionCommand(
+                                        targetSlot: .link,
+                                        action: "set_approval_mode",
+                                        arguments: ["mode": mode]
+                                    )
+                                )
+                            }
+                        )
+                    ) {
+                        Text("自动执行").tag("auto")
+                        Text("OPL Link 确认").tag("manual")
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .disabled(link.isMutating)
+                }
+                .padding(.top, 2)
             }
         }
     }
@@ -2493,7 +2525,7 @@ public struct FleetLinkWorkbenchTabView: View {
             title: "已授权远程设备",
             systemImage: "iphone",
             summary: summary,
-            iconTint: .blue,
+            iconTint: linkSwissAccent,
             cardStyle: true,
             attentionOnlyDot: true,
             isExpanded: $ui.isDevicesExpanded
@@ -2508,10 +2540,10 @@ public struct FleetLinkWorkbenchTabView: View {
                         HStack(spacing: 8) {
                             Image(systemName: "iphone")
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(dev.isConnected ? Color.blue : .secondary)
+                                .foregroundStyle(dev.isConnected ? linkSwissAccent : .secondary)
                                 .frame(width: 22, height: 22)
                                 .background(
-                                    (dev.isConnected ? Color.blue : Color.secondary).opacity(0.14),
+                                    (dev.isConnected ? linkSwissAccent : Color.secondary).opacity(0.14),
                                     in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 )
                             VStack(alignment: .leading, spacing: 1) {
@@ -2520,7 +2552,7 @@ public struct FleetLinkWorkbenchTabView: View {
                                     .lineLimit(1)
                                 HStack(spacing: 4) {
                                     Text(dev.isConnected ? "当前在线" : "离线")
-                                        .foregroundStyle(dev.isConnected ? Color.teal : .secondary)
+                                        .foregroundStyle(dev.isConnected ? linkSwissAccent : .secondary)
                                     if let seen = dev.lastSeenLabel, !seen.isEmpty {
                                         Text("· \(seen)")
                                     }
@@ -2625,7 +2657,7 @@ public struct FleetLinkWorkbenchTabView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("绑定同一 OPL Cloud 账号后，其他设备无需扫码即可自动发现此设备。")
+                    Text("OPL Cloud 与 OPL Gateway 共用同一账号，绑定后其他设备无需扫码即可自动发现此设备。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
 
@@ -3042,7 +3074,7 @@ public struct FleetDispatchTabView: View {
         case .leased:
             return .indigo
         case .readyLan:
-            return .green
+            return .teal
         case .readyTailscale:
             return .teal
         case .sleepingWakeable, .drift:

@@ -259,6 +259,10 @@ public final class MenuBarStore: ObservableObject {
             signOutAccount()
         case "open_gateway_portal":
             openGatewayPortal()
+        case "set_approval_mode":
+            if let mode = cmd.arguments["mode"], mode == "auto" || mode == "manual" {
+                setApprovalMode(mode)
+            }
         default:
             break
         }
@@ -339,7 +343,8 @@ public final class MenuBarStore: ObservableObject {
             oplAppWindowVisible: status?.oplApp?.windowVisible ?? false,
             oplAppRunningCount: runningCount,
             recentThreads: mappedThreads,
-            onlineHarnesses: onlineHarnesses
+            onlineHarnesses: onlineHarnesses,
+            approvalMode: status?.config.effectiveApprovalMode ?? "auto"
         )
 
         try? fleetBridgeBus.publishSlot(
@@ -451,6 +456,13 @@ public final class MenuBarStore: ObservableObject {
         syncFleetBridgeSlotAndElection()
         mutate {
             try await self.client.setHarnesses(next)
+        }
+    }
+
+    public func setApprovalMode(_ mode: String) {
+        let normalized = mode == "manual" ? "manual" : "auto"
+        mutate {
+            try await self.client.setPreferences(approvalMode: normalized)
         }
     }
 

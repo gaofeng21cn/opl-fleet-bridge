@@ -326,5 +326,19 @@ final class MenuBarStateTests: XCTestCase {
             expectedCli: cli
         ))
     }
+
+    func testHostConfigStateEffectiveApprovalModeDefaultsToAutoAndHonorsManual() throws {
+        let manualJson = """
+        {"remoteEnabled":true,"enabledHarnesses":["codex"],"relayOrigin":"https://link.medopl.com","singleIconCooperation":false,"approvalMode":"manual"}
+        """.data(using: .utf8)!
+        let manualDecoded = try JSONDecoder().decode(HostConfigState.self, from: manualJson)
+        XCTAssertEqual(manualDecoded.effectiveApprovalMode, "manual")
+
+        let legacyJson = """
+        {"remoteEnabled":true,"enabledHarnesses":["codex"],"relayOrigin":"https://link.medopl.com","singleIconCooperation":true}
+        """.data(using: .utf8)!
+        let legacyDecoded = try JSONDecoder().decode(HostConfigState.self, from: legacyJson)
+        XCTAssertEqual(legacyDecoded.effectiveApprovalMode, "auto")
+    }
 }
 #endif

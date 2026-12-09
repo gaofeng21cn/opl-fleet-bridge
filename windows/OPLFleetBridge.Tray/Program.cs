@@ -251,7 +251,7 @@ internal static class Program
             menu.Items.Add("打开 OPL Fleet Bridge 面板", null, (_, _) => dashboard.ShowAtTray());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("脉搏与燃料", null, (_, _) => dashboard.ShowAtTray(BridgeTab.Fuel));
-            menu.Items.Add("手机远控 (OPL Link)", null, (_, _) => dashboard.ShowAtTray(BridgeTab.Link));
+            menu.Items.Add("OPL Link 远控", null, (_, _) => dashboard.ShowAtTray(BridgeTab.Link));
             menu.Items.Add("模型网关 (OPL Gateway)", null, (_, _) => dashboard.ShowAtTray(BridgeTab.Gateway));
             menu.Items.Add("多机舰队", null, (_, _) => dashboard.ShowAtTray(BridgeTab.Fleet));
             menu.Items.Add("插件中心", null, (_, _) => dashboard.ShowAtTray(BridgeTab.Plugins));
