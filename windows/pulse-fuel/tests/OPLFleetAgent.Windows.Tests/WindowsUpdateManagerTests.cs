@@ -11,7 +11,7 @@ public sealed class WindowsUpdateManagerTests
         config.Validate();
 
         Assert.Equal(
-            "https://github.com/gaofeng21cn/opl-fleet-agent/releases/latest/download/windows-appcast.xml",
+            "https://github.com/gaofeng21cn/opl-fleet-bridge/releases/latest/download/windows-appcast.xml",
             config.AppcastFeedUri.AbsoluteUri);
         Assert.Equal(WindowsProductIdentity.WinSparkleEd25519PublicKey, config.Ed25519PublicKey);
         Assert.Equal(32, Convert.FromBase64String(config.Ed25519PublicKey).Length);

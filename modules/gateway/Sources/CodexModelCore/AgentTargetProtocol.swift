@@ -217,9 +217,8 @@ public struct AgentEnvironmentPaths: Equatable, Sendable {
         self.claudeHome = claudeHome ?? homeDirectory.appendingPathComponent(".claude", isDirectory: true)
         self.dshHome = dshHome ?? homeDirectory.appendingPathComponent(".dsh", isDirectory: true)
         self.crommaHome = crommaHome ?? homeDirectory.appendingPathComponent(".crommacode", isDirectory: true)
-        self.backupRootDirectory = backupRootDirectory ?? homeDirectory
-            .appendingPathComponent("Library/Application Support", isDirectory: true)
-            .appendingPathComponent("CodexModelManager", isDirectory: true)
+        self.backupRootDirectory = backupRootDirectory ?? AppConfiguration
+            .defaultSupportDirectory(homeDirectory: homeDirectory)
             .appendingPathComponent("Backups", isDirectory: true)
             .appendingPathComponent("Agents", isDirectory: true)
         self.executableSearchPaths = executableSearchPaths ?? [
@@ -256,8 +255,9 @@ public struct AgentEnvironmentPaths: Equatable, Sendable {
                 appConfig.backupDirectoryPath,
                 field: "backupDirectoryPath",
                 homeDirectory: homeDirectory
-            )) ?? homeDirectory
-                .appendingPathComponent("Library/Application Support/CodexModelManager/Backups", isDirectory: true)
+            )) ?? AppConfiguration
+                .defaultSupportDirectory(homeDirectory: homeDirectory)
+                .appendingPathComponent("Backups", isDirectory: true)
             let runtime: URL?
             if let rawRuntime = appConfig.codexRuntimePath, !rawRuntime.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 runtime = try? AppConfiguration.resolve(rawRuntime, field: "codexRuntimePath", homeDirectory: homeDirectory)

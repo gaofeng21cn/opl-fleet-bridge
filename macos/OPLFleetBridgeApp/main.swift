@@ -86,6 +86,11 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             guard let self else { return }
             self.reconcile(self.bus.readPreferences())
         }
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            _ = try? OPLPaths.adoptKnownLegacyDirectories(slug: "opl-fleet-bridge")
+            _ = OPLPaths.pruneLogs(slug: "opl-fleet-bridge")
+            _ = OPLLegacyHygiene.sweepStaleApplicationStaging()
+        }
         retireLegacyPanels()
         repairLegacyCodexSyncService()
         tick()

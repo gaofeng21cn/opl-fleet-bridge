@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-and-node:
+    name: Validate & Node Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Validate version sync, Sparkle contract, and OPLPaths wiring
+        run: node scripts/validate.mjs
+      - name: Typecheck Fleet Host module
+        working-directory: modules/fleet-host
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+      - name: Build and test Fleet Link Host module
+        working-directory: modules/fleet-link/host
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+
+  macos-swift:
+    name: macOS Swift Build & Tests
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Validate version sync and plist contract
+        run: node scripts/validate.mjs
+      - name: Run Swift package tests
+        run: swift test

@@ -49,7 +49,7 @@ discarded and a fresh native observation repopulates the cache.
 ## Install the release
 
 Download these two files from the
-[latest GitHub Release](https://github.com/gaofeng21cn/opl-fleet-agent/releases/latest):
+[latest GitHub Release](https://github.com/gaofeng21cn/opl-fleet-bridge/releases/latest):
 
 ```text
 OPL-Fleet-Agent-Windows-win-x64-Setup.exe
@@ -77,7 +77,7 @@ under `%LOCALAPPDATA%\OPL Fleet Agent`, WinSparkle state lives under
 
 In-app automatic updates are powered by **WinSparkle** using the Ed25519-signed
 `windows-appcast.xml` feed at
-`https://github.com/gaofeng21cn/opl-fleet-agent/releases/latest/download/windows-appcast.xml`.
+`https://github.com/gaofeng21cn/opl-fleet-bridge/releases/latest/download/windows-appcast.xml`.
 Automatic checks run every six hours by default and can be toggled in Settings
 (**自动检查更新**); manual **Check for Updates** (**检查更新**) controls are
 available in the tray menu, dashboard header, and Settings. WinSparkle never

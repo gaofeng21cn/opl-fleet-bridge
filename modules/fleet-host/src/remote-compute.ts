@@ -3933,14 +3933,15 @@ export function parseGeminiWebGraphQLResponse(
   if (typeof rawUsage !== 'object' || Array.isArray(rawUsage)) return { status: 'invalid' };
 
   const usage = object(rawUsage);
-  if (!Array.isArray(usage.pools) || usage.pools.length === 0) {
+  const pools = Array.isArray(usage.pools) ? usage.pools : null;
+  if (!pools || pools.length === 0) {
     return { status: 'invalid' };
   }
 
   const convertPoolWindow = (targetPoolType: string, windowMinutes: number): Fields | undefined => {
-    const matched = usage.pools
+    const matched = pools
       .map(object)
-      .find((pool) => {
+      .find((pool: Fields) => {
         const rawType = (
           string(pool.poolType) ||
           string(pool.pool_type) ||
@@ -3987,7 +3988,7 @@ export function parseGeminiWebGraphQLResponse(
     schema: 'opl.fleet.fuel.sidecar.v1',
     provider: 'gemini_app',
     updatedAt: nowISO,
-    pools: usage.pools,
+    pools,
   };
   if (primary) payload.primary = primary;
   if (secondary) payload.secondary = secondary;

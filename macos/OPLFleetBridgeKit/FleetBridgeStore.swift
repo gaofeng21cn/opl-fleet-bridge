@@ -2,6 +2,7 @@
 import AppKit
 import Darwin
 import Foundation
+import OPLMacMenuBarKit
 import UserNotifications
 
 // MARK: - Local File Bus & Fallback Gateway State Reader
@@ -42,9 +43,20 @@ public struct FleetBridgeBus: Sendable {
            !override.isEmpty {
             return URL(fileURLWithPath: (override as NSString).expandingTildeInPath)
         }
-        let home = environment["HOME"] ?? NSHomeDirectory()
-        return URL(fileURLWithPath: home, isDirectory: true)
-            .appendingPathComponent("Library/Application Support/CodexModelManager/gateway-state.json")
+        let homeURL = URL(fileURLWithPath: environment["HOME"] ?? NSHomeDirectory(), isDirectory: true)
+        let canonical = OPLPaths.configDir(
+            slug: "opl-fleet-bridge",
+            homeDirectory: homeURL,
+            environment: environment
+        ).appendingPathComponent("gateway-state.json")
+        if FileManager.default.fileExists(atPath: canonical.path) {
+            return canonical
+        }
+        let legacy = homeURL.appendingPathComponent("Library/Application Support/CodexModelManager/gateway-state.json")
+        if FileManager.default.fileExists(atPath: legacy.path) {
+            return legacy
+        }
+        return canonical
     }
 
     public init(

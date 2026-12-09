@@ -1,4 +1,5 @@
 import Foundation
+import OPLMacMenuBarKit
 
 public struct CatalogPaths: Equatable, Sendable {
     public let codexRuntime: URL
@@ -86,11 +87,46 @@ public struct AppConfiguration: Codable, Equatable, Sendable {
         self.useBundledCatalog = useBundledCatalog
     }
 
-    public static var defaultURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+    public static let oplSlug = "opl-fleet-bridge"
+
+    @discardableResult
+    public static func adoptLegacySupportDirectoryIfNeeded(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> OPLMigrationReceipt? {
+        try? OPLPaths.adoptKnownLegacyDirectories(
+            slug: oplSlug,
+            homeDirectory: homeDirectory,
+            environment: environment,
+            fileManager: fileManager
+        )
+    }
+
+    public static func defaultSupportDirectory(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> URL {
+        let canonical = OPLPaths.configDir(
+            slug: oplSlug,
+            homeDirectory: homeDirectory,
+            environment: environment
+        )
+        if fileManager.fileExists(atPath: canonical.path) {
+            return canonical
+        }
+        let legacy = homeDirectory
             .appendingPathComponent("Library/Application Support", isDirectory: true)
             .appendingPathComponent("CodexModelManager", isDirectory: true)
-            .appendingPathComponent("config.json")
+        if fileManager.fileExists(atPath: legacy.path) {
+            return legacy
+        }
+        return canonical
+    }
+
+    public static var defaultURL: URL {
+        defaultSupportDirectory().appendingPathComponent("config.json")
     }
 
     public static func recommended(
@@ -104,12 +140,16 @@ public struct AppConfiguration: Codable, Equatable, Sendable {
             environment["CODEX_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? "~/.codex",
             field: "CODEX_HOME", homeDirectory: homeDirectory
         )
-        let supportDirectory = homeDirectory
-            .appendingPathComponent("Library/Application Support", isDirectory: true)
-            .appendingPathComponent("CodexModelManager", isDirectory: true)
-        let logDirectory = homeDirectory
-            .appendingPathComponent("Library/Logs", isDirectory: true)
-            .appendingPathComponent("CodexModelManager", isDirectory: true)
+        let supportDirectory = OPLPaths.configDir(
+            slug: oplSlug,
+            homeDirectory: homeDirectory,
+            environment: environment
+        )
+        let logDirectory = OPLPaths.logsDir(
+            slug: oplSlug,
+            homeDirectory: homeDirectory,
+            environment: environment
+        )
         let label = "com.onepersonlab.codex-model-manager.sync"
         return AppConfiguration(
             codexRuntimePath: nil,

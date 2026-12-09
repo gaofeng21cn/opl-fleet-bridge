@@ -96,8 +96,8 @@ final class AppUpdaterTests: XCTestCase {
     }
 
     func testMonotonicBuildNumberComputation() {
-        XCTAssertEqual(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "0.2.0"), "200")
-        XCTAssertEqual(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "1.4.12"), "10412")
+        XCTAssertEqual(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "0.2.0"), "20000")
+        XCTAssertEqual(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "1.4.12"), "1041200")
         XCTAssertNil(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "0.2"))
         XCTAssertNil(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "0.100.0"))
         XCTAssertNil(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "v0.2.0"))

@@ -306,16 +306,16 @@ async function runDaemonBridgeMode(
       }
 
       let remote = await sendDesktopRpc();
-      if (cachedInitialize) {
+      if (cachedInitialize && remote && !remote.unavailable) {
         const rpcResult =
-          remote && !remote.unavailable && remote.response.ok && typeof remote.response.result === 'object'
+          remote.response.ok && typeof remote.response.result === 'object'
             ? (remote.response.result as JsonRpcResponse)
             : null;
         const pidChangedMidCall =
-          remote && !remote.unavailable && initializedDaemonPid !== null && remote.daemonPid !== initializedDaemonPid;
+          initializedDaemonPid !== null && remote.daemonPid !== initializedDaemonPid;
         const needsReinit =
           pidChangedMidCall &&
-          (!remote?.response.ok || !rpcResult || Boolean(rpcResult.error));
+          (!remote.response.ok || !rpcResult || Boolean(rpcResult.error));
         if (needsReinit) {
           const ok = await ensureReinitializedForDaemon(remote.daemonPid);
           if (ok) {

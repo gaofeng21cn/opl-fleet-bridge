@@ -8,13 +8,38 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
+
+def resolve_gateway_config_path() -> Path:
+    explicit = os.environ.get("OPL_BRIDGE_GATEWAY_CONFIG", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    home = Path.home()
+    opl_config_home = os.environ.get("OPL_CONFIG_HOME", "").strip()
+    candidates: list[Path] = []
+    if opl_config_home:
+        candidates.append(Path(opl_config_home).expanduser() / "opl-fleet-bridge" / "config.json")
+    if sys.platform == "darwin":
+        opl_home = Path(os.environ.get("OPL_HOME", home / "Library" / "Application Support" / "OPL")).expanduser()
+        candidates.extend([
+            opl_home / "config" / "opl-fleet-bridge" / "config.json",
+            home / "Library" / "Application Support" / "CodexModelManager" / "config.json",
+        ])
+    default_config_dir = Path(os.environ.get("LOCALAPPDATA", home / ".config"))
+    candidates.extend([
+        default_config_dir / "OPL" / "config" / "opl-fleet-bridge" / "config.json",
+        default_config_dir / "opl" / "opl-fleet-bridge" / "config.json",
+        default_config_dir / "CodexModelManager" / "config.json",
+    ])
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
 state = Path(os.environ["OPL_FLEET_BRIDGE_STATE_DIR"]) / "slots"
 state.mkdir(parents=True, exist_ok=True)
-default_config_dir = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".config"))
-config = Path(os.environ.get(
-    "OPL_BRIDGE_GATEWAY_CONFIG", default_config_dir / "CodexModelManager" / "config.json"
-))
 while True:
+    config = resolve_gateway_config_path()
     error = None
     if config.is_file():
         try:

@@ -54,11 +54,11 @@ enum AppUpdateConfiguration {
               let minor = Int(parts[1]),
               let patch = Int(parts[2]),
               major >= 0, minor >= 0, patch >= 0,
-              minor < 100, patch < 100
+              minor < 100, patch < 10_000
         else {
             return nil
         }
-        return String(major * 10_000 + minor * 100 + patch)
+        return String(major * 1_000_000 + minor * 10_000 + patch * 100)
     }
 }
 

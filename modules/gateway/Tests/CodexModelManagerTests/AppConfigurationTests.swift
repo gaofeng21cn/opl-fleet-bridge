@@ -206,6 +206,38 @@ final class AppConfigurationTests: XCTestCase {
         )
     }
 
+    func testOPLPathsAdoptsLegacyCodexModelManagerAndMaintainsFallback() throws {
+        let home = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opl-fleet-bridge-adopt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let legacyDir = home.appendingPathComponent("Library/Application Support/CodexModelManager", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        try Data(#"{"legacy":true}"#.utf8).write(to: legacyDir.appendingPathComponent("config.json"))
+
+        // Before migration, defaultSupportDirectory falls back losslessly to existing legacy directory
+        XCTAssertEqual(
+            AppConfiguration.defaultSupportDirectory(homeDirectory: home, environment: [:]).standardizedFileURL,
+            legacyDir.standardizedFileURL
+        )
+
+        // Migration moves directory to OPL/config/opl-fleet-bridge and leaves compatibility symlink
+        let receipt = try XCTUnwrap(
+            AppConfiguration.adoptLegacySupportDirectoryIfNeeded(homeDirectory: home, environment: [:])
+        )
+        XCTAssertTrue(receipt.compatibilitySymlinkCreated)
+        let canonicalDir = home.appendingPathComponent("Library/Application Support/OPL/config/opl-fleet-bridge", isDirectory: true)
+        XCTAssertEqual(
+            AppConfiguration.defaultSupportDirectory(homeDirectory: home, environment: [:]).standardizedFileURL,
+            canonicalDir.standardizedFileURL
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: canonicalDir.appendingPathComponent("config.json").path))
+        XCTAssertEqual(
+            try String(contentsOf: legacyDir.appendingPathComponent("config.json"), encoding: .utf8),
+            #"{"legacy":true}"#
+        )
+    }
+
     private func makeConfiguration(customSourcePath: String) throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

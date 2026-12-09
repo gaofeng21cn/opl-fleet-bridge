@@ -12,7 +12,7 @@ FETCH_PS1="$ROOT_DIR/windows/scripts/fetch-winsparkle.ps1"
 APPCAST_PS1="$ROOT_DIR/windows/scripts/generate-windows-appcast.ps1"
 RELEASE_YML="$ROOT_DIR/.github/workflows/release.yml"
 
-EXPECTED_FEED_URL="https://github.com/gaofeng21cn/opl-fleet-agent/releases/latest/download/windows-appcast.xml"
+EXPECTED_FEED_URL="https://github.com/gaofeng21cn/opl-fleet-bridge/releases/latest/download/windows-appcast.xml"
 
 # 1. Legacy hand-rolled Windows updater files and self-copy worker argument must stay removed.
 if [[ -e "$ROOT_DIR/windows/src/OPLFleetAgent.Windows/WindowsUpdateWorker.cs" ]]; then

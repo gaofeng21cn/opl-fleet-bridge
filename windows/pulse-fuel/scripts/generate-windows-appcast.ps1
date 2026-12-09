@@ -4,7 +4,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Version,
     [string]$OutputPath,
-    [string]$Repository = "gaofeng21cn/opl-fleet-agent",
+    [string]$Repository = "gaofeng21cn/opl-fleet-bridge",
     [string]$ExpectedPublicKey = "jejOvm5dBmhSxgZBYXbiz1LWqsDyb0l+pTchZIDBS48=",
     [string]$SigningKeyPath,
     [string]$WinSparkleToolPath,
