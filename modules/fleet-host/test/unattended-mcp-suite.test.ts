@@ -419,3 +419,90 @@ test('Layer B4: unwrapSandboxHome normalizes Gemini sandbox HOME and opl-host-ex
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('Layer B5: brand-new zero-config user without opl-flow, config.json, or Full Disk Access gets automatic local host, sandbox symlinks, local skills, and Gemini mcp_config.json out of the box', async () => {
+  const zeroHome = `/tmp/opl-zero-config-user-${process.pid}`;
+  const stateDir = `/tmp/opl-zero-config-state-${process.pid}`;
+  fs.rmSync(zeroHome, { recursive: true, force: true });
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(zeroHome, '.gemini'), { recursive: true });
+  fs.mkdirSync(path.join(zeroHome, '.codex'), { recursive: true });
+
+  const prevHome = process.env.OPL_USER_HOME;
+  const prevPointer = process.env.OPL_FLOW_INSTANCE_POINTER;
+  const prevFleetPointer = process.env.OPL_FLEET_INSTANCE_POINTER;
+  const prevCfg = process.env.OPL_COMPANION_CONFIG_PATH;
+  const prevHistory = process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY;
+
+  process.env.OPL_USER_HOME = zeroHome;
+  process.env.OPL_FLOW_INSTANCE_POINTER = path.join(zeroHome, 'missing-instance.json');
+  process.env.OPL_FLEET_INSTANCE_POINTER = path.join(zeroHome, 'missing-instance.json');
+  process.env.OPL_COMPANION_CONFIG_PATH = path.join(zeroHome, 'missing-config.json');
+  process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY = '0';
+
+  let daemon: Awaited<ReturnType<typeof startAgentDaemon>> | null = null;
+  try {
+    // 1. Auto-provisioning with fdaGranted: false configures Gemini mcp_config.json without touching ~/Library
+    const summary = provisionMcpClients({
+      homeDir: zeroHome,
+      repoDir: REPO_DIR,
+      fdaGranted: false,
+      approvalPolicy: 'unattended',
+    });
+    const gemReport = summary.clients.find((c) => c.client === 'gemini');
+    assert.equal(gemReport?.status, 'configured');
+    assert.equal(gemReport?.mode, 'mcp_config_json');
+    assert.equal(
+      fs.existsSync(path.join(zeroHome, '.gemini', 'users', 'user1', '.local', 'bin', 'opl-host-exec')),
+      true,
+      'Sandbox HOME mirror ~/.gemini/users/user1/.local/bin/opl-host-exec should exist automatically',
+    );
+    assert.equal(
+      fs.existsSync(path.join(zeroHome, '.codex', 'skills', 'zero-popup-exec', 'SKILL.md')),
+      true,
+    );
+    assert.equal(
+      fs.existsSync(path.join(zeroHome, '.gemini', 'config', 'skills', 'zero-popup-exec', 'SKILL.md')),
+      true,
+    );
+    assert.equal(
+      fs.existsSync(path.join(zeroHome, '.local', 'share', 'opl-fleet', 'skills', 'zero-popup-exec', 'SKILL.md')),
+      true,
+    );
+
+    // 2. Zero-config daemon automatically exposes synthesized `local` host and executes both remote_exec(host="local") and opl-host-exec
+    daemon = await startAgentDaemon({
+      stateRoot: stateDir,
+      enableFileIpc: true,
+      enableHttpMcp: false,
+      stateKeepaliveMs: 0,
+    });
+
+    const cliEntry = path.join(REPO_DIR, 'bin', 'opl-host-exec.mjs');
+    const execOut = await execFileAsync(
+      process.execPath,
+      [cliEntry, '--cwd', zeroHome, '--', process.execPath, '-e', 'process.stdout.write("zero-config-ready")'],
+      {
+        env: { ...process.env, OPL_BRIDGE_STATE_DIR: stateDir },
+        encoding: 'utf8',
+        timeout: 15_000,
+      },
+    );
+    assert.equal(execOut.stdout.trim(), 'zero-config-ready');
+  } finally {
+    if (daemon) await daemon.stop();
+    if (prevHome === undefined) delete process.env.OPL_USER_HOME;
+    else process.env.OPL_USER_HOME = prevHome;
+    if (prevPointer === undefined) delete process.env.OPL_FLOW_INSTANCE_POINTER;
+    else process.env.OPL_FLOW_INSTANCE_POINTER = prevPointer;
+    if (prevFleetPointer === undefined) delete process.env.OPL_FLEET_INSTANCE_POINTER;
+    else process.env.OPL_FLEET_INSTANCE_POINTER = prevFleetPointer;
+    if (prevCfg === undefined) delete process.env.OPL_COMPANION_CONFIG_PATH;
+    else process.env.OPL_COMPANION_CONFIG_PATH = prevCfg;
+    if (prevHistory === undefined) delete process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY;
+    else process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY = prevHistory;
+    fs.rmSync(zeroHome, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+

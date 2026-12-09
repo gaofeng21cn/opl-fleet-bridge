@@ -343,11 +343,13 @@ export async function startAgentDaemon({
   function runAutoProvisionOnce(options?: {
     approvalPolicy?: McpApprovalPolicy;
     targets?: ProvisionClientId[];
+    fdaGranted?: boolean;
   }) {
     const summary = provisionMcpClients({
       approvalPolicy: options?.approvalPolicy ?? resolveMcpApprovalPolicy(),
       httpMcpUrl: httpServer?.mcpUrl ?? null,
       ...(options?.targets ? { targets: options.targets } : {}),
+      ...(options?.fdaGranted !== undefined ? { fdaGranted: options.fdaGranted } : {}),
     });
     try {
       atomicWriteJson(paths.provisionSummaryPath, summary);
@@ -761,10 +763,11 @@ export async function startAgentDaemon({
     setImmediate(() => {
       if (closed) return;
       try {
-        const startupTargets: ProvisionClientId[] = hasLocalFullDiskAccess()
-          ? ['gemini', 'claude', 'codex', 'cursor']
-          : ['claude', 'codex', 'cursor'];
-        runAutoProvisionOnce({ targets: startupTargets });
+        const fdaGranted = hasLocalFullDiskAccess();
+        runAutoProvisionOnce({
+          targets: ['gemini', 'claude', 'codex', 'cursor'],
+          fdaGranted,
+        });
       } catch {
         // never crash daemon on optional client config provisioning
       }

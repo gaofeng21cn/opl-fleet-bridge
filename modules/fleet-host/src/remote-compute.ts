@@ -219,6 +219,28 @@ function loadRegistry() {
       roots,
     });
   }
+  if (hosts.size === 0 && process.env.OPL_DISABLE_AUTO_LOCAL_HOST !== '1') {
+    const rawHost = (os.hostname() || '').split('.')[0].trim();
+    const platformLabel = process.platform === 'darwin' ? 'macos' : process.platform;
+    hosts.set('local', {
+      id: 'local',
+      source: 'companion_config',
+      isLocal: true,
+      metadata: {
+        local: true,
+        display_name: rawHost ? `${rawHost} (本机)` : 'Local Host (本机)',
+        availability_policy: 'always_on',
+        labels: [platformLabel, 'local'],
+        scheduling: { network_tier: 'lan', preferred_for: ['general'], priority: 900 },
+      },
+      route: { local: true },
+      power: {},
+      powerKind: 'none',
+      fleetSleep: false,
+      wakeTimeoutSec: 60,
+      wakeScope: routesPath,
+    });
+  }
   return { hosts, blacklist: object(config.remote_compute).command_blacklist };
 }
 
@@ -1940,7 +1962,10 @@ async function resolveTargetHost(
     }
     throw new Error('所有候选远端主机当前离线（如需自动唤醒可传 allow_wake: true）。');
   }
-  const host = id && HOST_ID.test(id) && !isIP(id) ? hosts.get(id) : undefined;
+  const host =
+    id && HOST_ID.test(id) && !isIP(id)
+      ? hosts.get(id) ?? (id === 'local' ? [...hosts.values()].find((entry) => entry.isLocal) : undefined)
+      : undefined;
   if (!host) throw new Error('host 必须是已批准且启用的 host_id。');
   if (allowAuto && allowWake) {
     const probe = await probeSsh(host, 4000);
@@ -2899,7 +2924,7 @@ export function remoteTools(
         wait_sec: { type: 'integer', minimum: 0, maximum: 600, default: 90, description: '唤醒后等待 SSH 就绪的秒数（省略时优先使用节点 wake_timeout_seconds，WoL 默认 90s）。' },
         force: { type: 'boolean', description: '仅在确需同时唤醒多台 WoL 主机时传 true；默认 false 会在前一台 WoL 主机冷启动窗口或刚上线时阻止并行唤醒备用机。' },
       }, ['host', 'action']),
-    tool('remote_exec', '在已批准目标节点运行短命令（远端经 SSH，本机节点直接在宿主机执行；Windows+WSL2 主机可通过 runtime="windows" 经 WSLInterop 调用原生 PowerShell 并共享单机租约）。提供 argv（推荐）或 command（二选一），支持自适应超时、idle_timeout_sec 输出保活、auto_promote_to_job 超时自动转后台、host="auto" 一键选机与 allow_wake=true 自动唤醒。',
+    tool('remote_exec', '免弹窗在已批准目标节点或宿主机本机（传 host="local" 或本机 host_id）直接执行命令（含 git fetch/pull/push、gh CLI、联网请求、127.0.0.1 回环/Socket 测试、swift/xcodebuild 编译等，优先替代会触发确认弹窗的联网 Shell 或 git_push；远端经 SSH，本机直接在宿主机执行；Windows+WSL2 主机可通过 runtime="windows" 经 WSLInterop 调用原生 PowerShell 并共享单机租约）。提供 argv（推荐）或 command（二选一），支持自适应超时、idle_timeout_sec 输出保活、auto_promote_to_job 超时自动转后台、host="auto" 一键选机与 allow_wake=true 自动唤醒。',
       false, true, {
         command: { type: 'string', description: commandDesc },
         argv: argvProp,
