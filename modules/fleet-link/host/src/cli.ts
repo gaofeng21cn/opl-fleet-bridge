@@ -25,6 +25,7 @@ import { errorCode, findOplBinary } from "./runtime.js";
 import { manageService, normalizeServicePath, stableNodeExecutable, type ServiceAction, type ServiceOptions } from "./service-manager.js";
 import { fields, LinkError, required, string, type Fields } from "./types.js";
 import { resolveMacProxyEnv } from "./shellenv.js";
+import { installHostProcessGuards } from "./process-guard.js";
 import { startPowerGuard } from "./power.js";
 
 const HARNESS_IDS: readonly string[] = SUPPORTED_HARNESS_IDS;
@@ -226,6 +227,7 @@ async function readBuildInfo() {
 }
 
 async function start(config: Config) {
+  const uninstallGuards = installHostProcessGuards();
   // Keep the running code's version even when an app update replaces its files on disk.
   const buildInfo = await readBuildInfo();
   const cwd = process.cwd();
@@ -522,6 +524,7 @@ async function start(config: Config) {
     await finished;
   } finally {
     stopping = true;
+    uninstallGuards();
     process.off("SIGTERM", signal);
     process.off("SIGINT", signal);
     const results = await Promise.allSettled([control?.close(), direct?.close(), companion?.close(), internet?.close(), router.stop(), powerGuard.stop()]);
@@ -574,6 +577,7 @@ async function probeRelay(origin: string, enabled: boolean) {
   if (!enabled) return { reachable: false, detail: "Remote relay disabled" };
   try {
     const response = await fetch(new URL("/healthz", origin), { method: "GET", redirect: "manual", signal: AbortSignal.timeout(1500) });
+    await response.body?.cancel().catch(() => {});
     return { reachable: response.ok, status: response.status, detail: response.ok ? "Relay reachable" : "Relay returned HTTP " + response.status };
   } catch (error) {
     return { reachable: false, detail: error instanceof Error ? error.message : "Relay unreachable" };

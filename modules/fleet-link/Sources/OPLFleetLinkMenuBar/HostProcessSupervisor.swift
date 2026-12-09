@@ -4,15 +4,52 @@ import Darwin
 import Foundation
 import BridgePanels
 
+public enum HostAutoRestartPolicy {
+    public static let backoffSeconds: [TimeInterval] = [2, 5, 10, 20, 30]
+    public static let stableResetInterval: TimeInterval = 60
+
+    public static func delay(forAttempt attempt: Int) -> TimeInterval {
+        let index = min(max(attempt - 1, 0), backoffSeconds.count - 1)
+        return backoffSeconds[index]
+    }
+
+    public static func shouldAttemptAutoRestart(
+        autoStart: Bool,
+        isStartingHost: Bool,
+        isMutating: Bool,
+        isStopping: Bool,
+        consecutiveRefreshFailures: Int,
+        embeddedProcessExited: Bool,
+        now: Date = Date(),
+        nextAllowedAttemptAt: Date?
+    ) -> Bool {
+        guard autoStart, !isStartingHost, !isMutating, !isStopping else { return false }
+        if let nextAllowedAttemptAt, now < nextAllowedAttemptAt { return false }
+        return embeddedProcessExited || consecutiveRefreshFailures >= 2
+    }
+}
+
 public enum HostProcessSupervisor {
     @MainActor private static var embeddedHost: Process?
+    @MainActor private static var intentionallyStoppingEmbeddedHost = false
+    @MainActor static var onEmbeddedHostUnexpectedExit: ((Int32) -> Void)?
+
+    @MainActor
+    static func markIntentionalEmbeddedStop() {
+        intentionallyStoppingEmbeddedHost = true
+    }
 
     @MainActor
     static func stopEmbeddedHost() {
-        guard let host = embeddedHost, host.isRunning else { return }
+        intentionallyStoppingEmbeddedHost = true
+        guard let host = embeddedHost, host.isRunning else {
+            embeddedHost = nil
+            return
+        }
         host.terminate()
         let deadline = Date().addingTimeInterval(5)
         while host.isRunning && Date() < deadline { usleep(20_000) }
+        embeddedHost = nil
     }
 
     public static let gatewayWebURL = URL(string: "https://gateway.medopl.com")!
@@ -367,6 +404,18 @@ public enum HostProcessSupervisor {
         }
         try Task.checkCancellation()
         if !EmbeddedLifecycle.enabled || embeddedHost?.isRunning != true {
+            intentionallyStoppingEmbeddedHost = false
+            if EmbeddedLifecycle.enabled {
+                process.terminationHandler = { child in
+                    let exitStatus = child.terminationStatus
+                    Task { @MainActor in
+                        guard embeddedHost === child else { return }
+                        embeddedHost = nil
+                        guard !intentionallyStoppingEmbeddedHost else { return }
+                        onEmbeddedHostUnexpectedExit?(exitStatus)
+                    }
+                }
+            }
             try process.run()
             if EmbeddedLifecycle.enabled { embeddedHost = process }
         }

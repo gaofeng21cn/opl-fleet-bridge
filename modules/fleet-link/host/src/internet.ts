@@ -138,7 +138,10 @@ export async function loginGatewayForHost(options: {
         headers: { accept: "application/json", ...(body ? { "content-type": "application/json" } : {}),
           ...(token ? { authorization: "Bearer " + token } : {}) },
         ...(body ? { body: JSON.stringify(body) } : {}) });
-      if (response.redirected || (response.status >= 300 && response.status < 400) || (response.url && response.url !== url)) throw failure();
+      if (response.redirected || (response.status >= 300 && response.status < 400) || (response.url && response.url !== url)) {
+        await response.body?.cancel().catch(() => {});
+        throw failure();
+      }
       return { response, data: fields(await response.json().catch(() => undefined)) };
     } catch { throw failure(); }
   }
@@ -286,7 +289,10 @@ export async function createLinkInternet({ dataDir, handle, origin = LINK_SERVIC
       }
       throw new LinkError("link_service_unavailable", "Relay request failed", 503);
     }
-    if (response.status === 204) return {};
+    if (response.status === 204) {
+      await response.body?.cancel().catch(() => {});
+      return {};
+    }
     return fields(await response.json());
   }
 
