@@ -12,9 +12,11 @@ import { gunzipSync } from "node:zlib";
 import { createLinkCompanion, type LinkInternet } from "../dist/companion.js";
 import {
   autoConfigureRustDesk,
+  configureCrossDesk,
   configureRustDesk,
   DESKTOP_STATE_FILE,
   encodeRustDeskConfig,
+  readCrossDeskStatus,
   readDesktopInfo,
   readRustDesk2Config,
   writeRustDesk2Config,
@@ -591,4 +593,67 @@ test("autoConfigureRustDesk discovers public config, optionally installs, and st
   assert.equal(rpcRes.json.result.configured, true);
   assert.equal(rpcRes.json.result.info.deviceId, "666555444");
   assert.equal(rpcRes.json.result.info.configApplied, true);
+  assert.equal(typeof rpcRes.json.result.info.linkHostId, "string");
+  assert.ok(rpcRes.json.result.info.linkHostId.length > 0);
+  assert.equal(typeof rpcRes.json.result.info.crossdesk?.installed, "boolean");
+});
+
+test("configureCrossDesk and readCrossDeskStatus configure config.ini while preserving existing self-hosted server by default", async t => {
+  const dir = await temporary(t);
+  const dataDir = join(dir, "data");
+  await mkdir(dataDir, { mode: 0o700 });
+  const fakeCrossDesk = join(dir, "CrossDesk");
+  await writeFile(fakeCrossDesk, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+  // Initial configuration writes desk.medopl.com:443
+  const initial = await configureCrossDesk({
+    dataDir,
+    deviceId: "504739572",
+    platform: "darwin",
+    home: dir,
+    binaryOverride: fakeCrossDesk,
+  });
+  assert.equal(initial.configured, true);
+  assert.equal(initial.preservedExistingHost, undefined);
+  assert.equal(initial.serverHost, "desk.medopl.com");
+  assert.equal(initial.serverPort, 443);
+  assert.equal(initial.deviceId, "504739572");
+
+  const status = await readCrossDeskStatus({ dataDir, platform: "darwin", home: dir, binaryOverride: fakeCrossDesk });
+  assert.equal(status.installed, true);
+  assert.equal(status.selfHosted, true);
+  assert.equal(status.serverHost, "desk.medopl.com");
+  assert.equal(status.serverPort, 443);
+  assert.equal(status.deviceId, "504739572");
+
+  // Simulate legacy crossdesk.medopl.com INI while preserving unrelated keys
+  await writeFile(
+    status.configPath!,
+    "\uFEFF[Settings]\nlanguage = 10\nenable_self_hosted = true\nsignal_server_host = crossdesk.medopl.com\nsignal_server_port = 443\n",
+    "utf8",
+  );
+  const preserved = await configureCrossDesk({
+    dataDir,
+    serverHost: "desk.medopl.com",
+    platform: "darwin",
+    home: dir,
+    binaryOverride: fakeCrossDesk,
+  });
+  assert.equal(preserved.preservedExistingHost, true);
+  assert.equal(preserved.serverHost, "crossdesk.medopl.com");
+  assert.equal(preserved.warnings.some(w => /Preserved existing CrossDesk self-hosted server/i.test(w)), true);
+
+  const forced = await configureCrossDesk({
+    dataDir,
+    serverHost: "desk.medopl.com",
+    forceHost: true,
+    platform: "darwin",
+    home: dir,
+    binaryOverride: fakeCrossDesk,
+  });
+  assert.equal(forced.preservedExistingHost, undefined);
+  assert.equal(forced.serverHost, "desk.medopl.com");
+  const updatedIni = await readFile(status.configPath!, "utf8");
+  assert.match(updatedIni, /language = 10/);
+  assert.match(updatedIni, /signal_server_host = desk\.medopl\.com/);
 });
