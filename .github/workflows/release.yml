@@ -147,6 +147,15 @@ jobs:
             --title "OPL Fleet Bridge $RELEASE_TAG" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
 
+      - name: Notify Edge Download Mirror Prewarm
+        if: success()
+        continue-on-error: true
+        uses: gaofeng21cn/opl-release/.github/actions/notify-dl-prewarm@v1
+        with:
+          prewarm_token: ${{ secrets.OPL_DL_PREWARM_TOKEN }}
+          source: opl-fleet-bridge
+          release_tag: ${{ github.event.release.tag_name }}
+
   build-windows-embedded:
     name: Build & publish Windows x64 Embedded bundle
     if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && !github.event.release.prerelease) }}
@@ -230,3 +239,12 @@ jobs:
             dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json \
             dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json.sha256 \
             --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Notify Edge Download Mirror Prewarm
+        if: ${{ success() && (github.event_name == 'release' || inputs.upload_assets) }}
+        continue-on-error: true
+        uses: gaofeng21cn/opl-release/.github/actions/notify-dl-prewarm@v1
+        with:
+          prewarm_token: ${{ secrets.OPL_DL_PREWARM_TOKEN }}
+          source: opl-fleet-bridge-windows
+          release_tag: ${{ steps.package.outputs.release_tag }}
