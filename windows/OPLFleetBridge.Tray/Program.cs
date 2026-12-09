@@ -180,7 +180,7 @@ internal static class Program
             uiPrefs = LoadUiPreferences();
             using (var versionDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(paths.Root, "product-version.json"))))
             {
-                version = versionDoc.RootElement.GetProperty("version").GetString() ?? "1.0.17";
+                version = versionDoc.RootElement.GetProperty("version").GetString() ?? "1.0.18";
             }
 
             supervisor = StartSupervisor();
