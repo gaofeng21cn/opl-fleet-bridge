@@ -70,7 +70,7 @@ public enum FleetBridgePluginID: String, Codable, CaseIterable, Identifiable, Se
     public var title: String {
         switch self {
         case .pulseFuel: return "脉搏与燃料"
-        case .fleetLink: return "手机远控"
+        case .fleetLink: return "跨设备远控"
         case .gateway: return "模型网关"
         case .fleetHost: return "算力与桌面宿主"
         }
@@ -79,8 +79,8 @@ public enum FleetBridgePluginID: String, Codable, CaseIterable, Identifiable, Se
     public var summary: String {
         switch self {
         case .pulseFuel: return "实时 Token/s 吞吐、三池订阅窗口与座舱上报"
-        case .fleetLink: return "端到端加密连接手机 OPL Link 与本机工具遥控"
-        case .gateway: return "OPL Gateway 余额、分组密钥认领与 CLI 路由注入"
+        case .fleetLink: return "端到端加密连接手机、平板或网页（OPL Link）与可用工具遥控"
+        case .gateway: return "OPL Cloud 余额、分组密钥认领与 CLI 路由注入"
         case .fleetHost: return "多机舰队探活调度、MCP 守护与 macOS 桌面控制"
         }
     }
@@ -212,7 +212,7 @@ public enum FleetBridgeSlotID: String, Codable, CaseIterable, Identifiable, Send
         switch self {
         case .bridge: return "OPL Fleet Bridge"
         case .agent: return "本机脉搏"
-        case .link: return "手机远控"
+        case .link: return "跨设备远控"
         case .host: return "多机舰队"
         case .gateway: return "模型网关"
         }
@@ -233,7 +233,7 @@ public enum FleetBridgeTab: String, Codable, CaseIterable, Identifiable, Sendabl
     public var title: String {
         switch self {
         case .fuel: return "本机脉搏"
-        case .link: return "手机远控"
+        case .link: return "跨设备远控"
         case .fleet: return "多机舰队"
         }
     }

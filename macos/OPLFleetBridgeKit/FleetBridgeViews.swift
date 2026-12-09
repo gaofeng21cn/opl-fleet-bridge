@@ -1242,7 +1242,7 @@ public struct FleetFuelPulseTabView: View {
                     Image(systemName: "sparkles.rectangle.stack.fill")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(isDark ? Color.cyan : Color.blue)
-                    Text("OPL Gateway 共享额度池")
+                    Text("OPL Cloud 共享额度池")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                 }
@@ -1371,7 +1371,7 @@ public struct FleetFuelPulseTabView: View {
         let baseDetail: String = {
             switch provider.billingMode {
             case .oplGatewayAPIKey:
-                return "OPL Gateway"
+                return "OPL Cloud"
             case .customAPIKey:
                 return "API"
             case .officialSubscription:
@@ -1391,9 +1391,9 @@ public struct FleetFuelPulseTabView: View {
                 return baseDetail
             }
             if minPct >= 99.5 {
-                return "OPL Gateway · 订阅满额"
+                return "OPL Cloud · 订阅满额"
             }
-            return "OPL Gateway · 备用 \(Int(round(minPct)))%"
+            return "OPL Cloud · 备用 \(Int(round(minPct)))%"
         }()
 
         let calmTag: String? = {
@@ -1619,7 +1619,13 @@ public struct FleetFuelPulseTabView: View {
         }
     }
 
-    // 3. Card: OPL Gateway Routing & Account
+    private var swissStatusAccent: Color {
+        colorScheme == .dark
+            ? Color(red: 0.220, green: 0.741, blue: 0.973)
+            : Color(red: 0.012, green: 0.412, blue: 0.631)
+    }
+
+    // 3. Card: OPL Cloud Routing & Account
     private var gatewayCollapsibleSection: some View {
         let signedIn = gateway?.signedIn == true
         let hasDiff = (gateway?.pendingModelDiffCount ?? 0) > 0
@@ -1641,7 +1647,7 @@ public struct FleetFuelPulseTabView: View {
             title: "网关密钥路由",
             systemImage: "key.radiowaves.forward",
             summary: summary,
-            statusColor: (!signedIn || hasDiff) ? .orange : .green,
+            statusColor: (!signedIn || hasDiff) ? .orange : swissStatusAccent,
             iconTint: .indigo,
             cardStyle: true,
             attentionOnlyDot: true,
@@ -1672,7 +1678,7 @@ public struct FleetFuelPulseTabView: View {
                             Button("打开完整网关面板…") {
                                 onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "open_gateway_window"))
                             }
-                            Button("退出 OPL Gateway 账号", role: .destructive) {
+                            Button("退出 OPL Cloud 账号", role: .destructive) {
                                 onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "sign_out"))
                             }
                         } label: {
@@ -1768,7 +1774,7 @@ public struct FleetFuelPulseTabView: View {
 
                     if ui.showGatewayLoginForm {
                         VStack(alignment: .leading, spacing: 6) {
-                            TextField("OPL Gateway 邮箱", text: $ui.gatewayEmail)
+                            TextField("OPL Cloud 邮箱", text: $ui.gatewayEmail)
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)
                             SecureField("密码", text: $ui.gatewayPassword)
@@ -2098,7 +2104,7 @@ public struct FleetLinkWorkbenchTabView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("OPL Fleet Link 尚未运行")
                             .font(.subheadline.weight(.semibold))
-                        Text("启动电脑端远控宿主后，手机 OPL Link 即可端到端加密连接。")
+                        Text("启动本机远控宿主后，手机、平板或网页版 OPL Link 即可端到端加密连接。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -2163,10 +2169,10 @@ public struct FleetLinkWorkbenchTabView: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(link.computerName ?? "当前电脑")
+                        Text(link.computerName ?? "当前设备")
                             .font(.system(size: 14, weight: .bold))
                             .lineLimit(1)
-                        Text(connected ? "已连 \(link.connectedDevices) 台手机" : (ready ? "远控就绪" : "未就绪"))
+                        Text(connected ? "已连 \(link.connectedDevices) 台设备" : (ready ? "远控就绪" : "未就绪"))
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(connected ? Color.indigo : (ready ? Color.teal : .secondary))
                             .padding(.horizontal, 6.5)
@@ -2186,7 +2192,7 @@ public struct FleetLinkWorkbenchTabView: View {
                 Spacer(minLength: 4)
 
                 Toggle(
-                    "开启手机远程访问",
+                    "开启跨设备远控访问",
                     isOn: Binding(
                         get: { ui.optimisticRemoteEnabled ?? link.remoteEnabled },
                         set: { enabled in
@@ -2252,7 +2258,7 @@ public struct FleetLinkWorkbenchTabView: View {
                         ui.copiedPairing = false
                         onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "create_pairing"))
                     } label: {
-                        Label("生成手机扫码配对二维码", systemImage: "qrcode")
+                        Label("生成扫码配对二维码", systemImage: "qrcode")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(canPair ? .white : .secondary)
                             .frame(maxWidth: .infinity)
@@ -2291,7 +2297,7 @@ public struct FleetLinkWorkbenchTabView: View {
             let remaining = pairing.secondsRemaining(now: context.date)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Label("用手机 OPL Link 扫码直连", systemImage: "qrcode.viewfinder")
+                    Label("用手机、平板或网页版 OPL Link 扫码直连", systemImage: "qrcode.viewfinder")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                     Spacer()
@@ -2381,7 +2387,7 @@ public struct FleetLinkWorkbenchTabView: View {
     private func harnessesCollapsibleSection(_ link: FleetLinkSlotPayload) -> some View {
         let isDark = colorScheme == .dark
         return OPLMenuBarCollapsibleSection(
-            title: "可远控本机工具",
+            title: "可用工具",
             systemImage: "cpu.fill",
             summary: "\(link.onlineHarnesses) 个可远控",
             iconTint: .indigo,
@@ -2461,7 +2467,7 @@ public struct FleetLinkWorkbenchTabView: View {
                     }
                 }
             } else {
-                Text("已启用 \(link.onlineHarnesses) 个本地 Harness。")
+                Text("已启用 \(link.onlineHarnesses) 个可用工具。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -2473,18 +2479,18 @@ public struct FleetLinkWorkbenchTabView: View {
         if lower.contains("codex") { return ("terminal.fill", .blue) }
         if lower.contains("antigravity") || lower.contains("agy") { return ("wand.and.stars", .indigo) }
         if lower.contains("claude") { return ("sparkle", .orange) }
-        if lower.contains("deepseek") { return ("bolt.horizontal.fill", .teal) }
+        if lower.contains("deepseek") || lower.contains("协作") { return ("bolt.horizontal.fill", .teal) }
         return ("cpu", .indigo)
     }
 
-    // 3. Card: Paired Mobile Devices
+    // 3. Card: Paired Remote Devices
     private func devicesCollapsibleSection(_ link: FleetLinkSlotPayload) -> some View {
         let summary = link.pairedDevices > 0
             ? "在线 \(link.connectedDevices)/\(link.pairedDevices) 台"
             : "暂无设备"
 
         return OPLMenuBarCollapsibleSection(
-            title: "已授权移动设备",
+            title: "已授权远程设备",
             systemImage: "iphone",
             summary: summary,
             iconTint: .blue,
@@ -2493,7 +2499,7 @@ public struct FleetLinkWorkbenchTabView: View {
             isExpanded: $ui.isDevicesExpanded
         ) {
             if link.devices.isEmpty {
-                Text("当前暂无已配对手机 · 同账号登录自动发现，免登录可点击上方生成二维码扫码。")
+                Text("当前暂无已授权设备 · 同账号登录自动发现，免登录可点击上方生成二维码扫码。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             } else {
@@ -2548,28 +2554,34 @@ public struct FleetLinkWorkbenchTabView: View {
         }
     }
 
-    // 4. Card: OPL Account Auto-Discovery
+    private var linkSwissAccent: Color {
+        colorScheme == .dark
+            ? Color(red: 0.220, green: 0.741, blue: 0.973)
+            : Color(red: 0.012, green: 0.412, blue: 0.631)
+    }
+
+    // 4. Card: OPL Cloud Account Auto-Discovery
     private func accountCollapsibleSection(_ link: FleetLinkSlotPayload) -> some View {
         let summary = link.accountSignedIn ? (link.accountEmail ?? "已绑定") : "未绑定"
 
         return OPLMenuBarCollapsibleSection(
-            title: "OPL 账号自动发现",
+            title: "OPL Cloud 账号自动发现",
             systemImage: "person.badge.key.fill",
             summary: summary,
-            statusColor: link.accountSignedIn ? .green : .orange,
-            iconTint: .teal,
+            statusColor: link.accountSignedIn ? linkSwissAccent : .orange,
+            iconTint: linkSwissAccent,
             cardStyle: true,
             attentionOnlyDot: true,
             isExpanded: $ui.isAccountExpanded
         ) {
             if link.accountSignedIn && !ui.showAccountSignInForm {
                 HStack(spacing: 8) {
-                    Text("同账号登录手机 OPL Link 即可免扫码自动发现此电脑。")
+                    Text("同账号登录手机、平板或网页版 OPL Link 即可免扫码自动发现此设备。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
                     Menu {
-                        Button("在浏览器打开 OPL 账号中心") {
+                        Button("在浏览器打开 OPL Cloud 账号中心") {
                             onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "open_gateway_portal"))
                         }
                         Button("更换账号（退出当前授权）", role: .destructive) {
@@ -2613,13 +2625,13 @@ public struct FleetLinkWorkbenchTabView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("绑定同一 OPL 账号后，手机无需扫码即可自动发现这台电脑。")
+                    Text("绑定同一 OPL Cloud 账号后，其他设备无需扫码即可自动发现此设备。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
 
                     if ui.showAccountSignInForm {
                         VStack(alignment: .leading, spacing: 6) {
-                            TextField("OPL 账号邮箱", text: $ui.emailInput)
+                            TextField("OPL Cloud 账号邮箱", text: $ui.emailInput)
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)
                             SecureField("密码", text: $ui.passwordInput)
@@ -2649,7 +2661,7 @@ public struct FleetLinkWorkbenchTabView: View {
                     } else {
                         HStack(spacing: 6) {
                             if link.oplCliAvailable {
-                                Button("复用本机 OPL 账号") {
+                                Button("复用本机 OPL Cloud 账号") {
                                     onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "reuse_opl_account"))
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -2771,16 +2783,16 @@ public struct FleetLinkWorkbenchTabView: View {
     }
 
     private func relayHumanText(_ link: FleetLinkSlotPayload) -> String {
-        guard link.remoteEnabled else { return "手机远程访问已暂停" }
+        guard link.remoteEnabled else { return "跨设备远程访问已暂停" }
         switch link.relayStatus {
         case "ready":
             return link.connectedDevices > 0
                 ? "已建立端到端加密连接 · 实时可控"
-                : "中继在线待命 · 局域网与异地加密直连优先"
+                : "云端安全中转待命 · 局域网与异地加密直连优先"
         case "connecting", "reconnecting":
             return "正在连接远控中继…"
         case "account_required":
-            return "请绑定账号或生成二维码连接手机"
+            return "请绑定 OPL Cloud 账号或生成二维码连接客户端"
         default:
             return "远控状态：\(link.relayStatus)"
         }
@@ -2972,7 +2984,7 @@ public struct FleetDispatchTabView: View {
             title: "在线算力机器",
             systemImage: "server.rack",
             summary: "\(onlineNodes.count) 台就绪",
-            statusColor: onlineNodes.isEmpty ? .orange : .green,
+            statusColor: onlineNodes.isEmpty ? .orange : (colorScheme == .dark ? Color(red: 0.220, green: 0.741, blue: 0.973) : Color(red: 0.012, green: 0.412, blue: 0.631)),
             iconTint: .teal,
             cardStyle: true,
             attentionOnlyDot: true,
