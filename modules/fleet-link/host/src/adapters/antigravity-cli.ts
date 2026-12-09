@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { findBinary } from "../runtime.js";
 import { LinkError, array, fields, string, threadNotFound } from "../types.js";
 import type { CanonicalThread, ConversationTurn, Fields, HandoffSource, HarnessDescriptor, ThreadQuery, TimelineItem, TurnInput } from "../types.js";
@@ -7,8 +9,223 @@ import { AntigravityBrain, cleanTitleCandidate, contentText, isTemporaryWorkspac
 import { AdapterEvents, WORKSPACE_CAPABILITIES, physicalWorkspace, queryThreads, threadFields } from "./common.js";
 import { OwnerRpc } from "./process.js";
 
-interface Session { thread: CanonicalThread; current?: ConversationTurn; loading?: Promise<void>; loaded: boolean; active: boolean; block?: TimelineItem }
-const CAPABILITIES = ["listThreads", "readThread", "startTurn", "interruptTurn", "handoffFromReadOnly", "setArchived", "listPendingServerRequests", "respondToServerRequest", ...WORKSPACE_CAPABILITIES];
+const run = promisify(execFile);
+
+interface Session { thread: CanonicalThread; current?: ConversationTurn; loading?: Promise<void>; loaded: boolean; active: boolean; block?: TimelineItem; currentModelId?: string }
+const CAPABILITIES = ["listThreads", "readThread", "startTurn", "interruptTurn", "handoffFromReadOnly", "readCodexModels", "setArchived", "listPendingServerRequests", "respondToServerRequest", ...WORKSPACE_CAPABILITIES];
+
+const AGY_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"] as const;
+const AGY_PREFERRED_EFFORTS = ["high", "medium", "xhigh", "low", "max", "ultra"] as const;
+const AGY_NON_CHAT_RE = /embedding|imagen|tts|veo|aqa|robotics/i;
+const AGY_EFFORT_SUFFIX_RE = /^(.+)-(low|medium|high|xhigh|max|ultra)$/i;
+const AGY_EFFORT_LABEL_SUFFIX_RE = /\s*\((?:Low|Medium|High|XHigh|Extra High|Max|Maximum|Ultra)\)\s*$/i;
+
+export interface AgyRawModelEntry {
+  modelId: string;
+  name?: string;
+}
+
+function splitModelEffort(rawId: string): { base: string; effort?: string } {
+  const trimmed = rawId.trim();
+  const match = AGY_EFFORT_SUFFIX_RE.exec(trimmed);
+  return match ? { base: match[1], effort: match[2].toLowerCase() } : { base: trimmed };
+}
+
+function formatAgyModelLabel(modelId: string): string {
+  if (modelId === "gemini-4-neon") return "Gemini 4 Neon";
+  return modelId
+    .split("-")
+    .filter(Boolean)
+    .map(part => (/^\d/.test(part) ? part : part.charAt(0).toUpperCase() + part.slice(1)))
+    .join(" ");
+}
+
+export function parseAgyCliModelsText(stdout: string): AgyRawModelEntry[] {
+  if (typeof stdout !== "string" || !stdout.trim()) return [];
+  const entries: AgyRawModelEntry[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || /^(?:available models:?|fetching\b)/i.test(line)) continue;
+    const tabMatch = /^([a-z0-9][a-z0-9._-]+)\t+(.+)$/i.exec(line);
+    const fallbackMatch = tabMatch ? null : /^([a-z0-9][a-z0-9._-]+)(?:\s+-\s+(.+))?$/i.exec(line);
+    const match = tabMatch ?? fallbackMatch;
+    if (!match) continue;
+    const modelId = match[1].trim();
+    if (!modelId || AGY_NON_CHAT_RE.test(modelId)) continue;
+    const name = match[2]?.trim() || undefined;
+    entries.push({ modelId, ...(name ? { name } : {}) });
+  }
+  return entries;
+}
+
+export function buildAgyModelsCatalog(entries: AgyRawModelEntry[], currentModelId?: string) {
+  const variantIds = new Map<string, string>();
+  const knownIds = new Set<string>();
+  const dedupedEntries: AgyRawModelEntry[] = [];
+  const grouped = new Map<string, { baseId: string; displayName: string; efforts: Set<string> }>();
+
+  for (const raw of entries) {
+    const modelId = string(raw.modelId).trim();
+    if (!modelId || AGY_NON_CHAT_RE.test(modelId) || knownIds.has(modelId)) continue;
+    knownIds.add(modelId);
+    dedupedEntries.push({ modelId, ...(raw.name ? { name: raw.name } : {}) });
+
+    const { base, effort } = splitModelEffort(modelId);
+    const cleanedName = (effort
+      ? string(raw.name).replace(AGY_EFFORT_LABEL_SUFFIX_RE, "")
+      : string(raw.name)).trim();
+    let entry = grouped.get(base);
+    if (!entry) {
+      entry = { baseId: base, displayName: cleanedName || formatAgyModelLabel(base), efforts: new Set() };
+      grouped.set(base, entry);
+    } else if (!entry.displayName && cleanedName) {
+      entry.displayName = cleanedName;
+    }
+    if (effort) {
+      entry.efforts.add(effort);
+      variantIds.set(`${base}\0${effort}`, modelId);
+    }
+  }
+
+  let defaultModel: string | undefined;
+  let defaultReasoningEffort: string | undefined;
+  const trimmedCurrent = string(currentModelId).trim();
+  if (trimmedCurrent && knownIds.has(trimmedCurrent)) {
+    const split = splitModelEffort(trimmedCurrent);
+    defaultModel = split.base;
+    defaultReasoningEffort = split.effort;
+  } else if (trimmedCurrent && grouped.has(trimmedCurrent)) {
+    defaultModel = trimmedCurrent;
+  } else if (grouped.has("gemini-4-neon")) {
+    defaultModel = "gemini-4-neon";
+  } else {
+    defaultModel = grouped.keys().next().value;
+  }
+
+  const orderedGroups = [...grouped.values()].sort((a, b) => {
+    if (a.baseId === "gemini-4-neon" && b.baseId !== "gemini-4-neon") return -1;
+    if (b.baseId === "gemini-4-neon" && a.baseId !== "gemini-4-neon") return 1;
+    return 0;
+  });
+
+  const data = orderedGroups.map(group => {
+    const sortedEfforts = AGY_EFFORT_ORDER.filter(effort => group.efforts.has(effort));
+    const isDefault = group.baseId === defaultModel;
+    let modelDefaultEffort: string | undefined;
+    if (sortedEfforts.length > 0) {
+      if (isDefault && defaultReasoningEffort && sortedEfforts.includes(defaultReasoningEffort as (typeof AGY_EFFORT_ORDER)[number])) {
+        modelDefaultEffort = defaultReasoningEffort;
+      } else if (sortedEfforts.includes("high")) {
+        modelDefaultEffort = "high";
+      } else if (sortedEfforts.includes("medium")) {
+        modelDefaultEffort = "medium";
+      } else {
+        modelDefaultEffort = sortedEfforts.at(-1);
+      }
+      if (isDefault && !defaultReasoningEffort) {
+        defaultReasoningEffort = modelDefaultEffort;
+      }
+    }
+    return {
+      id: group.baseId,
+      model: group.baseId,
+      displayName: group.displayName || formatAgyModelLabel(group.baseId),
+      isDefault,
+      ...(modelDefaultEffort ? { defaultReasoningEffort: modelDefaultEffort } : {}),
+      supportedReasoningEfforts: sortedEfforts.map(reasoningEffort => ({ reasoningEffort })),
+    };
+  });
+
+  return {
+    response: {
+      data,
+      ...(defaultModel ? { defaultModel } : {}),
+      ...(defaultReasoningEffort ? { defaultReasoningEffort } : {}),
+      nextCursor: null,
+    },
+    variantIds,
+    knownIds,
+    entries: dedupedEntries,
+  };
+}
+
+export function resolveAgyWireModelId(options: {
+  model?: string;
+  reasoningEffort?: string;
+  currentModelId?: string;
+  knownIds?: ReadonlySet<string>;
+  variantIds?: ReadonlyMap<string, string>;
+}): { modelId?: string; baseModel?: string; effort?: string } {
+  const model = string(options.model).trim();
+  const reasoningEffort = string(options.reasoningEffort).trim().toLowerCase();
+  const currentModelId = string(options.currentModelId).trim();
+  const knownIds = options.knownIds;
+  const variantIds = options.variantIds;
+
+  if (!model && !reasoningEffort) return {};
+  if (model && knownIds?.has(model) && !reasoningEffort) {
+    const split = splitModelEffort(model);
+    return { modelId: model, baseModel: split.base, ...(split.effort ? { effort: split.effort } : {}) };
+  }
+
+  const targetBase = model ? splitModelEffort(model).base : (currentModelId ? splitModelEffort(currentModelId).base : "");
+  const targetEffort = reasoningEffort || (model ? splitModelEffort(model).effort ?? "" : "") || (currentModelId ? splitModelEffort(currentModelId).effort ?? "" : "");
+
+  const findPreferredVariant = (base: string): { modelId: string; effort: string } | undefined => {
+    for (const candidate of AGY_PREFERRED_EFFORTS) {
+      const hit = variantIds?.get(`${base}\0${candidate}`);
+      if (hit) return { modelId: hit, effort: candidate };
+    }
+    if (variantIds) {
+      const prefix = `${base}\0`;
+      for (const [k, v] of variantIds) {
+        if (k.startsWith(prefix)) return { modelId: v, effort: k.slice(prefix.length) };
+      }
+    }
+    return undefined;
+  };
+
+  let modelId: string | undefined;
+  let effectiveEffort = targetEffort;
+  if (targetBase && targetEffort) {
+    const directVariant = variantIds?.get(`${targetBase}\0${targetEffort}`);
+    if (directVariant) {
+      modelId = directVariant;
+    } else if (knownIds?.has(`${targetBase}-${targetEffort}`)) {
+      modelId = `${targetBase}-${targetEffort}`;
+    } else if (knownIds && knownIds.size > 0 && knownIds.has(targetBase)) {
+      modelId = targetBase;
+    } else if (knownIds && knownIds.size > 0) {
+      const preferred = findPreferredVariant(targetBase);
+      if (preferred) {
+        modelId = preferred.modelId;
+        effectiveEffort = preferred.effort;
+      } else {
+        modelId = targetBase;
+      }
+    } else {
+      modelId = `${targetBase}-${targetEffort}`;
+    }
+  } else if (targetBase) {
+    if (knownIds?.has(targetBase)) {
+      modelId = targetBase;
+    } else {
+      const preferred = findPreferredVariant(targetBase);
+      if (preferred) {
+        modelId = preferred.modelId;
+        effectiveEffort = preferred.effort;
+      } else {
+        modelId = targetBase;
+      }
+    }
+  }
+
+  return {
+    ...(modelId ? { modelId } : {}),
+    ...(targetBase ? { baseModel: targetBase } : {}),
+    ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+  };
+}
 
 export class AntigravityCliAdapter extends AdapterEvents {
   readonly home: string;
@@ -20,6 +237,8 @@ export class AntigravityCliAdapter extends AdapterEvents {
   private available = false;
   private stopped = false;
   private statusDetail?: string;
+  private modelCache?: { expiresAt: number; catalog: ReturnType<typeof buildAgyModelsCatalog> };
+  private acpRawModels?: { entries: AgyRawModelEntry[]; currentModelId?: string };
   private readonly pending = new Map<string | number, { id: string | number; method: string; params: Fields }>();
   constructor(private readonly options: { home?: string; cwd?: string; env?: NodeJS.ProcessEnv; initializeTimeout?: number; dataDir?: string; approvalMode?: "auto" | "manual" } = {}) {
     super();
@@ -53,7 +272,94 @@ export class AntigravityCliAdapter extends AdapterEvents {
     const rpc = this.rpc;
     this.rpc = undefined;
     this.sessions.clear();
+    this.modelCache = undefined;
+    this.acpRawModels = undefined;
     await rpc?.close();
+  }
+
+  private captureAcpSessionModels(payload: Fields, session?: Session) {
+    const modelsObj = fields(payload.models);
+    const availableRaw = array(modelsObj.availableModels);
+    const currentModelId = string(modelsObj.currentModelId).trim() || undefined;
+    const entries: AgyRawModelEntry[] = [];
+
+    for (const item of availableRaw) {
+      const obj = fields(item);
+      const modelId = string(obj.modelId ?? obj.id).trim();
+      if (!modelId || AGY_NON_CHAT_RE.test(modelId)) continue;
+      const name = string(obj.name ?? obj.displayName).trim() || undefined;
+      entries.push({ modelId, ...(name ? { name } : {}) });
+    }
+
+    let resolvedCurrent = currentModelId;
+    if (entries.length === 0) {
+      const configOpts = array(payload.configOptions).map(fields);
+      const modelOpt = configOpts.find(opt => string(opt.id) === "model" || string(opt.category) === "model");
+      const thoughtOpt = configOpts.find(opt => string(opt.id) === "thought_level" || string(opt.category) === "thought_level");
+      const thoughtValues = array(thoughtOpt?.options).map(item => string(fields(item).value ?? fields(item).id).trim().toLowerCase()).filter(Boolean);
+      const currentBase = string(modelOpt?.currentValue).trim();
+      const currentThought = string(thoughtOpt?.currentValue).trim().toLowerCase();
+      if (currentBase) {
+        resolvedCurrent ??= currentThought && !/orchestrator/i.test(currentBase) ? `${currentBase}-${currentThought}` : currentBase;
+      }
+      for (const opt of array(modelOpt?.options)) {
+        const obj = fields(opt);
+        const base = string(obj.value ?? obj.id).trim();
+        if (!base) continue;
+        const label = string(obj.name).trim();
+        if (thoughtValues.length > 0 && !/orchestrator/i.test(base)) {
+          for (const effort of thoughtValues) {
+            entries.push({ modelId: `${base}-${effort}`, ...(label ? { name: `${label} (${effort})` } : {}) });
+          }
+        } else {
+          entries.push({ modelId: base, ...(label ? { name: label } : {}) });
+        }
+      }
+    }
+
+    if (entries.length > 0) {
+      this.acpRawModels = { entries, currentModelId: resolvedCurrent };
+      this.modelCache = {
+        expiresAt: Date.now() + 60_000,
+        catalog: buildAgyModelsCatalog(entries, resolvedCurrent),
+      };
+    } else if (resolvedCurrent && this.acpRawModels?.entries.length) {
+      this.acpRawModels = { entries: this.acpRawModels.entries, currentModelId: resolvedCurrent };
+    }
+
+    if (session && resolvedCurrent) {
+      session.currentModelId = resolvedCurrent;
+    }
+  }
+
+  async readModels() {
+    if (!this.binary) await this.detect();
+    if (!this.binary) return { data: [], nextCursor: null };
+    if (this.modelCache && this.modelCache.expiresAt > Date.now()) {
+      return this.modelCache.catalog.response;
+    }
+    if (this.acpRawModels?.entries.length) {
+      const catalog = buildAgyModelsCatalog(this.acpRawModels.entries, this.acpRawModels.currentModelId);
+      this.modelCache = { expiresAt: Date.now() + 60_000, catalog };
+      return catalog.response;
+    }
+    try {
+      const output = await run(this.binary, ["models"], {
+        env: { ...this.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
+        timeout: 8000,
+        maxBuffer: 256 * 1024,
+      });
+      const parsed = parseAgyCliModelsText(String(output.stdout ?? ""));
+      const catalog = buildAgyModelsCatalog(parsed, this.acpRawModels?.currentModelId);
+      this.modelCache = { expiresAt: Date.now() + (catalog.response.data.length > 0 ? 60_000 : 15_000), catalog };
+      return catalog.response;
+    } catch {
+      if (this.acpRawModels?.entries.length) {
+        const catalog = buildAgyModelsCatalog(this.acpRawModels.entries, this.acpRawModels.currentModelId);
+        return catalog.response;
+      }
+      return { data: [], nextCursor: null };
+    }
   }
 
   private async connection() {
@@ -208,7 +514,8 @@ export class AntigravityCliAdapter extends AdapterEvents {
       const current = session;
       this.sessions.set(id, current);
       current.loading = rpc.request("session/load", { sessionId: id, cwd: thread.cwd || this.options.cwd || process.cwd(), mcpServers: [] })
-        .then(() => {
+        .then(result => {
+          this.captureAcpSessionModels(fields(result), current);
           if (current.current) current.current.status = "completed";
           current.loaded = true;
         })
@@ -291,9 +598,33 @@ export class AntigravityCliAdapter extends AdapterEvents {
       if (!safeSessionId(id)) throw new LinkError("link_owner_response_invalid", "ACP did not return a session", 502);
       session = { thread: threadFields({ id, cwd, createdAt: Date.now(), updatedAt: Date.now(),
         name: input.prompt?.split("\n", 1)[0]?.slice(0, 120) }, this.descriptor()), active: false, loaded: true };
+      this.captureAcpSessionModels(created, session);
       this.sessions.set(id, session);
     }
     if (session.active) throw new LinkError("link_turn_in_progress", "This session already has a turn", 409);
+    if (input.model || input.reasoningEffort) {
+      const wire = resolveAgyWireModelId({
+        model: input.model,
+        reasoningEffort: input.reasoningEffort,
+        currentModelId: session.currentModelId ?? this.acpRawModels?.currentModelId,
+        knownIds: this.modelCache?.catalog.knownIds,
+        variantIds: this.modelCache?.catalog.variantIds,
+      });
+      if (wire.modelId && wire.modelId !== session.currentModelId) {
+        try {
+          await rpc.request("session/set_model", { sessionId: session.thread.id, modelId: wire.modelId }, 8000);
+          session.currentModelId = wire.modelId;
+        } catch {
+          if (wire.baseModel) {
+            await rpc.request("session/set_config_option", { sessionId: session.thread.id, configId: "model", value: wire.baseModel }, 8000).catch(() => {});
+          }
+          if (wire.effort) {
+            await rpc.request("session/set_config_option", { sessionId: session.thread.id, configId: "thought_level", value: wire.effort }, 8000).catch(() => {});
+          }
+          session.currentModelId = wire.modelId;
+        }
+      }
+    }
     const turn = this.newTurn(session);
     const threadId = session.thread.id;
     const scope = { threadId, turnId: turn.id };
@@ -359,7 +690,13 @@ export class AntigravityCliAdapter extends AdapterEvents {
       source.summary,
       ...(input?.prompt ? ["User request: " + input.prompt] : [])
     ].join("\n\n");
-    return this.startTurn({ cwd: source.workspace, prompt, inputs: input?.inputs });
+    return this.startTurn({
+      cwd: source.workspace,
+      prompt,
+      inputs: input?.inputs,
+      ...(input?.model ? { model: input.model } : {}),
+      ...(input?.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+    });
   }
 }
 

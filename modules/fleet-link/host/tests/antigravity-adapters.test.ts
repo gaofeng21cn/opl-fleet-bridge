@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
-import { AntigravityCliAdapter } from "../dist/adapters/antigravity-cli.js";
+import { AntigravityCliAdapter, parseAgyCliModelsText, buildAgyModelsCatalog, resolveAgyWireModelId } from "../dist/adapters/antigravity-cli.js";
 import { AntigravityDesktopAdapter } from "../dist/adapters/antigravity-desktop.js";
 import { mockBinary, ndjson, temporary } from "./helpers.ts";
 
@@ -387,5 +387,121 @@ test("Antigravity Desktop reads conversation_parents(conversation_id, parent_id)
   // Manual restore overrides default probe archiving.
   await cli.setArchived("cli-probe-ok", false);
   assert.ok((await cli.listThreads({ archived: false })).data.some(item => item.id === "cli-probe-ok"));
+});
+
+test("Antigravity CLI advertises readCodexModels, groups models, and applies session/set_model or config fallback", { timeout: 6000 }, async t => {
+  const parsed = parseAgyCliModelsText([
+    "Fetching available models...",
+    "gemini-4-neon-low\tGemini 4 Neon (Low)",
+    "gemini-4-neon-high\tGemini 4 Neon (High)",
+    "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+    "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+    "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)",
+    "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+    "text-embedding-004\tEmbedding",
+  ].join("\n"));
+  assert.equal(parsed.some(item => item.modelId.includes("embedding")), false);
+  const built = buildAgyModelsCatalog(parsed);
+  assert.equal(built.response.defaultModel, "gemini-4-neon");
+  assert.equal(built.response.defaultReasoningEffort, "high");
+  const neon = built.response.data.find(m => m.id === "gemini-4-neon")!;
+  assert.equal(neon.displayName, "Gemini 4 Neon");
+  assert.deepEqual(neon.supportedReasoningEfforts.map(e => e.reasoningEffort), ["low", "high", "xhigh"]);
+  const orch = built.response.data.find(m => m.id === "gemini-pro-orchestrator-neon")!;
+  assert.deepEqual(orch.supportedReasoningEfforts, []);
+  assert.deepEqual(
+    resolveAgyWireModelId({ model: "claude-opus-5-5", reasoningEffort: "high", knownIds: built.knownIds, variantIds: built.variantIds }),
+    { modelId: "claude-opus-5-5-high", baseModel: "claude-opus-5-5", effort: "high" },
+  );
+
+  const mockAgyWithModels = [
+    'const { createInterface } = require("node:readline");',
+    'const args = process.argv.slice(2);',
+    'if (args[0] === "models") {',
+    '  process.stdout.write([',
+    '    "Fetching available models...",',
+    '    "gemini-4-neon-low\\tGemini 4 Neon (Low)",',
+    '    "gemini-4-neon-high\\tGemini 4 Neon (High)",',
+    '    "gemini-4-neon-xhigh\\tGemini 4 Neon (XHigh)",',
+    '    "gemini-pro-orchestrator-neon\\tOrchestrator (Neon)",',
+    '    "claude-opus-5-5-medium\\tClaude Opus 5.5 (Medium)",',
+    '    "claude-opus-5-5-high\\tClaude Opus 5.5 (High)",',
+    '  ].join("\\n") + "\\n");',
+    '  process.exit(0);',
+    '}',
+    'if (args.join(" ") !== "acp --stdio --disable-telemetry") process.exit(1);',
+    'const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n");',
+    'let failSetModel = false;',
+    'const seen = [];',
+    'createInterface({ input: process.stdin }).on("line", line => {',
+    '  const { id, method, params } = JSON.parse(line);',
+    '  if (method === "initialize") return send({ id, result: { protocolVersion: 1, authMethods: [{ id: "oauth-personal", nonInteractive: true }] } });',
+    '  if (method === "authenticate") return send({ id, result: {} });',
+    '  if (method === "session/new") return send({ id, result: {',
+    '    sessionId: "sess-models",',
+    '    models: { currentModelId: "gemini-4-neon-high", availableModels: [',
+    '      { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },',
+    '      { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },',
+    '      { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },',
+    '      { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },',
+    '      { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },',
+    '    ] },',
+    '  } });',
+    '  if (method === "session/load") return send({ id, result: {} });',
+    '  if (method === "session/set_model") {',
+    '    seen.push({ method, params });',
+    '    if (params.modelId === "claude-opus-5-5-high" && failSetModel) {',
+    '      return send({ id, error: { code: -32601, message: "Method not supported" } });',
+    '    }',
+    '    if (params.modelId === "gemini-4-neon-xhigh") failSetModel = true;',
+    '    return send({ id, result: {} });',
+    '  }',
+    '  if (method === "session/set_config_option") { seen.push({ method, params }); return send({ id, result: {} }); }',
+    '  if (method === "session/prompt") {',
+    '    send({ method: "session/update", params: { sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(seen) } } } });',
+    '    return send({ id, result: { stopReason: "end_turn" } });',
+    '  }',
+    '  send({ id, result: {} });',
+    '});',
+  ].join("\n");
+
+  const home = await temporary(t);
+  const binary = await mockBinary(home, "agy", mockAgyWithModels);
+  const adapter = new AntigravityCliAdapter({ home, cwd: home, env: { ...process.env, OPL_AGY_BIN: binary } });
+  t.after(() => adapter.stop());
+  await adapter.start();
+  assert.ok(adapter.descriptor().capabilities.includes("readCodexModels"));
+
+  const catalog = await adapter.readModels();
+  assert.equal(catalog.defaultModel, "gemini-4-neon");
+  assert.ok(catalog.data.some(m => m.id === "claude-opus-5-5"));
+
+  const doneFirst = new Promise<void>(resolve => {
+    const onEv = (ev: { method: string }) => {
+      if (ev.method === "turn/completed") { adapter.off("event", onEv); resolve(); }
+    };
+    adapter.on("event", onEv);
+  });
+  await adapter.startTurn({ cwd: home, prompt: "first", model: "gemini-4-neon", reasoningEffort: "xhigh" });
+  await doneFirst;
+
+  const doneSecond = new Promise<void>(resolve => {
+    const onEv = (ev: { method: string }) => {
+      if (ev.method === "turn/completed") { adapter.off("event", onEv); resolve(); }
+    };
+    adapter.on("event", onEv);
+  });
+  await adapter.startTurn({ threadId: "sess-models", prompt: "second", model: "claude-opus-5-5", reasoningEffort: "high" });
+  await doneSecond;
+
+  const thread = await adapter.readThread("sess-models");
+  const lastText = String(thread.turns.at(-1)?.items.at(-1)?.text ?? "[]");
+  const recorded = JSON.parse(lastText) as Array<{ method: string; params: Record<string, unknown> }>;
+  assert.deepEqual(recorded, [
+    { method: "session/set_model", params: { sessionId: "sess-models", modelId: "gemini-4-neon-xhigh" } },
+    { method: "session/set_model", params: { sessionId: "sess-models", modelId: "claude-opus-5-5-high" } },
+    { method: "session/set_config_option", params: { sessionId: "sess-models", configId: "model", value: "claude-opus-5-5" } },
+    { method: "session/set_config_option", params: { sessionId: "sess-models", configId: "thought_level", value: "high" } },
+  ]);
 });
 
