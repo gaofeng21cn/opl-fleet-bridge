@@ -6,7 +6,7 @@
   "author": {
     "name": "OPL"
   },
-  "repository": "https://github.com/gaofeng21cn/opl-fleet-agent.git",
+  "repository": "https://github.com/gaofeng21cn/opl-fleet-bridge.git",
   "license": "Apache-2.0",
   "keywords": [
     "fleet",
