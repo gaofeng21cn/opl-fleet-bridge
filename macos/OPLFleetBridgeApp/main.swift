@@ -60,6 +60,12 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             .compactMap { $0 } + managed + ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
         return candidates.first(where: { fm.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
     }
+    private var bundledCrossDeskHost: URL? {
+        let fm = FileManager.default
+        let bundled = contents.appendingPathComponent("Helpers/opl-crossdesk-host")
+        if fm.isExecutableFile(atPath: bundled.path) { return bundled }
+        return nil
+    }
     private var gatewayExecutable: URL {
         contents.appendingPathComponent("Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager")
     }
@@ -508,6 +514,9 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             let nodePath = bundledNode?.path
             env["OPL_LINK_NODE_BIN"] = nodePath
             env["OPL_FLEET_BRIDGE_NODE_BIN"] = nodePath
+            if let crossdeskHost = bundledCrossDeskHost {
+                env["OPL_CROSSDESK_HOST_BIN"] = crossdeskHost.path
+            }
         }
         process.environment = env
         return process

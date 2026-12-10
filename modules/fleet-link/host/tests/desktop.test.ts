@@ -657,3 +657,34 @@ test("configureCrossDesk and readCrossDeskStatus configure config.ini while pres
   assert.match(updatedIni, /language = 10/);
   assert.match(updatedIni, /signal_server_host = desk\.medopl\.com/);
 });
+
+test("configureRustDesk preserves stored CrossDesk sidecar metadata and password", async t => {
+  const dir = await temporary(t);
+  const dataDir = join(dir, "data");
+  await mkdir(dataDir, { mode: 0o700 });
+  const { binPath } = await createFakeRustDeskBinary(dir, "998877665");
+
+  const { saveCrossDeskState, readCrossDeskState } = await import("../dist/desktop.js");
+  await saveCrossDeskState(dataDir, {
+    linkHostId: "link-host-preserve-01",
+    crossdeskDeviceId: "504739572",
+    crossdeskPassword: "Cd34Ef",
+    crossdeskSidecarMode: "embedded",
+  });
+
+  await configureRustDesk({
+    dataDir,
+    host: "desk.medopl.com",
+    key: "ywZMxqwxIDZqwf18QM3L2gb2Xtb6yA83UVpjO7pL52I=",
+    password: "RustDeskPassword1!",
+    platform: "darwin",
+    home: dir,
+    binaryOverride: binPath,
+  });
+
+  const preserved = await readCrossDeskState(dataDir);
+  assert.equal(preserved.linkHostId, "link-host-preserve-01");
+  assert.equal(preserved.deviceId, "504739572");
+  assert.equal(preserved.password, "Cd34Ef");
+  assert.equal(preserved.mode, "embedded");
+});

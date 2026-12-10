@@ -110,6 +110,40 @@ else
     tar -xzf "$staging/$archive" -C "$staging" "${archive%.tar.gz}/bin/node"
     install -m 755 "$staging/${archive%.tar.gz}/bin/node" "$helpers/node"
 fi
+
+crossdesk_manifest="$root/scripts/crossdesk-host-manifest.json"
+crossdesk_arch_key="macos-$node_arch"
+if [[ "${OPL_BRIDGE_SKIP_CROSSDESK_HOST:-0}" != 1 ]]; then
+    if [[ -n "${OPL_BRIDGE_CROSSDESK_HOST_BINARY:-}" ]]; then
+        test -x "$OPL_BRIDGE_CROSSDESK_HOST_BINARY"
+        /usr/bin/lipo -verify_arch "$arch" "$OPL_BRIDGE_CROSSDESK_HOST_BINARY"
+        install -m 755 "$OPL_BRIDGE_CROSSDESK_HOST_BINARY" "$helpers/opl-crossdesk-host"
+    elif [[ -f "$crossdesk_manifest" ]]; then
+        read -r cd_url cd_sha256 cd_entry <<< "$(node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const item = data?.platforms?.[process.argv[2]] || {};
+            console.log([item.url || "", item.sha256 || "", item.binary || "opl-crossdesk-host"].join(" "));
+        ' "$crossdesk_manifest" "$crossdesk_arch_key")"
+        if [[ -n "$cd_url" && -n "$cd_sha256" ]]; then
+            cd_archive="$staging/opl-crossdesk-host-$crossdesk_arch_key.tar.gz"
+            /usr/bin/curl -fLSs --proto '=https' "$cd_url" -o "$cd_archive"
+            actual_sha256="$(shasum -a 256 "$cd_archive" | awk '{print $1}')"
+            if [[ "$actual_sha256" != "$cd_sha256" ]]; then
+                echo "SHA-256 mismatch for $cd_archive: expected $cd_sha256 got $actual_sha256" >&2
+                exit 1
+            fi
+            mkdir -p "$staging/crossdesk-host"
+            tar -xzf "$cd_archive" -C "$staging/crossdesk-host"
+            cd_bin="$(find "$staging/crossdesk-host" -type f -name "$cd_entry" -print -quit)"
+            test -n "$cd_bin"
+            /usr/bin/lipo -verify_arch "$arch" "$cd_bin"
+            install -m 755 "$cd_bin" "$helpers/opl-crossdesk-host"
+        else
+            echo "Note: $crossdesk_manifest has no URL/SHA256 for $crossdesk_arch_key; skipping bundled opl-crossdesk-host" >&2
+        fi
+    fi
+fi
 install -m 755 "$products/CodexModelManager" "$gateway/Contents/MacOS/CodexModelManager"
 install -m 755 "$products/CodexModelSync" "$gateway/Contents/MacOS/CodexModelSync"
 cp -R modules/gateway/Resources/. "$gateway/Contents/Resources/"
@@ -137,6 +171,9 @@ sign_app() {
     while IFS= read -r -d '' item; do sign "$item"; done < <(find "$bundle_contents/Resources/link-host" -name '*.node' -type f -print0)
     if [[ -f "$bundle_helpers/node" ]]; then
         sign --entitlements macos/Resources/node-entitlements.plist "$bundle_helpers/node"
+    fi
+    if [[ -f "$bundle_helpers/opl-crossdesk-host" ]]; then
+        sign "$bundle_helpers/opl-crossdesk-host"
     fi
     for product in "OPL Pulse Fuel.app" "OPL Fleet Link.app" "OPL Fleet Host.app"; do sign "$bundle_helpers/$product"; done
     sign "$bundle_gateway/Contents/MacOS/CodexModelSync"

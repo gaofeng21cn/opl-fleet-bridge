@@ -17,7 +17,19 @@ import { DshAdapter } from "./adapters/dsh.js";
 import { createLinkCompanion, EPHEMERAL_IDLE_TTL, isEphemeralDevice, projectDevice, readDeviceState } from "./companion.js";
 import { SUPPORTED_HARNESS_IDS, loadHostConfig, normalizeHostConfig, saveHostConfig, type HostConfig } from "./config.js";
 import { createControlServer, invokeControl, invokePrivateSocket } from "./control.js";
-import { autoConfigureRustDesk, configureCrossDesk, configureRustDesk, DEFAULT_CROSSDESK_HOST, DEFAULT_CROSSDESK_PORT, readDesktopInfo } from "./desktop.js";
+import {
+  autoConfigureRustDesk,
+  configureCrossDesk,
+  configureRustDesk,
+  DEFAULT_CROSSDESK_HOST,
+  DEFAULT_CROSSDESK_PORT,
+  readCrossDeskState,
+  readCrossDeskStatus,
+  readDesktopInfo,
+  saveCrossDeskState,
+  syncDesktopToDesk,
+} from "./desktop.js";
+import { CrossDeskSidecarManager, type CrossDeskSidecarMode } from "./crossdesk-sidecar.js";
 import { authorizeLinkHost, CREDENTIAL_FILE, createLinkInternet, loginGatewayForHost, relayOrigin } from "./internet.js";
 import type { LinkHandler } from "./loopback.js";
 import { MultiHarnessRouter } from "./router.js";
@@ -44,10 +56,13 @@ const help = [
   "  pair [--data-dir PATH] [--json]",
   "  devices [--data-dir PATH] [--json]",
   "  revoke DEVICE_ID [--data-dir PATH]",
-  "  desktop status [--data-dir PATH] [--json]",
+  "  desktop status [--include-secret] [--data-dir PATH] [--json]",
   "  desktop configure --host HOST [--relay-host HOST] [--api URL] --key KEY [--password PWD | --generate-password] [--data-dir PATH] [--json]",
   "  desktop auto-configure [--install] [--rotate-password] [--elevate-password] [--desk-origin URL] [--data-dir PATH] [--json]",
   "  desktop crossdesk-configure [--host HOST] [--port PORT] [--device-id ID] [--force-host] [--data-dir PATH] [--json]",
+  "  desktop crossdesk-status [--include-secret] [--data-dir PATH] [--json]",
+  "  desktop crossdesk-start [--mode auto|embedded|legacy] [--rotate-password] [--host HOST] [--port PORT] [--data-dir PATH] [--json]",
+  "  desktop crossdesk-stop [--data-dir PATH] [--json]",
   "  service <install|uninstall|start|stop|restart|status> [start options]",
   "",
   "Harness IDs: " + HARNESS_IDS.join(", "),
@@ -60,6 +75,22 @@ function chooseHarnesses(value: string) {
   const ids = value === "" ? [] : value.split(",").map(id => id.trim());
   if (ids.some(id => !HARNESS_IDS.includes(id))) throw new LinkError("invalid_link_harness", "Choose supported Harness IDs");
   return [...new Set(ids)];
+}
+function crossdeskEndpointFromDeskOrigin(origin: string): { host: string; port: number } {
+  try {
+    const parsed = new URL(origin);
+    const port = parsed.port ? Number.parseInt(parsed.port, 10) : DEFAULT_CROSSDESK_PORT;
+    return {
+      host: parsed.hostname || DEFAULT_CROSSDESK_HOST,
+      port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : DEFAULT_CROSSDESK_PORT,
+    };
+  } catch {
+    return { host: DEFAULT_CROSSDESK_HOST, port: DEFAULT_CROSSDESK_PORT };
+  }
+}
+function parseCrossDeskMode(value: unknown): CrossDeskSidecarMode {
+  if (value === "auto" || value === "embedded" || value === "legacy") return value;
+  throw new LinkError("invalid_link_request", "mode must be auto, embedded, or legacy");
 }
 function makeHarnesses(ids: string[], cwd: string, dataDir?: string, options: { env?: NodeJS.ProcessEnv; approvalMode?: "auto" | "manual" } = {}) {
   return ids.map(id => {
@@ -379,24 +410,104 @@ async function start(config: Config) {
     if (request.mode !== "gateway_login" && request.mode !== "gateway_2fa") {
       throw new LinkError("invalid_link_control", "Choose an account authorization mode");
     }
-    const login = await loginGatewayForHost({ identity, relayOrigin: settings.relayOrigin,
+    const login = await loginGatewayForHost({ identity, relayOrigin: settings.relayOrigin, includeDeskGrant: true,
       ...(request.mode === "gateway_login" ? { email: string(request.email), password: string(request.password) } :
         { tempToken: string(request.tempToken), totpCode: string(request.totpCode) }) });
     if (login.status === "verification_required") return login;
     await internet.installEnrollment(login.credentials);
     await updateSettings({ remoteEnabled: true, accountEmail: login.email });
     await internet.enable();
+    if (login.deskGrantToken) {
+      pendingDeskGrant = {
+        token: login.deskGrantToken,
+        expiresAt: Date.now() + 110_000,
+        ...(login.deskGrantOrigin ? { origin: login.deskGrantOrigin } : {}),
+      };
+    }
     return { status: "signed_in", email: login.email };
   }
+  let pendingDeskGrant: { token: string; expiresAt: number; origin?: string } | undefined;
+  let crossdeskSidecar: CrossDeskSidecarManager | undefined;
+  if (!config.localOnly) {
+    const savedCd = await readCrossDeskState(config.directory).catch(() => undefined);
+    const endpoint = crossdeskEndpointFromDeskOrigin(settings.deskOrigin);
+    crossdeskSidecar = new CrossDeskSidecarManager({
+      dataDir: config.directory,
+      serverHost: endpoint.host,
+      serverPort: endpoint.port,
+      mode: savedCd?.mode ?? "auto",
+      password: savedCd?.password,
+      onReady: async ({ deviceId, password }) => {
+        await saveCrossDeskState(config.directory, {
+          crossdeskDeviceId: deviceId,
+          crossdeskPassword: password,
+          linkHostId: internet?.identityDescriptor().deviceId,
+        }).catch(() => {});
+        void triggerDeskSilentSync({ crossdeskId: deviceId, crossdeskPassword: password });
+      },
+    });
+  }
+  let deskSyncInFlight: Promise<unknown> | undefined;
+  const triggerDeskSilentSync = (override?: { crossdeskId?: string; crossdeskPassword?: string }) => {
+    if (stopping || config.localOnly || !settings.desktopAutoConfigure) return;
+    const grant = pendingDeskGrant;
+    if (!grant || Date.now() >= grant.expiresAt) return;
+    if (deskSyncInFlight) return deskSyncInFlight;
+    deskSyncInFlight = (async () => {
+      const sidecarStatus = await crossdeskSidecar?.status().catch(() => undefined);
+      const linkHostId = internet?.identityDescriptor().deviceId;
+      const info = await readDesktopInfo({
+        dataDir: config.directory,
+        includeSecret: true,
+        hostName,
+        linkHostId,
+        sidecarStatus,
+        sidecarPassword: crossdeskSidecar?.getManagedPassword(),
+      });
+      const targetCrossdeskId = override?.crossdeskId ?? info.crossdesk?.deviceId;
+      const targetCrossdeskPwd = override?.crossdeskPassword ?? info.crossdesk?.password;
+      const targetRustdeskId = info.deviceId;
+      if (!targetCrossdeskId && !targetRustdeskId) return;
+      await syncDesktopToDesk({
+        deskOrigin: grant.origin ?? settings.deskOrigin,
+        grantToken: grant.token,
+        linkHostId: info.linkHostId,
+        alias: hostName,
+        hostname: hostName,
+        platform: process.platform,
+        crossdeskId: targetCrossdeskId,
+        crossdeskPassword: targetCrossdeskPwd,
+        rustdeskId: targetRustdeskId,
+        rustdeskPassword: info.password,
+      });
+    })().catch(() => {}).finally(() => {
+      deskSyncInFlight = undefined;
+    });
+    return deskSyncInFlight;
+  };
   let desktopSyncInFlight: Promise<unknown> | undefined;
   const triggerBackgroundDesktopSync = () => {
     if (stopping || config.localOnly || !settings.desktopAutoConfigure) return;
     if (desktopSyncInFlight) return desktopSyncInFlight;
-    desktopSyncInFlight = autoConfigureRustDesk({
-      dataDir: config.directory,
-      deskOrigin: settings.deskOrigin,
-      installIfMissing: false,
-    }).catch(() => {}).finally(() => {
+    desktopSyncInFlight = (async () => {
+      if (crossdeskSidecar) {
+        await crossdeskSidecar.start().catch(() => {});
+        const managedPwd = crossdeskSidecar.getManagedPassword();
+        const linkHostId = internet?.identityDescriptor().deviceId;
+        if (managedPwd || linkHostId) {
+          await saveCrossDeskState(config.directory, {
+            ...(managedPwd ? { crossdeskPassword: managedPwd } : {}),
+            ...(linkHostId ? { linkHostId } : {}),
+          }).catch(() => {});
+        }
+      }
+      await autoConfigureRustDesk({
+        dataDir: config.directory,
+        deskOrigin: settings.deskOrigin,
+        installIfMissing: false,
+      }).catch(() => {});
+      await triggerDeskSilentSync();
+    })().catch(() => {}).finally(() => {
       desktopSyncInFlight = undefined;
     });
     return desktopSyncInFlight;
@@ -407,10 +518,18 @@ async function start(config: Config) {
       if (!companion || stopping) throw new LinkError("link_control_starting", "Host control is starting", 503);
       switch (request.command) {
         case "status": {
-          const [harnesses, account, service, desktop] = await Promise.all([
+          const [harnesses, account, service, sidecarStatus] = await Promise.all([
             detectedHarnesses(adapters, router), accountStatus(), serviceSummary(config.service),
-            readDesktopInfo({ dataDir: config.directory, includeSecret: false, hostName }).catch(() => undefined)
+            crossdeskSidecar?.status().catch(() => undefined) ?? Promise.resolve(undefined),
           ]);
+          const desktop = await readDesktopInfo({
+            dataDir: config.directory,
+            includeSecret: false,
+            hostName,
+            linkHostId: internet?.identityDescriptor().deviceId,
+            sidecarStatus,
+            sidecarPassword: crossdeskSidecar?.getManagedPassword(),
+          }).catch(() => undefined);
           const { devices } = companion.readDevices();
           return { running: true, ready: live, pid: process.pid, dataDir: config.directory, cwd, hostName, ...buildInfo,
             direct: direct?.endpoint ?? null, remoteEnabled: remoteEnabled(), relay: relayStatus(), config: settings,
@@ -470,8 +589,55 @@ async function start(config: Config) {
         });
         case "authorizeAccount": return mutate(async () => {
           const authRes = await authorizeAccount(request);
-          if (fields(authRes).status === "signed_in") void triggerBackgroundDesktopSync();
+          if (fields(authRes).status === "signed_in") {
+            void triggerBackgroundDesktopSync();
+            void triggerDeskSilentSync();
+          }
           return authRes;
+        });
+        case "crossdeskStatus": {
+          const sidecarStatus = await crossdeskSidecar?.status().catch(() => undefined);
+          return readCrossDeskStatus({
+            dataDir: config.directory,
+            includeSecret: request.includeSecret === true,
+            sidecarStatus,
+            sidecarPassword: crossdeskSidecar?.getManagedPassword(),
+          });
+        }
+        case "crossdeskStart": return mutate(async () => {
+          if (!crossdeskSidecar) {
+            throw new LinkError("link_remote_disabled", "Restart the Host without local-only mode to manage CrossDesk sidecar", 503);
+          }
+          const mode = request.mode !== undefined ? parseCrossDeskMode(request.mode) : undefined;
+          const serverHost = request.host !== undefined ? required(request.host, "host", 253).trim() : undefined;
+          const serverPort = request.port !== undefined ? portNumber(String(request.port)) : undefined;
+          const rotatePassword = request.rotatePassword === true;
+          const started = await crossdeskSidecar.start({ mode, serverHost, serverPort, rotatePassword });
+          const managedPwd = crossdeskSidecar.getManagedPassword();
+          await saveCrossDeskState(config.directory, {
+            ...(mode ? { crossdeskSidecarMode: mode } : {}),
+            ...(managedPwd ? { crossdeskPassword: managedPwd } : {}),
+            ...(started.deviceId ? { crossdeskDeviceId: started.deviceId } : {}),
+            linkHostId: internet?.identityDescriptor().deviceId,
+          });
+          if (started.connected && started.deviceId && managedPwd) {
+            void triggerDeskSilentSync({ crossdeskId: started.deviceId, crossdeskPassword: managedPwd });
+          }
+          return readCrossDeskStatus({
+            dataDir: config.directory,
+            includeSecret: false,
+            sidecarStatus: started,
+            sidecarPassword: managedPwd,
+          });
+        });
+        case "crossdeskStop": return mutate(async () => {
+          const stopped = crossdeskSidecar ? await crossdeskSidecar.stop() : undefined;
+          return readCrossDeskStatus({
+            dataDir: config.directory,
+            includeSecret: false,
+            sidecarStatus: stopped,
+            sidecarPassword: crossdeskSidecar?.getManagedPassword(),
+          });
         });
         case "serviceAction": {
           const action = string(request.action) as ServiceAction;
@@ -547,7 +713,16 @@ async function start(config: Config) {
     direct = await directListener(config.port, config.localOnly, handle);
     if (!config.localOnly) internet = await createLinkInternet({ dataDir: config.directory, origin: settings.relayOrigin, handle,
       hostName, enabled: remoteEnabled() });
-    companion = await createLinkCompanion({ hostCore: router, dataDir: config.directory, direct, internet, hostName, deskOrigin: settings.deskOrigin });
+    companion = await createLinkCompanion({
+      hostCore: router,
+      dataDir: config.directory,
+      direct,
+      internet,
+      hostName,
+      deskOrigin: settings.deskOrigin,
+      getCrossDeskSidecarStatus: crossdeskSidecar ? () => crossdeskSidecar!.status() : undefined,
+      getCrossDeskPassword: crossdeskSidecar ? () => crossdeskSidecar!.getManagedPassword() : undefined,
+    });
     if (stopping) return;
     await direct?.listen();
     void internet?.start().catch(() => {});
@@ -561,7 +736,7 @@ async function start(config: Config) {
     uninstallGuards();
     process.off("SIGTERM", signal);
     process.off("SIGINT", signal);
-    const results = await Promise.allSettled([control?.close(), direct?.close(), companion?.close(), internet?.close(), router.stop(), powerGuard.stop()]);
+    const results = await Promise.allSettled([control?.close(), direct?.close(), companion?.close(), internet?.close(), router.stop(), powerGuard.stop(), crossdeskSidecar?.stop()]);
     const failure = results.find(result => result.status === "rejected");
     if (failure?.status === "rejected") throw failure.reason;
   }
@@ -687,7 +862,8 @@ export async function main(args = process.argv.slice(2)) {
     host: { type: "string" }, "relay-host": { type: "string" }, api: { type: "string" },
     key: { type: "string" }, password: { type: "string" }, "generate-password": { type: "boolean" },
     install: { type: "boolean" }, "rotate-password": { type: "boolean" }, "elevate-password": { type: "boolean" }, "desk-origin": { type: "string" },
-    port: { type: "string" }, "device-id": { type: "string" }, "force-host": { type: "boolean" }
+    port: { type: "string" }, "device-id": { type: "string" }, "force-host": { type: "boolean" },
+    mode: { type: "string" }, "include-secret": { type: "boolean" }
   } });
   const [command, argument, ...extra] = positionals;
   if (!command || command === "help" || values.help) { console.log(help); return; }
@@ -756,16 +932,25 @@ export async function main(args = process.argv.slice(2)) {
     case "revoke": json(await control("revoke", { id: required(argument, "deviceId") })); return;
     case "desktop": {
       if (argument === "status") {
-        const info = await readDesktopInfo({ dataDir: directory, includeSecret: false });
+        const includeSecret = Boolean(values["include-secret"]);
+        const liveDesktop = !includeSecret
+          ? fields(await invokeControl(directory, { command: "status" }).catch(() => undefined)).desktop
+          : undefined;
+        const info = (liveDesktop ?? await readDesktopInfo({ dataDir: directory, includeSecret })) as Awaited<ReturnType<typeof readDesktopInfo>>;
         if (values.json) json(info);
         else {
           console.log("RustDesk " + (info.available ? "available" : "unavailable") + (info.deviceId ? " · ID " + info.deviceId : ""));
           if (info.serverHost) console.log("Server " + info.serverHost + (info.apiServer ? " · API " + info.apiServer : ""));
           console.log("Managed password " + (info.hasManagedPassword ? "configured" : "none"));
           if (info.crossdesk) {
+            const role = info.crossdesk.managed
+              ? (info.crossdesk.connected ? "sidecar connected" : info.crossdesk.running ? "sidecar starting" : "sidecar stopped")
+              : info.crossdesk.legacyPreserved
+                ? "legacy preserved"
+                : info.crossdesk.installed ? "installed" : "not-installed";
             console.log(
               "CrossDesk "
-              + (info.crossdesk.installed ? "installed" : "not-installed")
+              + role
               + (info.crossdesk.selfHosted && info.crossdesk.serverHost ? ` · ${info.crossdesk.serverHost}:${info.crossdesk.serverPort ?? 443}` : "")
               + (info.crossdesk.deviceId ? ` · ID ${info.crossdesk.deviceId}` : ""),
             );
@@ -844,7 +1029,65 @@ export async function main(args = process.argv.slice(2)) {
         }
         return;
       }
-      throw new LinkError("invalid_link_cli", "Choose desktop status, desktop configure, desktop auto-configure, or desktop crossdesk-configure");
+      if (argument === "crossdesk-status") {
+        const includeSecret = Boolean(values["include-secret"]);
+        const liveStatus = await invokeControl(directory, { command: "crossdeskStatus", includeSecret }).catch(() => undefined);
+        const result = (liveStatus ?? await readCrossDeskStatus({ dataDir: directory, includeSecret })) as Awaited<ReturnType<typeof readCrossDeskStatus>>;
+        if (values.json) json(result);
+        else {
+          const stateLabel = result.managed
+            ? (result.connected ? "sidecar connected" : result.running ? "sidecar running" : "sidecar stopped")
+            : result.legacyPreserved ? "legacy preserved" : result.installed ? "installed" : "not-installed";
+          console.log(
+            "CrossDesk " + stateLabel
+            + (result.serverHost ? ` · ${result.serverHost}:${result.serverPort ?? 443}` : "")
+            + (result.deviceId ? ` · ID ${result.deviceId}` : ""),
+          );
+          if (includeSecret && result.password) console.log("CrossDesk password: " + result.password);
+        }
+        return;
+      }
+      if (argument === "crossdesk-start") {
+        const mode = values.mode !== undefined ? parseCrossDeskMode(values.mode) : undefined;
+        const portValue = values.port !== undefined ? portNumber(values.port)! : undefined;
+        const liveStarted = await invokeControl(directory, {
+          command: "crossdeskStart",
+          ...(mode ? { mode } : {}),
+          ...(values.host !== undefined ? { host: required(values.host, "host", 253) } : {}),
+          ...(portValue !== undefined ? { port: portValue } : {}),
+          ...(values["rotate-password"] ? { rotatePassword: true } : {}),
+        }).catch(error => {
+          if (isOffline(error)) return undefined;
+          throw error;
+        });
+        if (liveStarted) {
+          if (values.json) json(liveStarted);
+          else {
+            const st = fields(liveStarted);
+            console.log("CrossDesk sidecar " + (st.legacyPreserved ? "preserved legacy install" : st.running ? "started" : "not running") + (st.deviceId ? ` · ID ${st.deviceId}` : ""));
+          }
+          return;
+        }
+        if (mode) await saveCrossDeskState(directory, { crossdeskSidecarMode: mode });
+        const offline = await readCrossDeskStatus({ dataDir: directory, includeSecret: false });
+        const result = { ...offline, daemonRunning: false, note: "Host daemon is not running; start the Host daemon to supervise the CrossDesk sidecar" };
+        if (values.json) json(result);
+        else {
+          console.log(result.note);
+        }
+        return;
+      }
+      if (argument === "crossdesk-stop") {
+        const liveStopped = await invokeControl(directory, { command: "crossdeskStop" }).catch(error => {
+          if (isOffline(error)) return undefined;
+          throw error;
+        });
+        const result = (liveStopped ?? await readCrossDeskStatus({ dataDir: directory, includeSecret: false })) as Awaited<ReturnType<typeof readCrossDeskStatus>>;
+        if (values.json) json(result);
+        else console.log("CrossDesk sidecar " + (result.running ? "running" : "stopped"));
+        return;
+      }
+      throw new LinkError("invalid_link_cli", "Choose desktop status, desktop configure, desktop auto-configure, desktop crossdesk-configure, desktop crossdesk-status, desktop crossdesk-start, or desktop crossdesk-stop");
     }
     case "service": {
       if (!argument || !SERVICE_ACTIONS.includes(argument)) throw new LinkError("invalid_link_cli", "Choose a service action");
