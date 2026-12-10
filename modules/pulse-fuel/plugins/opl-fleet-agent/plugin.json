@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "opl-fleet-agent",
-  "version": "1.0.18",
+  "version": "1.0.19",
   "description": "Read-only local OPL Fleet Agent telemetry and doctor projections.",
   "author": {
     "name": "OPL"
