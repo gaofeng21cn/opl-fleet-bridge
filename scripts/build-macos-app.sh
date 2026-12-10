@@ -24,10 +24,20 @@ if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 && ${#notary_args[@]} -eq 0 ]]; then
     echo "Set OPL_NOTARY_PROFILE or OPL_NOTARY_KEY/OPL_NOTARY_KEY_ID/OPL_NOTARY_ISSUER for a formal release" >&2
     exit 1
 fi
-arch="$(uname -m)"
-node_arch="$arch"
-[[ "$arch" != arm64 ]] || node_arch=arm64
-[[ "$arch" != x86_64 ]] || node_arch=x64
+read -r -a build_archs <<< "${OPL_BRIDGE_MACOS_ARCHS:-arm64 x86_64}"
+if [[ ${#build_archs[@]} -eq 0 ]]; then
+    echo "OPL_BRIDGE_MACOS_ARCHS must name at least one macOS architecture" >&2
+    exit 1
+fi
+for build_arch in "${build_archs[@]}"; do
+    case "$build_arch" in
+        arm64|x86_64) ;;
+        *)
+            echo "Unsupported macOS architecture in OPL_BRIDGE_MACOS_ARCHS: $build_arch" >&2
+            exit 1
+            ;;
+    esac
+done
 node_version="${OPL_BRIDGE_NODE_VERSION:-26.13.1}"
 link="$root/modules/fleet-link/host"
 dist="${OPL_BRIDGE_DIST_DIR:-$root/dist}"
@@ -39,8 +49,42 @@ swift_build_args=(-c release)
 if /usr/bin/swift build --help 2>&1 | grep -q -- '--build-system'; then
     swift_build_args=(--build-system native -c release)
 fi
-/usr/bin/swift build "${swift_build_args[@]}"
-products="$(/usr/bin/swift build "${swift_build_args[@]}" --show-bin-path)"
+arch_bin_dirs=()
+for build_arch in "${build_archs[@]}"; do
+    /usr/bin/swift build "${swift_build_args[@]}" --arch "$build_arch"
+    arch_bin_dirs+=("$(/usr/bin/swift build "${swift_build_args[@]}" --arch "$build_arch" --show-bin-path)")
+done
+universal_products="$staging/universal-products"
+mkdir -p "$universal_products"
+verify_arches() {
+    local binary="$1"
+    shift
+    local req_arch
+    for req_arch in "$@"; do
+        /usr/bin/lipo "$binary" -verify_arch "$req_arch"
+    done
+}
+stage_swift_binary() {
+    local binary_name="$1"
+    local inputs=()
+    local bin_dir
+    for bin_dir in "${arch_bin_dirs[@]}"; do
+        test -x "$bin_dir/$binary_name"
+        inputs+=("$bin_dir/$binary_name")
+    done
+    local output="$universal_products/$binary_name"
+    if [[ ${#inputs[@]} -eq 1 ]]; then
+        install -m 755 "${inputs[0]}" "$output"
+    else
+        /usr/bin/lipo -create "${inputs[@]}" -output "$output"
+        chmod 755 "$output"
+    fi
+    verify_arches "$output" "${build_archs[@]}"
+}
+for product_name in OPLFleetBridge OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin CodexModelManager CodexModelSync; do
+    stage_swift_binary "$product_name"
+done
+products="$universal_products"
 sparkle="$(find "$root/.build/artifacts" -path '*/macos-arm64_x86_64/Sparkle.framework' -print -quit)"
 test -d "$sparkle"
 sparkle_tools="$root/.build/artifacts/sparkle/Sparkle/bin"
@@ -117,54 +161,128 @@ cp macos/Resources/AppIcon.icns "$resources/AppIcon.icns"
 install -m 755 scripts/install-from-opl-app.sh "$resources/install-from-opl-app.sh"
 cp -R modules/fleet-host/{src,bin,profiles,package.json} "$resources/companion/"
 cp -R modules/pulse-fuel/plugins "$resources/"
+fetch_file() {
+    local url="$1" dest="$2"
+    /usr/bin/curl -fLSs --proto '=https' --retry 3 --retry-delay 2 --retry-all-errors "$url" -o "$dest"
+}
+
 cp -R "$link"/{dist,vendor,node_modules,package.json,package-lock.json} "$resources/link-host/"
 node -e 'console.log(JSON.stringify({appVersion:process.argv[1],appBuild:process.argv[2]}))' "$version" "$build" > "$resources/link-host/build-info.json"
+
+# Ensure native @roamhq/wrtc-darwin-* prebuilds match every bundled architecture.
+stage_wrtc_arch() {
+    local mac_arch="$1" npm_arch="$1" pkg_dir url integrity tgz_path
+    [[ "$mac_arch" != x86_64 ]] || npm_arch=x64
+    pkg_dir="$resources/link-host/node_modules/@roamhq/wrtc-darwin-$npm_arch"
+    if [[ ! -f "$pkg_dir/wrtc.node" ]]; then
+        read -r url integrity <<< "$(node -e '
+            const fs = require("node:fs");
+            const lock = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const entry = lock?.packages?.[`node_modules/@roamhq/wrtc-darwin-${process.argv[2]}`] || {};
+            if (!entry.resolved || !entry.integrity) {
+                console.error(`Missing package-lock entry for @roamhq/wrtc-darwin-${process.argv[2]}`);
+                process.exit(1);
+            }
+            console.log(`${entry.resolved} ${entry.integrity}`);
+        ' "$link/package-lock.json" "$npm_arch")"
+        tgz_path="$staging/wrtc-darwin-${npm_arch}.tgz"
+        fetch_file "$url" "$tgz_path"
+        node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const [filePath, expected] = process.argv.slice(1);
+            const [algo, digest] = expected.split("-", 2);
+            if (!algo || !digest) throw new Error(`Unsupported integrity format: ${expected}`);
+            const actual = crypto.createHash(algo).update(fs.readFileSync(filePath)).digest("base64");
+            if (actual !== digest) {
+                console.error(`Integrity mismatch for ${filePath}: expected ${expected} got ${algo}-${actual}`);
+                process.exit(1);
+            }
+        ' "$tgz_path" "$integrity"
+        mkdir -p "$pkg_dir"
+        tar -xzf "$tgz_path" -C "$pkg_dir" --strip-components=1 package/
+    fi
+    test -f "$pkg_dir/wrtc.node"
+    /usr/bin/lipo "$pkg_dir/wrtc.node" -verify_arch "$mac_arch"
+}
+for build_arch in "${build_archs[@]}"; do
+    stage_wrtc_arch "$build_arch"
+done
 
 if [[ -n "${OPL_BRIDGE_NODE_BINARY:-}" ]]; then
     test -x "$OPL_BRIDGE_NODE_BINARY"
     /usr/bin/codesign --verify --strict "$OPL_BRIDGE_NODE_BINARY"
-    /usr/bin/lipo "$OPL_BRIDGE_NODE_BINARY" -verify_arch "$arch"
+    verify_arches "$OPL_BRIDGE_NODE_BINARY" "${build_archs[@]}"
     install -m 755 "$OPL_BRIDGE_NODE_BINARY" "$helpers/node"
 else
-    archive="node-v$node_version-darwin-$node_arch.tar.gz"
     base="https://nodejs.org/dist/v$node_version"
-    /usr/bin/curl -fLSs --proto '=https' "$base/SHASUMS256.txt" -o "$staging/SHASUMS256.txt"
-    /usr/bin/curl -fLSs --proto '=https' "$base/$archive" -o "$staging/$archive"
-    (cd "$staging" && awk -v name="$archive" '$2 == name' SHASUMS256.txt | shasum -a 256 -c -)
-    tar -xzf "$staging/$archive" -C "$staging" "${archive%.tar.gz}/bin/node"
-    install -m 755 "$staging/${archive%.tar.gz}/bin/node" "$helpers/node"
+    fetch_file "$base/SHASUMS256.txt" "$staging/SHASUMS256.txt"
+    node_inputs=()
+    for build_arch in "${build_archs[@]}"; do
+        node_arch="$build_arch"
+        [[ "$build_arch" != x86_64 ]] || node_arch=x64
+        archive="node-v$node_version-darwin-$node_arch.tar.gz"
+        fetch_file "$base/$archive" "$staging/$archive"
+        (cd "$staging" && awk -v name="$archive" '$2 == name' SHASUMS256.txt | shasum -a 256 -c -)
+        tar -xzf "$staging/$archive" -C "$staging" "${archive%.tar.gz}/bin/node"
+        node_inputs+=("$staging/${archive%.tar.gz}/bin/node")
+    done
+    if [[ ${#node_inputs[@]} -eq 1 ]]; then
+        install -m 755 "${node_inputs[0]}" "$helpers/node"
+    else
+        /usr/bin/lipo -create "${node_inputs[@]}" -output "$helpers/node"
+        chmod 755 "$helpers/node"
+    fi
+    verify_arches "$helpers/node" "${build_archs[@]}"
 fi
 
 crossdesk_manifest="$root/scripts/crossdesk-host-manifest.json"
-crossdesk_arch_key="macos-$node_arch"
 if [[ "${OPL_BRIDGE_SKIP_CROSSDESK_HOST:-0}" != 1 ]]; then
     if [[ -n "${OPL_BRIDGE_CROSSDESK_HOST_BINARY:-}" ]]; then
         test -x "$OPL_BRIDGE_CROSSDESK_HOST_BINARY"
-        /usr/bin/lipo "$OPL_BRIDGE_CROSSDESK_HOST_BINARY" -verify_arch "$arch"
+        verify_arches "$OPL_BRIDGE_CROSSDESK_HOST_BINARY" "${build_archs[@]}"
         install -m 755 "$OPL_BRIDGE_CROSSDESK_HOST_BINARY" "$helpers/opl-crossdesk-host"
     elif [[ -f "$crossdesk_manifest" ]]; then
-        read -r cd_url cd_sha256 cd_entry <<< "$(node -e '
-            const fs = require("node:fs");
-            const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-            const item = data?.platforms?.[process.argv[2]] || {};
-            console.log([item.url || "", item.sha256 || "", item.binary || "opl-crossdesk-host"].join(" "));
-        ' "$crossdesk_manifest" "$crossdesk_arch_key")"
-        if [[ -n "$cd_url" && -n "$cd_sha256" ]]; then
-            cd_archive="$staging/opl-crossdesk-host-$crossdesk_arch_key.tar.gz"
-            /usr/bin/curl -fLSs --proto '=https' "$cd_url" -o "$cd_archive"
-            actual_sha256="$(shasum -a 256 "$cd_archive" | awk '{print $1}')"
-            if [[ "$actual_sha256" != "$cd_sha256" ]]; then
-                echo "SHA-256 mismatch for $cd_archive: expected $cd_sha256 got $actual_sha256" >&2
-                exit 1
+        cd_inputs=()
+        missing_cd_arch=0
+        for build_arch in "${build_archs[@]}"; do
+            cd_arch="$build_arch"
+            [[ "$build_arch" != x86_64 ]] || cd_arch=x64
+            crossdesk_arch_key="macos-$cd_arch"
+            read -r cd_url cd_sha256 cd_entry <<< "$(node -e '
+                const fs = require("node:fs");
+                const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+                const item = data?.platforms?.[process.argv[2]] || {};
+                console.log([item.url || "", item.sha256 || "", item.binary || "opl-crossdesk-host"].join(" "));
+            ' "$crossdesk_manifest" "$crossdesk_arch_key")"
+            if [[ -n "$cd_url" && -n "$cd_sha256" ]]; then
+                cd_archive="$staging/opl-crossdesk-host-$crossdesk_arch_key.tar.gz"
+                fetch_file "$cd_url" "$cd_archive"
+                actual_sha256="$(shasum -a 256 "$cd_archive" | awk '{print $1}')"
+                if [[ "$actual_sha256" != "$cd_sha256" ]]; then
+                    echo "SHA-256 mismatch for $cd_archive: expected $cd_sha256 got $actual_sha256" >&2
+                    exit 1
+                fi
+                cd_extract="$staging/crossdesk-host-$crossdesk_arch_key"
+                mkdir -p "$cd_extract"
+                tar -xzf "$cd_archive" -C "$cd_extract"
+                cd_bin="$(find "$cd_extract" -type f -name "$cd_entry" -print -quit)"
+                test -n "$cd_bin"
+                /usr/bin/lipo "$cd_bin" -verify_arch "$build_arch"
+                cd_inputs+=("$cd_bin")
+            else
+                echo "Note: $crossdesk_manifest has no URL/SHA256 for $crossdesk_arch_key; skipping bundled opl-crossdesk-host" >&2
+                missing_cd_arch=1
             fi
-            mkdir -p "$staging/crossdesk-host"
-            tar -xzf "$cd_archive" -C "$staging/crossdesk-host"
-            cd_bin="$(find "$staging/crossdesk-host" -type f -name "$cd_entry" -print -quit)"
-            test -n "$cd_bin"
-            /usr/bin/lipo "$cd_bin" -verify_arch "$arch"
-            install -m 755 "$cd_bin" "$helpers/opl-crossdesk-host"
-        else
-            echo "Note: $crossdesk_manifest has no URL/SHA256 for $crossdesk_arch_key; skipping bundled opl-crossdesk-host" >&2
+        done
+        if [[ "$missing_cd_arch" -eq 0 && ${#cd_inputs[@]} -eq ${#build_archs[@]} ]]; then
+            if [[ ${#cd_inputs[@]} -eq 1 ]]; then
+                install -m 755 "${cd_inputs[0]}" "$helpers/opl-crossdesk-host"
+            else
+                /usr/bin/lipo -create "${cd_inputs[@]}" -output "$helpers/opl-crossdesk-host"
+                chmod 755 "$helpers/opl-crossdesk-host"
+            fi
+            verify_arches "$helpers/opl-crossdesk-host" "${build_archs[@]}"
         fi
     fi
 fi

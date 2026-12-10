@@ -1,6 +1,8 @@
 #if os(macOS)
 import AppKit
+import ApplicationServices
 import Combine
+import CoreGraphics
 import Foundation
 import BridgePanels
 
@@ -314,6 +316,14 @@ public final class MenuBarStore: ObservableObject {
             if let mode = cmd.arguments["mode"], mode == "auto" || mode == "manual" {
                 setApprovalMode(mode)
             }
+        case "configure_rustdesk":
+            let install = cmd.arguments["installIfMissing"] != "false"
+            let elevate = cmd.arguments["elevatePassword"] != "false"
+            configureDesktop(installIfMissing: install, elevatePassword: elevate)
+        case "prompt_screen_recording":
+            promptScreenRecordingPermission()
+        case "prompt_accessibility":
+            promptAccessibilityPermission()
         default:
             break
         }
@@ -374,6 +384,26 @@ public final class MenuBarStore: ObservableObject {
             )
         }
 
+        let mappedDesktop: LinkDesktopControlSummary? = status?.desktop.map { desk in
+            let cd = desk.crossdesk
+            let screenRecording = cd?.permissions?.screenRecording ?? CGPreflightScreenCaptureAccess()
+            let accessibility = cd?.permissions?.accessibility ?? AXIsProcessTrusted()
+            return LinkDesktopControlSummary(
+                crossdeskInstalled: cd?.installed ?? false,
+                crossdeskManaged: cd?.managed ?? false,
+                crossdeskRunning: cd?.running ?? false,
+                crossdeskConnected: cd?.connected ?? false,
+                crossdeskLegacyPreserved: cd?.legacyPreserved ?? false,
+                crossdeskDeviceId: cd?.deviceId,
+                crossdeskServerHost: cd?.serverHost,
+                screenRecordingGranted: screenRecording,
+                accessibilityGranted: accessibility,
+                rustdeskAvailable: desk.available,
+                rustdeskConfigured: desk.available && desk.configApplied == true,
+                rustdeskDeviceId: desk.deviceId
+            )
+        }
+
         let linkPayload = FleetLinkSlotPayload(
             remoteEnabled: optimisticRemoteEnabled ?? status?.remoteEnabled ?? false,
             relayStatus: status?.relay.status ?? (isStartingHost ? "connecting" : "stopped"),
@@ -395,7 +425,8 @@ public final class MenuBarStore: ObservableObject {
             oplAppRunningCount: runningCount,
             recentThreads: mappedThreads,
             onlineHarnesses: onlineHarnesses,
-            approvalMode: status?.config.effectiveApprovalMode ?? "auto"
+            approvalMode: status?.config.effectiveApprovalMode ?? "auto",
+            desktop: mappedDesktop
         )
 
         try? fleetBridgeBus.publishSlot(
@@ -520,6 +551,23 @@ public final class MenuBarStore: ObservableObject {
     public func configureDesktop(installIfMissing: Bool = true, elevatePassword: Bool = true) {
         mutate {
             try await self.client.configureDesktop(installIfMissing: installIfMissing, elevatePassword: elevatePassword)
+        }
+    }
+
+    public func promptScreenRecordingPermission() {
+        _ = CGRequestScreenCaptureAccess()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture")
+            ?? URL(string: "x-apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func promptAccessibilityPermission() {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
+            ?? URL(string: "x-apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
         }
     }
 

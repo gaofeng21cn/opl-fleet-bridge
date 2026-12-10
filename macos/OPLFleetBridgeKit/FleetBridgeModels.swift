@@ -1983,6 +1983,49 @@ public struct LinkWorkbenchThreadItem: Codable, Equatable, Identifiable, Sendabl
     }
 }
 
+public struct LinkDesktopControlSummary: Codable, Equatable, Sendable {
+    public var crossdeskInstalled: Bool
+    public var crossdeskManaged: Bool
+    public var crossdeskRunning: Bool
+    public var crossdeskConnected: Bool
+    public var crossdeskLegacyPreserved: Bool
+    public var crossdeskDeviceId: String?
+    public var crossdeskServerHost: String?
+    public var screenRecordingGranted: Bool?
+    public var accessibilityGranted: Bool?
+    public var rustdeskAvailable: Bool
+    public var rustdeskConfigured: Bool
+    public var rustdeskDeviceId: String?
+
+    public init(
+        crossdeskInstalled: Bool = false,
+        crossdeskManaged: Bool = false,
+        crossdeskRunning: Bool = false,
+        crossdeskConnected: Bool = false,
+        crossdeskLegacyPreserved: Bool = false,
+        crossdeskDeviceId: String? = nil,
+        crossdeskServerHost: String? = nil,
+        screenRecordingGranted: Bool? = nil,
+        accessibilityGranted: Bool? = nil,
+        rustdeskAvailable: Bool = false,
+        rustdeskConfigured: Bool = false,
+        rustdeskDeviceId: String? = nil
+    ) {
+        self.crossdeskInstalled = crossdeskInstalled
+        self.crossdeskManaged = crossdeskManaged
+        self.crossdeskRunning = crossdeskRunning
+        self.crossdeskConnected = crossdeskConnected
+        self.crossdeskLegacyPreserved = crossdeskLegacyPreserved
+        self.crossdeskDeviceId = crossdeskDeviceId
+        self.crossdeskServerHost = crossdeskServerHost
+        self.screenRecordingGranted = screenRecordingGranted
+        self.accessibilityGranted = accessibilityGranted
+        self.rustdeskAvailable = rustdeskAvailable
+        self.rustdeskConfigured = rustdeskConfigured
+        self.rustdeskDeviceId = rustdeskDeviceId
+    }
+}
+
 public struct FleetLinkSlotPayload: Codable, Equatable, Sendable {
     public var remoteEnabled: Bool
     public var relayStatus: String
@@ -2005,6 +2048,7 @@ public struct FleetLinkSlotPayload: Codable, Equatable, Sendable {
     public var recentThreads: [LinkWorkbenchThreadItem]
     public var onlineHarnesses: Int
     public var approvalMode: String
+    public var desktop: LinkDesktopControlSummary?
 
     public init(
         remoteEnabled: Bool,
@@ -2027,7 +2071,8 @@ public struct FleetLinkSlotPayload: Codable, Equatable, Sendable {
         oplAppRunningCount: Int = 0,
         recentThreads: [LinkWorkbenchThreadItem] = [],
         onlineHarnesses: Int = 0,
-        approvalMode: String = "auto"
+        approvalMode: String = "auto",
+        desktop: LinkDesktopControlSummary? = nil
     ) {
         self.remoteEnabled = remoteEnabled
         self.relayStatus = relayStatus
@@ -2050,6 +2095,7 @@ public struct FleetLinkSlotPayload: Codable, Equatable, Sendable {
         self.recentThreads = recentThreads
         self.onlineHarnesses = onlineHarnesses
         self.approvalMode = approvalMode == "manual" ? "manual" : "auto"
+        self.desktop = desktop
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -2057,7 +2103,7 @@ public struct FleetLinkSlotPayload: Codable, Equatable, Sendable {
         case accountSignedIn, accountEmail, oplCliAvailable, pending2FA, isMutating, lastError
         case connectedDevices, pairedDevices, activePairing, devices, harnesses
         case oplAppConnected, oplAppWindowVisible, oplAppRunningCount, recentThreads, onlineHarnesses
-        case approvalMode
+        case approvalMode, desktop
     }
 
     public init(from decoder: Decoder) throws {
@@ -2084,6 +2130,7 @@ public struct FleetLinkSlotPayload: Codable, Equatable, Sendable {
         self.onlineHarnesses = try c.decodeIfPresent(Int.self, forKey: .onlineHarnesses) ?? 0
         let decodedApproval = try c.decodeIfPresent(String.self, forKey: .approvalMode) ?? "auto"
         self.approvalMode = decodedApproval == "manual" ? "manual" : "auto"
+        self.desktop = try c.decodeIfPresent(LinkDesktopControlSummary.self, forKey: .desktop)
     }
 }
 

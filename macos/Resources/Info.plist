@@ -28,7 +28,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.19</string>
+	<string>1.0.20</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -44,7 +44,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>1001900</string>
+	<string>1002000</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>
@@ -63,6 +63,8 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>连接局域网的 OPL Link 设备和 Fleet Cockpit。</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>用于在您授权后通过 OPL Desk / CrossDesk 共享本机屏幕画面。</string>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUFeedURL</key>

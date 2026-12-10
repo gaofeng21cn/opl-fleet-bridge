@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import ServiceManagement
 import Darwin
 import BridgePanels
@@ -18,6 +19,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var autoApproveEnabled = true
     @Published private(set) var mcpPolicy = "unattended"
     @Published private(set) var axTrusted = false
+    @Published private(set) var screenRecordingGranted = CGPreflightScreenCaptureAccess()
     @Published private(set) var fdaGranted = FleetBridgeRuntime.hasFullDiskAccess()
     @Published private(set) var approvedCount = 0
     @Published private(set) var launchAtLogin = false
@@ -615,7 +617,9 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         switch command.action {
         case "launch_agent_app": enablePlugin(.pulseFuel, tab: .fuel); return
         case "launch_link_app": enablePlugin(.fleetLink, tab: .link); return
-        case "toggle_launch_at_login", "open_flow_dashboard":
+        case "toggle_launch_at_login", "open_flow_dashboard",
+             "prompt_screen_recording", "open_screen_recording_settings",
+             "prompt_accessibility", "open_accessibility_settings":
             handleHostAction(command)
             return
         default: break
@@ -688,6 +692,13 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
             _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
             openSettings("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
+            refreshHostSettings()
+        case "prompt_screen_recording", "open_screen_recording_settings":
+            if popover.isShown { popover.performClose(nil) }
+            _ = CGRequestScreenCaptureAccess()
+            if !openSettings("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture") {
+                openSettings("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            }
             refreshHostSettings()
         case "provision_mcp":
             provisionMcp(policy: command.arguments["policy"] ?? command.arguments["approval_policy"] ?? mcpPolicy)
@@ -763,12 +774,14 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         let enabled = policy["auto_approve_ui"] as? Bool ?? summary?.isEnabled ?? true
         let approvalPolicy = policy["approval_policy"] as? String ?? summary?.approvalPolicy ?? "unattended"
         let trusted = AXIsProcessTrusted() || summary?.accessibilityTrusted == true
+        let screenRecording = CGPreflightScreenCaptureAccess()
         let fda = FleetBridgeRuntime.hasFullDiskAccess()
         let count = summary?.approvedCount ?? 0
         let login = SMAppService.mainApp.status == .enabled
         if autoApproveEnabled != enabled { autoApproveEnabled = enabled }
         if mcpPolicy != approvalPolicy { mcpPolicy = approvalPolicy }
         if axTrusted != trusted { axTrusted = trusted }
+        if screenRecordingGranted != screenRecording { screenRecordingGranted = screenRecording }
         if fdaGranted != fda { fdaGranted = fda }
         if observedFdaGranted == false, fda, !hasLegacyHost,
            state.enabledPlugins.contains(.fleetHost), daemonIsAlive(), activeJobCount() == 0 {
@@ -877,8 +890,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         NSPasteboard.general.setString(value, forType: .string)
     }
 
-    private func openSettings(_ address: String) {
-        if let url = URL(string: address) { NSWorkspace.shared.open(url) }
+    @discardableResult
+    private func openSettings(_ address: String) -> Bool {
+        guard let url = URL(string: address) else { return false }
+        return NSWorkspace.shared.open(url)
     }
 
     private func toggleLaunchAtLogin() {
@@ -1039,6 +1054,8 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         menu.addItem(.separator())
         addHostMenuItem(fdaGranted ? "完全磁盘访问：已授权" : "⚠ 授予完全磁盘访问权限…", "open_fda_settings",
                         checked: fdaGranted, enabled: hostEnabled, to: menu)
+        addHostMenuItem(screenRecordingGranted ? "屏幕录制（远程桌面）：已授权" : "⚠ 授予屏幕录制权限（远程桌面）…",
+                        "prompt_screen_recording", checked: screenRecordingGranted, enabled: true, to: menu)
         addHostMenuItem("无人值守全自动放行（AX）", "set_auto_approve",
                         arguments: ["enabled": String(!autoApproveEnabled)], checked: autoApproveEnabled,
                         enabled: hostEnabled, to: menu)
@@ -1182,6 +1199,9 @@ struct BridgeView: View {
                     Button(app.fdaGranted ? "✓ 完全磁盘访问：已授权" : "⚠ 授予完全磁盘访问权限…") {
                         app.hostAction("open_fda_settings")
                     }
+                }
+                Button(app.screenRecordingGranted ? "✓ 屏幕录制（远程桌面）：已授权" : "⚠ 授予屏幕录制权限（远程桌面）…") {
+                    app.hostAction("prompt_screen_recording")
                 }
                 Toggle("开机自动启动", isOn: Binding(get: { app.launchAtLogin }, set: { _ in
                     app.hostAction("toggle_launch_at_login")

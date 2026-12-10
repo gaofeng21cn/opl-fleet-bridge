@@ -360,6 +360,9 @@ struct MenuBarPanelView: View {
 
     private var desktopSection: some View {
         let desktop = store.status?.desktop
+        let crossdesk = desktop?.crossdesk
+        let needsScreenRec = crossdesk?.installed == true && crossdesk?.permissions?.screenRecording == false
+        let needsAccessibility = crossdesk?.installed == true && crossdesk?.permissions?.accessibility == false
         let isReady = (desktop?.available == true) && (desktop?.configApplied == true)
         let passwordReady = desktop?.passwordApplied == true
         let subtitle: String = if store.status == nil {
@@ -389,24 +392,60 @@ struct MenuBarPanelView: View {
             "一键配置"
         }
 
-        return HStack(spacing: 8) {
-            Image(systemName: "desktopcomputer")
-                .foregroundStyle(isReady && passwordReady ? MacLinkTheme.accent : (isReady ? .orange : .secondary))
-            VStack(alignment: .leading, spacing: 2) {
-                Text("RustDesk 远程桌面")
-                    .font(.subheadline.weight(.semibold))
-                Text(subtitle.isEmpty ? "自动托管服务已就绪" : subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+        return VStack(alignment: .leading, spacing: 8) {
+            if let crossdesk, crossdesk.installed {
+                HStack(spacing: 8) {
+                    Image(systemName: "macwindow.on.rectangle")
+                        .foregroundStyle(needsScreenRec || needsAccessibility ? .orange : (crossdesk.connected == true ? MacLinkTheme.accent : .secondary))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("CrossDesk 远程桌面")
+                            .font(.subheadline.weight(.semibold))
+                        Text([
+                            crossdesk.deviceId.map { "ID \($0)" },
+                            crossdesk.serverHost,
+                            needsScreenRec ? "缺屏幕录制" : (needsAccessibility ? "缺辅助功能" : (crossdesk.connected == true ? "已在线" : "连接中")),
+                        ].compactMap { $0 }.joined(separator: " · "))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    if needsScreenRec {
+                        Button("授权录屏") {
+                            store.promptScreenRecordingPermission()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+                    } else if needsAccessibility {
+                        Button("授权控制") {
+                            store.promptAccessibilityPermission()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
             }
-            Spacer()
-            Button(buttonTitle) {
-                store.configureDesktop(installIfMissing: true, elevatePassword: !isReady || !passwordReady)
+
+            HStack(spacing: 8) {
+                Image(systemName: "desktopcomputer")
+                    .foregroundStyle(isReady && passwordReady ? MacLinkTheme.accent : (isReady ? .orange : .secondary))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("RustDesk 远程桌面")
+                        .font(.subheadline.weight(.semibold))
+                    Text(subtitle.isEmpty ? "自动托管服务已就绪" : subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Button(buttonTitle) {
+                    store.configureDesktop(installIfMissing: true, elevatePassword: !isReady || !passwordReady)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.isMutating || store.status == nil)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(store.isMutating || store.status == nil)
         }
         .padding(OPLMenuBarStyle.sectionPadding)
     }

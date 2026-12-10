@@ -350,3 +350,69 @@ test("requestDeskServiceGrant and syncDesktopToDesk exchange Ed25519 grant and s
   assert.equal(failed.synced, false);
   assert.equal(failed.status, 500);
 });
+
+test("CrossDeskSidecarManager adopts active Windows SYSTEM unattended service across WSL2 without spawning a child", async t => {
+  const dir = await temporary(t);
+  const dataDir = join(dir, "data");
+  await mkdir(dataDir, { mode: 0o700 });
+  const programDataDir = join(dir, "ProgramData");
+  const unattendedHostDir = join(programDataDir, "CrossDeskUnattended", "host");
+  await mkdir(unattendedHostDir, { recursive: true });
+  await writeFile(
+    join(unattendedHostDir, "status.json"),
+    JSON.stringify({
+      ok: true,
+      running: true,
+      connected: true,
+      unattendedService: true,
+      deviceId: "772590003",
+      serverHost: "desk.medopl.com",
+      serverPort: 443,
+      selfHosted: true,
+      hasPassword: true,
+      passwordApplied: true,
+      pid: 4242,
+      permissions: { screenRecording: true, accessibility: true },
+      updatedAt: new Date().toISOString(),
+    }),
+    "utf8",
+  );
+
+  const { binPath, argsFile } = await createFakeSidecarBinary(dir, "999999999");
+  const manager = new CrossDeskSidecarManager({
+    dataDir,
+    mode: "auto",
+    platform: "linux",
+    env: {
+      WSL_DISTRO_NAME: "OPL-Linux",
+      OPL_WINDOWS_PROGRAMDATA: programDataDir,
+    },
+    binaryOverride: binPath,
+    legacyBinaryOverride: null,
+  });
+  t.after(async () => { await manager.stop(); });
+
+  const started = await manager.start();
+  assert.equal(started.managed, true);
+  assert.equal(started.unattendedService, true);
+  assert.equal(started.running, true);
+  assert.equal(started.connected, true);
+  assert.equal(started.legacyPreserved, false);
+  assert.equal(started.deviceId, "772590003");
+  assert.equal(started.serverHost, "desk.medopl.com");
+  await assert.rejects(() => stat(argsFile), "Must not spawn duplicate child when Windows service is running");
+
+  const deskInfo = await readCrossDeskStatus({
+    dataDir,
+    platform: "linux",
+    env: {
+      WSL_DISTRO_NAME: "OPL-Linux",
+      OPL_WINDOWS_PROGRAMDATA: programDataDir,
+    },
+    binaryOverride: null,
+    sidecarBinaryOverride: binPath,
+  });
+  assert.equal(deskInfo.unattendedService, true);
+  assert.equal(deskInfo.connected, true);
+  assert.equal(deskInfo.deviceId, "772590003");
+});

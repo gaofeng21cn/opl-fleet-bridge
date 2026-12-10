@@ -220,6 +220,56 @@ public struct MenuBarHarnessRow: Equatable, Identifiable, Sendable {
     public let statusLabel: String
 }
 
+public struct HostCrossDeskPermissions: Codable, Equatable, Sendable {
+    public let screenRecording: Bool?
+    public let accessibility: Bool?
+
+    public init(screenRecording: Bool? = nil, accessibility: Bool? = nil) {
+        self.screenRecording = screenRecording
+        self.accessibility = accessibility
+    }
+}
+
+public struct HostCrossDeskSummary: Codable, Equatable, Sendable {
+    public let installed: Bool
+    public let selfHosted: Bool
+    public let managed: Bool?
+    public let running: Bool?
+    public let connected: Bool?
+    public let legacyPreserved: Bool?
+    public let hasManagedPassword: Bool?
+    public let permissions: HostCrossDeskPermissions?
+    public let serverHost: String?
+    public let serverPort: Int?
+    public let deviceId: String?
+
+    public init(
+        installed: Bool = false,
+        selfHosted: Bool = false,
+        managed: Bool? = nil,
+        running: Bool? = nil,
+        connected: Bool? = nil,
+        legacyPreserved: Bool? = nil,
+        hasManagedPassword: Bool? = nil,
+        permissions: HostCrossDeskPermissions? = nil,
+        serverHost: String? = nil,
+        serverPort: Int? = nil,
+        deviceId: String? = nil
+    ) {
+        self.installed = installed
+        self.selfHosted = selfHosted
+        self.managed = managed
+        self.running = running
+        self.connected = connected
+        self.legacyPreserved = legacyPreserved
+        self.hasManagedPassword = hasManagedPassword
+        self.permissions = permissions
+        self.serverHost = serverHost
+        self.serverPort = serverPort
+        self.deviceId = deviceId
+    }
+}
+
 public struct HostDesktopSummary: Codable, Equatable, Sendable {
     public let available: Bool
     public let deviceId: String?
@@ -230,6 +280,7 @@ public struct HostDesktopSummary: Codable, Equatable, Sendable {
     public let autoConfigured: Bool?
     public let deskUrl: String?
     public let reason: String?
+    public let crossdesk: HostCrossDeskSummary?
 
     public init(
         available: Bool,
@@ -240,7 +291,8 @@ public struct HostDesktopSummary: Codable, Equatable, Sendable {
         passwordApplied: Bool? = nil,
         autoConfigured: Bool? = nil,
         deskUrl: String? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        crossdesk: HostCrossDeskSummary? = nil
     ) {
         self.available = available
         self.deviceId = deviceId
@@ -251,6 +303,7 @@ public struct HostDesktopSummary: Codable, Equatable, Sendable {
         self.autoConfigured = autoConfigured
         self.deskUrl = deskUrl
         self.reason = reason
+        self.crossdesk = crossdesk
     }
 }
 

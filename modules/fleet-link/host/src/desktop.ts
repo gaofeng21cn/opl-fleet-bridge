@@ -15,6 +15,7 @@ import {
   findCrossDeskBinary,
   isValidCrossDeskPassword,
   isWsl,
+  readActiveWindowsServiceStatus,
   readCrossDeskIni,
   readCrossDeskSidecarStatusFile,
   resolveCrossDeskConfigPath,
@@ -79,6 +80,7 @@ export interface CrossDeskStatus {
   running?: boolean;
   connected?: boolean;
   legacyPreserved?: boolean;
+  unattendedService?: boolean;
   hasManagedPassword?: boolean;
   password?: string;
   permissions?: CrossDeskPermissions;
@@ -759,7 +761,7 @@ export async function readCrossDeskStatus({
   binaryOverride?: string | null;
   sidecarBinaryOverride?: string | null;
 } = {}): Promise<CrossDeskStatus> {
-  const [configPath, binary, bundledBinary, stored, diskSidecar] = await Promise.all([
+  const [configPath, binary, bundledBinary, stored, rawDiskSidecar, winService] = await Promise.all([
     resolveCrossDeskConfigPath({ platform, env, home }),
     binaryOverride !== undefined ? Promise.resolve(cleanString(binaryOverride)) : findCrossDeskBinary({ env, platform }),
     sidecarBinaryOverride !== undefined
@@ -769,7 +771,9 @@ export async function readCrossDeskStatus({
     !sidecarStatus && dataDir
       ? readCrossDeskSidecarStatusFile(resolveCrossDeskSidecarDir(dataDir))
       : Promise.resolve(undefined),
+    !sidecarStatus ? readActiveWindowsServiceStatus({ platform, env }) : Promise.resolve(undefined),
   ]);
+  const diskSidecar = rawDiskSidecar ?? winService?.status;
   const [ini, legacy] = await Promise.all([
     readCrossDeskIni(configPath),
     detectLegacyCrossDesk({ env, platform, home, binaryOverride }),
@@ -779,7 +783,7 @@ export async function readCrossDeskStatus({
     : isValidCrossDeskPassword(stored?.crossdeskPassword)
       ? stored!.crossdeskPassword
       : undefined;
-  const hasManagedPassword = Boolean(sidecarStatus?.hasManagedPassword || storedPassword);
+  const hasManagedPassword = Boolean(sidecarStatus?.hasManagedPassword || diskSidecar?.hasPassword || storedPassword);
   const storedDeviceId = normalizeDeviceId(stored?.crossdeskDeviceId);
 
   const sidecarActive = Boolean(
@@ -790,11 +794,13 @@ export async function readCrossDeskStatus({
   if (sidecarActive) {
     const running = sidecarStatus ? sidecarStatus.running : Boolean(diskSidecar?.running);
     const connected = sidecarStatus ? sidecarStatus.connected : Boolean(diskSidecar?.running && diskSidecar?.connected);
+    const unattendedService = Boolean(sidecarStatus?.unattendedService || diskSidecar?.unattendedService);
     const deviceId = normalizeDeviceId(sidecarStatus?.deviceId ?? diskSidecar?.deviceId) ?? storedDeviceId;
     const serverHost = sidecarStatus?.serverHost ?? diskSidecar?.serverHost ?? DEFAULT_CROSSDESK_HOST;
     const serverPort = sidecarStatus?.serverPort ?? diskSidecar?.serverPort ?? DEFAULT_CROSSDESK_PORT;
     const permissions = sidecarStatus?.permissions ?? diskSidecar?.permissions;
     const sidecarConfigPath = sidecarStatus?.configPath
+      ?? (winService ? join(winService.dir, "config.ini") : undefined)
       ?? (dataDir ? join(resolveCrossDeskSidecarDir(dataDir), "config.ini") : undefined);
     return {
       installed: true,
@@ -803,6 +809,7 @@ export async function readCrossDeskStatus({
       running,
       connected,
       legacyPreserved: false,
+      ...(unattendedService ? { unattendedService: true } : {}),
       hasManagedPassword,
       ...(includeSecret && storedPassword ? { password: storedPassword } : {}),
       ...(permissions ? { permissions } : {}),
