@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import type { LinkHandler, LinkRequest, LinkResponse, PeerContext } from "./loopback.js";
 import { parsePushRegistration, pushPlaintext, PushRegistrations, sealPushDelivery, type PushDelivery } from "./push.js";
-import { autoConfigureRustDesk, DEFAULT_DESK_ORIGIN, readDesktopInfo } from "./desktop.js";
+import { autoConfigureRustDesk, DEFAULT_DESK_ORIGIN, readDesktopInfo, type CrossDeskSidecarStatus } from "./desktop.js";
 import { LINK_METHODS, MUTATIONS, type LinkMethod, type MultiHarnessRouter, ownerEventThreadId, validatePayload } from "./router.js";
 import { errorCode, privateDirectory, readPrivateJson, sha256, stableJson, writePrivateJson } from "./runtime.js";
 import { LinkUploads, type UploadScope } from "./uploads.js";
@@ -133,12 +133,15 @@ export async function createLinkCompanion({
   direct, internet, hostName = hostname(), platform = process.platform,
   enableDesktopBridge = true, allowDirectEndpoint = false, assertDirectChannel,
   deskOrigin = DEFAULT_DESK_ORIGIN, fetchImplementation = fetch,
+  getCrossDeskSidecarStatus, getCrossDeskPassword,
 }: {
   hostCore: MultiHarnessRouter; dataDir: string; now?: () => number; heartbeatMs?: number; ephemeralIdleMs?: number;
   direct?: DirectChannelOptions; internet?: LinkInternet; hostName?: string; platform?: string;
   enableDesktopBridge?: boolean; allowDirectEndpoint?: boolean;
   assertDirectChannel?: (req: LinkRequest) => void;
   deskOrigin?: string; fetchImplementation?: typeof fetch;
+  getCrossDeskSidecarStatus?: () => Promise<CrossDeskSidecarStatus | undefined>;
+  getCrossDeskPassword?: () => string | undefined;
 }) {
   await privateDirectory(dataDir);
   const state = await readDeviceState(dataDir);
@@ -474,11 +477,14 @@ export async function createLinkCompanion({
       if (!enableDesktopBridge) {
         throw new LinkError("link_desktop_bridge_unavailable", "Desktop bridge is unavailable on this host", 403);
       }
+      const sidecarStatus = await getCrossDeskSidecarStatus?.();
       return readDesktopInfo({
         dataDir,
         includeSecret: payload.includeSecret === true,
         hostName: host.name,
         linkHostId: remoteHost?.id ?? host.id,
+        sidecarStatus,
+        sidecarPassword: getCrossDeskPassword?.(),
       });
     }
     if (method === "configureDesktop") {
@@ -493,11 +499,14 @@ export async function createLinkCompanion({
         fetchImplementation,
       });
       if (!deviceActive(device)) throw unauthenticated();
+      const sidecarStatus = await getCrossDeskSidecarStatus?.();
       const info = await readDesktopInfo({
         dataDir,
         includeSecret: true,
         hostName: host.name,
         linkHostId: remoteHost?.id ?? host.id,
+        sidecarStatus,
+        sidecarPassword: getCrossDeskPassword?.(),
       });
       return { ...configured, info };
     }

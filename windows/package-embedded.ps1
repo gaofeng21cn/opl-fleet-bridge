@@ -2,7 +2,8 @@ param(
     [ValidateSet("Release", "Debug")]
     [string]$Configuration = "Release",
     [string]$OutputDir = "",
-    [switch]$FrameworkDependent
+    [switch]$FrameworkDependent,
+    [string]$CrossDeskHostBinary = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -101,6 +102,38 @@ try {
     New-Item -ItemType Directory -Force -Path $StageFleetHost | Out-Null
     Copy-Item (Join-Path $SrcFleetHost "package.json") (Join-Path $StageFleetHost "package.json")
     Copy-Item -Recurse (Join-Path $SrcFleetHost "src") (Join-Path $StageFleetHost "src")
+
+    # Stage bundled headless opl-crossdesk-host helper when configured
+    $ResolvedCrossDeskHost = if ($CrossDeskHostBinary) { $CrossDeskHostBinary } else { $env:OPL_BRIDGE_CROSSDESK_HOST_BINARY }
+    $StageCrossDeskDir = Join-Path $StageDir "helpers\crossdesk-host"
+    $CrossDeskManifestPath = Join-Path $RootDir "scripts\crossdesk-host-manifest.json"
+    if ($ResolvedCrossDeskHost -and (Test-Path $ResolvedCrossDeskHost)) {
+        New-Item -ItemType Directory -Force -Path $StageCrossDeskDir | Out-Null
+        Copy-Item $ResolvedCrossDeskHost (Join-Path $StageCrossDeskDir "opl-crossdesk-host.exe")
+        $SiblingPlugin = Join-Path (Split-Path -Parent $ResolvedCrossDeskHost) "wgc_plugin.dll"
+        if (Test-Path $SiblingPlugin) {
+            Copy-Item $SiblingPlugin (Join-Path $StageCrossDeskDir "wgc_plugin.dll")
+        }
+    } elseif (($env:OPL_BRIDGE_SKIP_CROSSDESK_HOST -ne "1") -and (Test-Path $CrossDeskManifestPath)) {
+        $ManifestData = Get-Content $CrossDeskManifestPath -Raw | ConvertFrom-Json
+        $WinEntry = $ManifestData.platforms."windows-x64"
+        if ($WinEntry -and $WinEntry.url -and $WinEntry.sha256) {
+            $CdZip = Join-Path $DistDir "opl-crossdesk-host-windows-x64.zip"
+            Invoke-WebRequest -Uri ([string]$WinEntry.url) -OutFile $CdZip
+            $ActualHash = (Get-FileHash -Algorithm SHA256 $CdZip).Hash.ToLowerInvariant()
+            if ($ActualHash -ne ([string]$WinEntry.sha256).ToLowerInvariant()) {
+                throw "SHA-256 mismatch for ${CdZip}: expected $($WinEntry.sha256) got $ActualHash"
+            }
+            $CdExtract = Join-Path $DistDir ".extract-crossdesk-host"
+            if (Test-Path $CdExtract) { Remove-Item -Recurse -Force $CdExtract }
+            Expand-Archive -Path $CdZip -DestinationPath $CdExtract -Force
+            New-Item -ItemType Directory -Force -Path $StageCrossDeskDir | Out-Null
+            Get-ChildItem $CdExtract -Recurse -File | Where-Object { $_.Name -in @("opl-crossdesk-host.exe", "wgc_plugin.dll") } | ForEach-Object {
+                Copy-Item $_.FullName (Join-Path $StageCrossDeskDir $_.Name)
+            }
+            Remove-Item -Recurse -Force $CdExtract -ErrorAction SilentlyContinue
+        }
+    }
 
     # 4. Pack Windows Embedded ZIP and manifest.json
     $ArchiveName = "OPL-Fleet-Bridge-Windows-Embedded.zip"

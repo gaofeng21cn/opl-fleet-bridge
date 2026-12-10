@@ -120,9 +120,50 @@ function readEnrollment(raw: unknown, origin: string, identity: RemoteIdentity) 
       ...tokens } };
 }
 
+export async function requestDeskServiceGrant({
+  accessToken,
+  cloudOrigin = "https://cloud.medopl.com",
+  fetchImplementation = fetch,
+}: {
+  accessToken: string;
+  cloudOrigin?: string;
+  fetchImplementation?: typeof fetch;
+}): Promise<{ grantToken: string; origin?: string } | undefined> {
+  if (!bearer(accessToken)) return undefined;
+  const url = new URL("/api/v2/client/service-grant", cloudOrigin).href;
+  try {
+    const response = await fetchImplementation(url, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        authorization: "Bearer " + accessToken,
+      },
+      body: JSON.stringify({ service: "opl_desk", scope: "device:sync" }),
+    });
+    if (response.redirected || (response.status >= 300 && response.status < 400) || (response.url && response.url !== url)) {
+      await response.body?.cancel().catch(() => {});
+      return undefined;
+    }
+    const data = fields(await response.json().catch(() => undefined));
+    if (!response.ok || data.service !== "opl_desk" || data.enabled !== true || !bearer(data.grant_token)) {
+      return undefined;
+    }
+    const grantedOrigin = string(data.origin).trim();
+    return {
+      grantToken: data.grant_token,
+      ...(grantedOrigin ? { origin: grantedOrigin } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export async function loginGatewayForHost(options: {
   email?: string; password?: string; tempToken?: string; totpCode?: string; identity: RemoteIdentity;
-  relayOrigin?: string; fetchImplementation?: typeof fetch;
+  relayOrigin?: string; fetchImplementation?: typeof fetch; includeDeskGrant?: boolean;
 }) {
   const origin = relayOrigin(options.relayOrigin ?? LINK_SERVICE_ORIGIN);
   const transport = options.fetchImplementation ?? fetch;
@@ -190,7 +231,19 @@ export async function loginGatewayForHost(options: {
     const { record } = readEnrollment({ ...enrollment.data, schema: "opl_link_remote_credentials.v1", role: "host",
       deviceId: options.identity.deviceId, identityKey: options.identity.publicKey }, origin, options.identity);
     if (record.accessTokenExpiresAt <= Date.now()) throw invalidAuth();
-    return { status: "signed_in" as const, email: accountEmail, credentials: record };
+    const deskGrant = options.includeDeskGrant
+      ? await requestDeskServiceGrant({
+          accessToken,
+          cloudOrigin: new URL(cloud).origin,
+          fetchImplementation: transport,
+        }).catch(() => undefined)
+      : undefined;
+    return {
+      status: "signed_in" as const,
+      email: accountEmail,
+      credentials: record,
+      ...(deskGrant ? { deskGrantToken: deskGrant.grantToken, ...(deskGrant.origin ? { deskGrantOrigin: deskGrant.origin } : {}) } : {}),
+    };
   } catch { throw invalidAuth(); }
 }
 
