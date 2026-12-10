@@ -7,9 +7,16 @@ identity="${OPL_CODESIGN_IDENTITY:-Developer ID Application: FENG GAO (SVVC4TA78
 version="$(/usr/bin/plutil -extract version raw product-version.json)"
 # Leave room for rebuilds of the same marketing version.
 build="$(awk -F. '{ print $1 * 1000000 + $2 * 10000 + $3 * 100 }' <<< "$version")"
+codesign_keychain_args=()
+if [[ -n "${OPL_CODESIGN_KEYCHAIN:-}" ]]; then
+    codesign_keychain_args=(--keychain "$OPL_CODESIGN_KEYCHAIN")
+fi
 notary_args=()
 if [[ -n "${OPL_NOTARY_PROFILE:-}" ]]; then
     notary_args=(--keychain-profile "$OPL_NOTARY_PROFILE")
+    if [[ -n "${OPL_NOTARY_KEYCHAIN:-}" ]]; then
+        notary_args+=(--keychain "$OPL_NOTARY_KEYCHAIN")
+    fi
 elif [[ -n "${OPL_NOTARY_KEY:-}" && -n "${OPL_NOTARY_KEY_ID:-}" && -n "${OPL_NOTARY_ISSUER:-}" ]]; then
     notary_args=(--key "$OPL_NOTARY_KEY" --key-id "$OPL_NOTARY_KEY_ID" --issuer "$OPL_NOTARY_ISSUER")
 fi
@@ -28,13 +35,30 @@ mkdir -p "$dist"
 staging="$(mktemp -d "$dist/.staging.XXXXXX")"
 trap 'python3 -c '\''import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)'\'' "$staging"' EXIT
 
-/usr/bin/swift build --build-system native -c release
-products="$(/usr/bin/swift build --build-system native -c release --show-bin-path)"
+swift_build_args=(-c release)
+if /usr/bin/swift build --help 2>&1 | grep -q -- '--build-system'; then
+    swift_build_args=(--build-system native -c release)
+fi
+/usr/bin/swift build "${swift_build_args[@]}"
+products="$(/usr/bin/swift build "${swift_build_args[@]}" --show-bin-path)"
 sparkle="$(find "$root/.build/artifacts" -path '*/macos-arm64_x86_64/Sparkle.framework' -print -quit)"
 test -d "$sparkle"
 sparkle_tools="$root/.build/artifacts/sparkle/Sparkle/bin"
 sparkle_signer="${OPL_SPARKLE_SIGN_UPDATE:-$sparkle_tools/sign_update}"
 sparkle_account="${OPL_BRIDGE_SPARKLE_ACCOUNT:-opl-fleet-bridge}"
+sparkle_key_file=""
+if [[ -n "${OPL_SPARKLE_KEY_FILE:-}" ]]; then
+    test -f "$OPL_SPARKLE_KEY_FILE"
+    sparkle_key_file="$OPL_SPARKLE_KEY_FILE"
+elif [[ -n "${SPARKLE_ED25519_PRIVATE_KEY:-}" ]]; then
+    sparkle_key_file="$staging/sparkle.ed25519"
+    (umask 077 && printf '%s\n' "$SPARKLE_ED25519_PRIVATE_KEY" > "$sparkle_key_file")
+fi
+if [[ -n "$sparkle_key_file" ]]; then
+    sparkle_auth_args=(--ed-key-file "$sparkle_key_file")
+else
+    sparkle_auth_args=(--account "$sparkle_account")
+fi
 
 npm ci --prefix "$link"
 npm run build --prefix "$link"
@@ -45,7 +69,7 @@ contents="$app/Contents"
 resources="$contents/Resources"
 helpers="$contents/Helpers"
 gateway="$helpers/OPL Gateway Companion.app"
-sign() { /usr/bin/codesign --force --timestamp --options runtime --sign "$identity" "$@"; }
+sign() { /usr/bin/codesign --force --timestamp --options runtime ${codesign_keychain_args[@]+"${codesign_keychain_args[@]}"} --sign "$identity" "$@"; }
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$helpers" "$resources/link-host" "$resources/companion" \
     "$gateway/Contents/MacOS" "$gateway/Contents/Resources"
 install_icon() {
@@ -242,7 +266,7 @@ mkdir "$stage_dmg"
 /usr/bin/ditto "$app" "$stage_dmg/OPL Fleet Bridge.app"
 ln -s /Applications "$stage_dmg/Applications"
 hdiutil create -quiet -format UDZO -volname "OPL Fleet Bridge" -srcfolder "$stage_dmg" "$staging/OPL-Fleet-Bridge.dmg"
-/usr/bin/codesign --force --timestamp --sign "$identity" "$staging/OPL-Fleet-Bridge.dmg"
+/usr/bin/codesign --force --timestamp ${codesign_keychain_args[@]+"${codesign_keychain_args[@]}"} --sign "$identity" "$staging/OPL-Fleet-Bridge.dmg"
 /usr/bin/codesign --verify --strict "$staging/OPL-Fleet-Bridge.dmg"
 if [[ ${#notary_args[@]} -gt 0 ]]; then
     notarize "$staging/OPL-Fleet-Bridge.dmg" "$staging/OPL-Fleet-Bridge.dmg"
@@ -250,16 +274,37 @@ if [[ ${#notary_args[@]} -gt 0 ]]; then
 fi
 zip="OPL-Fleet-Bridge-v$version.zip"
 mv "$staging/bridge.zip" "$staging/$zip"
-if "$sparkle_signer" --account "$sparkle_account" -p "$staging/$zip" > "$staging/$zip.signature"; then
+if "$sparkle_signer" "${sparkle_auth_args[@]}" -p "$staging/$zip" > "$staging/$zip.signature"; then
     mv "$staging/$zip.signature" "$staging/zip.signature"
 fi
 
 if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
     expected_key="$(/usr/bin/plutil -extract SUPublicEDKey raw "$contents/Info.plist")"
-    actual_key="$("$sparkle_tools/generate_keys" --account "$sparkle_account" -p)"
-    if [[ "$actual_key" != "$expected_key" ]]; then
-        echo "Sparkle Keychain account $sparkle_account does not match SUPublicEDKey." >&2
-        exit 1
+    if [[ -n "$sparkle_key_file" ]]; then
+        probe_file="$staging/sparkle-probe.bin"
+        printf 'opl-fleet-bridge-sparkle-probe' > "$probe_file"
+        probe_sig="$("$sparkle_signer" "${sparkle_auth_args[@]}" -p "$probe_file")"
+        node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const [probePath, expectedB64, sigB64] = process.argv.slice(1);
+            const rawPub = Buffer.from(expectedB64.trim(), "base64");
+            if (rawPub.length !== 32) {
+                console.error("Invalid SUPublicEDKey byte length:", rawPub.length);
+                process.exit(1);
+            }
+            const spki = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), rawPub]);
+            if (!crypto.verify(null, fs.readFileSync(probePath), { key: spki, format: "der", type: "spki" }, Buffer.from(sigB64.trim(), "base64"))) {
+                console.error("Sparkle private key file does not match SUPublicEDKey.");
+                process.exit(1);
+            }
+        ' "$probe_file" "$expected_key" "$probe_sig"
+    else
+        actual_key="$("$sparkle_tools/generate_keys" --account "$sparkle_account" -p)"
+        if [[ "$actual_key" != "$expected_key" ]]; then
+            echo "Sparkle Keychain account $sparkle_account does not match SUPublicEDKey." >&2
+            exit 1
+        fi
     fi
     bash "$root/scripts/generate-release-notes.sh" "v$version" "$staging/release-notes.md" "$staging/sparkle-release-notes.md" "$staging/release-notes-receipt.json"
     feed_dir="$staging/feed"
@@ -267,11 +312,11 @@ if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
     ln "$staging/OPL-Fleet-Bridge.dmg" "$feed_dir/OPL-Fleet-Bridge.dmg"
     cp "$staging/sparkle-release-notes.md" "$feed_dir/OPL-Fleet-Bridge.md"
     releases="https://github.com/gaofeng21cn/opl-fleet-bridge/releases"
-    "$sparkle_tools/generate_appcast" --account "$sparkle_account" --maximum-deltas 0 \
+    "$sparkle_tools/generate_appcast" "${sparkle_auth_args[@]}" --maximum-deltas 0 \
         --download-url-prefix "$releases/download/v$version/" \
         --full-release-notes-url "$releases/tag/v$version" "$feed_dir"
-    "$sparkle_signer" --account "$sparkle_account" "$feed_dir/appcast.xml"
-    "$sparkle_signer" --account "$sparkle_account" --verify "$feed_dir/appcast.xml"
+    "$sparkle_signer" "${sparkle_auth_args[@]}" "$feed_dir/appcast.xml"
+    "$sparkle_signer" "${sparkle_auth_args[@]}" --verify "$feed_dir/appcast.xml"
     mv "$feed_dir/appcast.xml" "$staging/appcast.xml"
     (cd "$staging" && for asset in OPL-Fleet-Bridge.dmg "$zip" "$embedded_archive" "$embedded_manifest"; do
         shasum -a 256 "$asset" > "$asset.sha256"

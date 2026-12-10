@@ -1,28 +1,550 @@
-name: Release Verification & Windows Embedded Build
+name: Release Verification & Multi-Platform Build
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch'
-    && format('Windows Embedded Build {0}', inputs.tag || 'current')
-    || format('Release Verification & Windows Build {0}', github.event.release.tag_name) }}
+    && format('Release Build {0} (publish={1})', inputs.tag || github.ref_name, inputs.publish_release)
+    || (github.event_name == 'push'
+      && format('Release Build & Publish {0}', github.ref_name)
+      || format('Release Verification & Windows Build {0}', github.event.release.tag_name)) }}
 
 on:
+  push:
+    tags:
+      - 'v*'
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to build and upload Windows Embedded bundle for (e.g. v1.0.16); empty uses v<product-version.json>
+        description: Release tag or git ref to build (e.g. v1.0.19); empty uses current branch and v<product-version.json>
         required: false
         type: string
-      upload_assets:
-        description: Upload built Windows Embedded assets to the matching GitHub Release
+      publish_release:
+        description: Create or update the matching GitHub Release with all built assets
         required: false
-        default: true
+        default: false
+        type: boolean
+      windows_only:
+        description: Build only the Windows x64 Embedded payload instead of macOS + Windows
+        required: false
+        default: false
         type: boolean
 
 permissions:
   contents: read
 
+concurrency:
+  group: opl-fleet-bridge-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  preflight:
+    name: Preflight & Version Contract
+    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      ref: ${{ steps.resolve.outputs.ref }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      run_macos: ${{ steps.resolve.outputs.run_macos }}
+      run_windows: ${{ steps.resolve.outputs.run_windows }}
+      should_publish: ${{ steps.resolve.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Validate contract and resolve release outputs
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_WINDOWS_ONLY: ${{ inputs.windows_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/validate.mjs
+          version="$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync("product-version.json", "utf8")).version)')"
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            test "$(git cat-file -t "$GITHUB_REF_NAME")" = "tag"
+            git fetch origin main --quiet
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+            test "${GITHUB_REF_NAME#v}" = "$version"
+            target_ref="$GITHUB_REF_NAME"
+            release_tag="$GITHUB_REF_NAME"
+            run_macos="true"
+            run_windows="true"
+            should_publish="true"
+          else
+            target_ref="${INPUT_TAG:-$GITHUB_REF_NAME}"
+            if [[ "$INPUT_TAG" == v* ]]; then
+              test "${INPUT_TAG#v}" = "$version"
+              release_tag="$INPUT_TAG"
+            else
+              release_tag="v$version"
+            fi
+            if [[ "$INPUT_WINDOWS_ONLY" == "true" ]]; then
+              run_macos="false"
+            else
+              run_macos="true"
+            fi
+            run_windows="true"
+            should_publish="${INPUT_PUBLISH:-false}"
+          fi
+
+          {
+            echo "ref=$target_ref"
+            echo "release_tag=$release_tag"
+            echo "version=$version"
+            echo "run_macos=$run_macos"
+            echo "run_windows=$run_windows"
+            echo "should_publish=$should_publish"
+          } >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: Build, notarize & verify macOS release
+    needs: preflight
+    if: ${{ needs.preflight.outputs.run_macos == 'true' }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    environment: release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout OPL release toolchain
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ vars.OPL_FAMILY_OWNER || github.repository_owner }}/opl-release
+          ref: v1
+          path: .opl-release-toolchain
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Ensure zstd is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v zstd >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
+          fi
+
+      - name: Configure protected Apple and Sparkle credentials
+        env:
+          APPLE_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 || secrets.BUILD_CERTIFICATE_BASE64 }}
+          APPLE_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD || secrets.P12_PASSWORD }}
+          APPLE_NOTARY_ID: ${{ secrets.APPLE_NOTARY_APPLE_ID || secrets.APPLE_ID }}
+          APPLE_NOTARY_PASS: ${{ secrets.APPLE_NOTARY_PASSWORD || secrets.APPLE_ID_PASSWORD }}
+          SPARKLE_ED25519_PRIVATE_KEY: ${{ secrets.SPARKLE_ED25519_PRIVATE_KEY }}
+          APPLE_TEAM_ID: SVVC4TA784
+          SIGNING_IDENTITY: 'Developer ID Application: FENG GAO (SVVC4TA784)'
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${APPLE_P12_BASE64:?Missing Developer ID P12 secret}"
+          : "${APPLE_P12_PASSWORD:?Missing Developer ID P12 password secret}"
+          : "${APPLE_NOTARY_ID:?Missing notarization Apple ID secret}"
+          : "${APPLE_NOTARY_PASS:?Missing notarization app-specific password secret}"
+          : "${SPARKLE_ED25519_PRIVATE_KEY:?Missing SPARKLE_ED25519_PRIVATE_KEY secret}"
+
+          keychain="$RUNNER_TEMP/opl-macos-release.keychain-db"
+          notary_profile="opl-macos-release"
+          keychain_password="$(openssl rand -hex 24)"
+          p12_path="$RUNNER_TEMP/DeveloperIDApplication.p12"
+          printf '%s' "$APPLE_P12_BASE64" | base64 --decode >"$p12_path"
+
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$p12_path" -k "$keychain" -P "$APPLE_P12_PASSWORD" -T /usr/bin/codesign
+          rm -f "$p12_path"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -d user -s "$keychain"
+
+          xcrun notarytool store-credentials "$notary_profile" \
+            --apple-id "$APPLE_NOTARY_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_NOTARY_PASS" \
+            --keychain "$keychain"
+
+          security find-identity -v -p codesigning "$keychain" | grep -F "$SIGNING_IDENTITY"
+          {
+            echo "OPL_MACOS_NOTARY_KEYCHAIN=$keychain"
+            echo "OPL_MACOS_NOTARY_PROFILE=$notary_profile"
+          } >>"$GITHUB_ENV"
+
+      - name: Build, sign, notarize, and package macOS release
+        env:
+          OPL_BRIDGE_RELEASE: '1'
+          OPL_CODESIGN_IDENTITY: 'Developer ID Application: FENG GAO (SVVC4TA784)'
+          OPL_CODESIGN_KEYCHAIN: ${{ env.OPL_MACOS_NOTARY_KEYCHAIN }}
+          OPL_NOTARY_PROFILE: ${{ env.OPL_MACOS_NOTARY_PROFILE }}
+          OPL_NOTARY_KEYCHAIN: ${{ env.OPL_MACOS_NOTARY_KEYCHAIN }}
+          SPARKLE_ED25519_PRIVATE_KEY: ${{ secrets.SPARKLE_ED25519_PRIVATE_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          OPL_RELEASE_NOTES_CODEX_API_KEY: ${{ secrets.OPL_RELEASE_NOTES_CODEX_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-macos-app.sh
+
+      - name: Verify built macOS release assets
+        env:
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          EXPECTED_VERSION: ${{ needs.preflight.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$EXPECTED_VERSION"
+          test "$RELEASE_TAG" = "v$version"
+          build="$(awk -F. '{ print $1 * 1000000 + $2 * 10000 + $3 * 100 }' <<< "$version")"
+          dmg=OPL-Fleet-Bridge.dmg
+          zip="OPL-Fleet-Bridge-$RELEASE_TAG.zip"
+          archive=OPL-Fleet-Bridge-Embedded.tar.zst
+          manifest=OPL-Fleet-Bridge-Embedded.manifest.json
+
+          cd dist
+          shasum -a 256 -c "$dmg.sha256" "$zip.sha256" "$archive.sha256" "$manifest.sha256"
+          jq -e --arg version "$version" --arg build "$build" --arg archive "$archive" \
+            --arg sha "$(shasum -a 256 "$archive" | cut -d ' ' -f 1)" \
+            --argjson size "$(stat -f %z "$archive")" \
+            '.version == $version and .build == $build and .archive_name == $archive
+              and .sha256 == $sha and .size_bytes == $size' "$manifest"
+
+          python3 - "$version" "$build" "$dmg" <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          version, build, dmg = sys.argv[1:]
+          namespace = {"sparkle": "http://www.andymatuschak.org/xml-namespaces/sparkle"}
+          item = ET.parse("appcast.xml").find("./channel/item")
+          enclosure = item.find("enclosure")
+          url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{version}/{dmg}"
+          assert item.findtext("sparkle:shortVersionString", namespaces=namespace) == version
+          assert item.findtext("sparkle:version", namespaces=namespace) == build
+          assert enclosure.get("url") == url
+          assert enclosure.get("length") == str(os.path.getsize(dmg))
+          assert enclosure.get(f"{{{namespace['sparkle']}}}edSignature")
+          PY
+
+          /usr/bin/codesign --verify --strict "$dmg"
+          xcrun stapler validate "$dmg"
+          /usr/sbin/spctl -a -vvv --type open --context context:primary-signature "$dmg"
+
+          check_dir="$(mktemp -d)"
+          trap 'rm -rf "$check_dir"' EXIT
+          /usr/bin/ditto -x -k "$zip" "$check_dir/standalone"
+          mkdir "$check_dir/embedded"
+          tar -xf "$archive" -C "$check_dir/embedded"
+          for app in "$check_dir"/{standalone,embedded}/"OPL Fleet Bridge.app"; do
+            test "$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+            test "$(/usr/bin/plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = "$build"
+            python3 - "$app/Contents/Info.plist" <<'PY'
+          import plistlib
+          from pathlib import Path
+          import sys
+
+          info = plistlib.loads(Path(sys.argv[1]).read_bytes())
+          assert info.get("CFBundleAllowMixedLocalizations") is True
+          assert str(info.get("CFBundleDevelopmentRegion") or "").strip()
+          locs = info.get("CFBundleLocalizations") or []
+          assert {"zh-Hans", "zh_CN", "en"}.issubset(locs), locs
+          PY
+            /usr/bin/codesign --verify --deep --strict "$app"
+            xcrun stapler validate "$app"
+            "$app/Contents/Helpers/opl-crossdesk-host" --version | grep -q 'v'
+          done
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: OPL-Fleet-Bridge-macOS-${{ needs.preflight.outputs.release_tag }}
+          path: |
+            dist/OPL-Fleet-Bridge.dmg
+            dist/OPL-Fleet-Bridge.dmg.sha256
+            dist/OPL-Fleet-Bridge-v*.zip
+            dist/OPL-Fleet-Bridge-v*.zip.sha256
+            dist/OPL-Fleet-Bridge-Embedded.tar.zst
+            dist/OPL-Fleet-Bridge-Embedded.tar.zst.sha256
+            dist/OPL-Fleet-Bridge-Embedded.manifest.json
+            dist/OPL-Fleet-Bridge-Embedded.manifest.json.sha256
+            dist/appcast.xml
+            dist/release-notes.md
+            dist/release-notes-receipt.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Remove temporary Apple credentials and toolchain checkout
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          if [[ -n "${OPL_MACOS_NOTARY_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$OPL_MACOS_NOTARY_KEYCHAIN" || true
+          fi
+          rm -rf .opl-release-toolchain
+
+  build-windows-embedded:
+    name: Build & verify Windows x64 Embedded bundle
+    needs: preflight
+    if: ${{ always() && ((github.event_name == 'release' && !github.event.release.prerelease) || (needs.preflight.result == 'success' && needs.preflight.outputs.run_windows == 'true')) }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve target ref
+        id: target
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="${{ needs.preflight.outputs.ref || github.event.release.tag_name || github.ref }}"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.target.outputs.ref }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build & verify Windows Embedded payload
+        id: package
+        env:
+          PREFLIGHT_RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File windows/package-embedded.ps1 -OutputDir dist/embedded
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $archive = Join-Path $PWD 'dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.zip'
+          $archiveShaFile = "$archive.sha256"
+          $manifestFile = Join-Path $PWD 'dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json'
+          $manifestShaFile = "$manifestFile.sha256"
+          foreach ($item in @($archive, $archiveShaFile, $manifestFile, $manifestShaFile)) {
+            if (-not (Test-Path $item)) { throw "Missing expected Windows Embedded asset: $item" }
+          }
+
+          $productVersion = [string](Get-Content 'product-version.json' -Raw | ConvertFrom-Json).version
+          $manifest = Get-Content $manifestFile -Raw | ConvertFrom-Json
+          if ($manifest.schema -ne 'opl_fleet_bridge_embedded_bundle.v1') { throw "Unexpected schema: $($manifest.schema)" }
+          if ($manifest.platform -ne 'win32' -or $manifest.arch -ne 'x64') { throw "Unexpected platform/arch: $($manifest.platform)/$($manifest.arch)" }
+          if ($manifest.version -ne $productVersion) { throw "Manifest version mismatch: $($manifest.version) vs $productVersion" }
+
+          $actualSize = (Get-Item $archive).Length
+          $actualSha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          if ($manifest.size_bytes -ne $actualSize) { throw "Zip size mismatch: $($manifest.size_bytes) vs $actualSize" }
+          if ($manifest.sha256 -ne $actualSha) { throw "Zip sha256 mismatch: $($manifest.sha256) vs $actualSha" }
+
+          $preflightTag = $env:PREFLIGHT_RELEASE_TAG
+          $inputTag = '${{ inputs.tag }}'
+          $eventTag = '${{ github.event.release.tag_name }}'
+          $releaseTag = if ($preflightTag) { $preflightTag } elseif ($inputTag) { $inputTag } elseif ($eventTag) { $eventTag } else { "v$productVersion" }
+          "release_tag=$releaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload Windows Embedded workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: OPL-Fleet-Bridge-Windows-Embedded-${{ steps.package.outputs.release_tag }}
+          path: dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Windows Embedded assets to existing GitHub Release
+        if: ${{ (github.event_name == 'release' && !github.event.release.prerelease) || (needs.preflight.outputs.should_publish == 'true' && needs.preflight.outputs.run_macos != 'true') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.package.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release upload "$RELEASE_TAG" \
+            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.zip \
+            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.zip.sha256 \
+            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json \
+            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json.sha256 \
+            --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Notify Edge Download Mirror Prewarm
+        if: ${{ success() && ((github.event_name == 'release' && !github.event.release.prerelease) || (needs.preflight.outputs.should_publish == 'true' && needs.preflight.outputs.run_macos != 'true')) }}
+        continue-on-error: true
+        uses: gaofeng21cn/opl-release/.github/actions/notify-dl-prewarm@v1
+        with:
+          prewarm_token: ${{ secrets.OPL_DL_PREWARM_TOKEN }}
+          source: opl-fleet-bridge-windows
+          release_tag: ${{ steps.package.outputs.release_tag }}
+
+  publish:
+    name: Publish GitHub Release & Downstream Notifications
+    needs:
+      - preflight
+      - build-macos
+      - build-windows-embedded
+    if: ${{ needs.preflight.outputs.should_publish == 'true' && needs.preflight.outputs.run_macos == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: OPL-Fleet-Bridge-macOS-${{ needs.preflight.outputs.release_tag }}
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: OPL-Fleet-Bridge-Windows-Embedded-${{ needs.preflight.outputs.release_tag }}
+          path: dist
+
+      - name: Verify checksums and publish Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
+          PUBLISH_REF: ${{ needs.preflight.outputs.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg=OPL-Fleet-Bridge.dmg
+          zip="OPL-Fleet-Bridge-$RELEASE_TAG.zip"
+          archive=OPL-Fleet-Bridge-Embedded.tar.zst
+          manifest=OPL-Fleet-Bridge-Embedded.manifest.json
+          win_archive=OPL-Fleet-Bridge-Windows-Embedded.zip
+          win_manifest=OPL-Fleet-Bridge-Windows-Embedded.manifest.json
+
+          (
+            cd dist
+            sha256sum -c \
+              "$dmg.sha256" \
+              "$zip.sha256" \
+              "$archive.sha256" \
+              "$manifest.sha256" \
+              "$win_archive.sha256" \
+              "$win_manifest.sha256"
+          )
+
+          notes_file="dist/release-notes.md"
+          if [ ! -s "$notes_file" ]; then
+            notes_file="$RUNNER_TEMP/release-notes.md"
+            printf '## 更新亮点\n\n- 例行版本更新与多平台签名公证产物同步。\n' > "$notes_file"
+          fi
+
+          assets=(
+            "dist/$dmg"
+            "dist/$dmg.sha256"
+            "dist/$zip"
+            "dist/$zip.sha256"
+            "dist/$archive"
+            "dist/$archive.sha256"
+            "dist/$manifest"
+            "dist/$manifest.sha256"
+            "dist/appcast.xml"
+            "dist/$win_archive"
+            "dist/$win_archive.sha256"
+            "dist/$win_manifest"
+            "dist/$win_manifest.sha256"
+          )
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "OPL Fleet Bridge $RELEASE_TAG" \
+              --notes-file "$notes_file"
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            create_args=(
+              --repo "$GITHUB_REPOSITORY"
+              --title "OPL Fleet Bridge $RELEASE_TAG"
+              --notes-file "$notes_file"
+            )
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+              create_args+=(--verify-tag)
+            else
+              create_args+=(--target "$PUBLISH_REF")
+            fi
+            gh release create "$RELEASE_TAG" "${create_args[@]}" "${assets[@]}"
+          fi
+
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,assets > "$RUNNER_TEMP/release-readback.json"
+          python3 - "$RELEASE_TAG" "$RUNNER_TEMP/release-readback.json" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+
+          tag, readback_path = sys.argv[1:]
+          release = json.loads(Path(readback_path).read_text())
+          assert release["tagName"] == tag
+          expected = [
+              "OPL-Fleet-Bridge.dmg",
+              "OPL-Fleet-Bridge.dmg.sha256",
+              f"OPL-Fleet-Bridge-{tag}.zip",
+              f"OPL-Fleet-Bridge-{tag}.zip.sha256",
+              "OPL-Fleet-Bridge-Embedded.tar.zst",
+              "OPL-Fleet-Bridge-Embedded.tar.zst.sha256",
+              "OPL-Fleet-Bridge-Embedded.manifest.json",
+              "OPL-Fleet-Bridge-Embedded.manifest.json.sha256",
+              "appcast.xml",
+              "OPL-Fleet-Bridge-Windows-Embedded.zip",
+              "OPL-Fleet-Bridge-Windows-Embedded.zip.sha256",
+              "OPL-Fleet-Bridge-Windows-Embedded.manifest.json",
+              "OPL-Fleet-Bridge-Windows-Embedded.manifest.json.sha256",
+          ]
+          assets = {a["name"]: a for a in release["assets"]}
+          assert set(expected).issubset(assets), sorted(set(expected) - set(assets))
+          for name in expected:
+              digest = assets[name].get("digest") or ""
+              if digest.startswith("sha256:"):
+                  actual = "sha256:" + hashlib.sha256((Path("dist") / name).read_bytes()).hexdigest()
+                  assert digest == actual, f"{name}: {digest} != {actual}"
+          PY
+
+      - name: Notify Homebrew Tap Cask Sync
+        uses: gaofeng21cn/opl-release/.github/actions/notify-homebrew-tap@v1
+        with:
+          target: opl-fleet-bridge
+          release_tag: ${{ needs.preflight.outputs.release_tag }}
+          dispatch_token: ${{ secrets.OPL_HOMEBREW_TAP_TOKEN }}
+
+      - name: Notify Edge Download Mirror Prewarm (macOS)
+        if: success()
+        continue-on-error: true
+        uses: gaofeng21cn/opl-release/.github/actions/notify-dl-prewarm@v1
+        with:
+          prewarm_token: ${{ secrets.OPL_DL_PREWARM_TOKEN }}
+          source: opl-fleet-bridge
+          release_tag: ${{ needs.preflight.outputs.release_tag }}
+
+      - name: Notify Edge Download Mirror Prewarm (Windows)
+        if: success()
+        continue-on-error: true
+        uses: gaofeng21cn/opl-release/.github/actions/notify-dl-prewarm@v1
+        with:
+          prewarm_token: ${{ secrets.OPL_DL_PREWARM_TOKEN }}
+          source: opl-fleet-bridge-windows
+          release_tag: ${{ needs.preflight.outputs.release_tag }}
+
   verify:
     if: ${{ github.event_name == 'release' && !github.event.release.prerelease }}
     runs-on: macos-latest
@@ -155,96 +677,3 @@ jobs:
           prewarm_token: ${{ secrets.OPL_DL_PREWARM_TOKEN }}
           source: opl-fleet-bridge
           release_tag: ${{ github.event.release.tag_name }}
-
-  build-windows-embedded:
-    name: Build & publish Windows x64 Embedded bundle
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && !github.event.release.prerelease) }}
-    runs-on: windows-latest
-    timeout-minutes: 25
-    permissions:
-      contents: write
-    steps:
-      - name: Resolve target ref
-        id: target
-        shell: bash
-        run: |
-          set -euo pipefail
-          ref="${{ inputs.tag || github.event.release.tag_name || github.ref }}"
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.target.outputs.ref }}
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24'
-
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Build & verify Windows Embedded payload
-        id: package
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          & powershell -NoProfile -ExecutionPolicy Bypass -File windows/package-embedded.ps1 -OutputDir dist/embedded
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $archive = Join-Path $PWD 'dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.zip'
-          $archiveShaFile = "$archive.sha256"
-          $manifestFile = Join-Path $PWD 'dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json'
-          $manifestShaFile = "$manifestFile.sha256"
-          foreach ($item in @($archive, $archiveShaFile, $manifestFile, $manifestShaFile)) {
-            if (-not (Test-Path $item)) { throw "Missing expected Windows Embedded asset: $item" }
-          }
-
-          $productVersion = [string](Get-Content 'product-version.json' -Raw | ConvertFrom-Json).version
-          $manifest = Get-Content $manifestFile -Raw | ConvertFrom-Json
-          if ($manifest.schema -ne 'opl_fleet_bridge_embedded_bundle.v1') { throw "Unexpected schema: $($manifest.schema)" }
-          if ($manifest.platform -ne 'win32' -or $manifest.arch -ne 'x64') { throw "Unexpected platform/arch: $($manifest.platform)/$($manifest.arch)" }
-          if ($manifest.version -ne $productVersion) { throw "Manifest version mismatch: $($manifest.version) vs $productVersion" }
-
-          $actualSize = (Get-Item $archive).Length
-          $actualSha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
-          if ($manifest.size_bytes -ne $actualSize) { throw "Zip size mismatch: $($manifest.size_bytes) vs $actualSize" }
-          if ($manifest.sha256 -ne $actualSha) { throw "Zip sha256 mismatch: $($manifest.sha256) vs $actualSha" }
-
-          $inputTag = '${{ inputs.tag }}'
-          $eventTag = '${{ github.event.release.tag_name }}'
-          $releaseTag = if ($inputTag) { $inputTag } elseif ($eventTag) { $eventTag } else { "v$productVersion" }
-          "release_tag=$releaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Upload Windows Embedded workflow artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: OPL-Fleet-Bridge-Windows-Embedded-${{ steps.package.outputs.release_tag }}
-          path: dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.*
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload Windows Embedded assets to GitHub Release
-        if: ${{ github.event_name == 'release' || inputs.upload_assets }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.package.outputs.release_tag }}
-        run: |
-          set -euo pipefail
-          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null
-          gh release upload "$RELEASE_TAG" \
-            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.zip \
-            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.zip.sha256 \
-            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json \
-            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json.sha256 \
-            --repo "$GITHUB_REPOSITORY" --clobber
-
-      - name: Notify Edge Download Mirror Prewarm
-        if: ${{ success() && (github.event_name == 'release' || inputs.upload_assets) }}
-        continue-on-error: true
-        uses: gaofeng21cn/opl-release/.github/actions/notify-dl-prewarm@v1
-        with:
-          prewarm_token: ${{ secrets.OPL_DL_PREWARM_TOKEN }}
-          source: opl-fleet-bridge-windows
-          release_tag: ${{ steps.package.outputs.release_tag }}
