@@ -123,7 +123,7 @@ node -e 'console.log(JSON.stringify({appVersion:process.argv[1],appBuild:process
 if [[ -n "${OPL_BRIDGE_NODE_BINARY:-}" ]]; then
     test -x "$OPL_BRIDGE_NODE_BINARY"
     /usr/bin/codesign --verify --strict "$OPL_BRIDGE_NODE_BINARY"
-    /usr/bin/lipo -verify_arch "$arch" "$OPL_BRIDGE_NODE_BINARY"
+    /usr/bin/lipo "$OPL_BRIDGE_NODE_BINARY" -verify_arch "$arch"
     install -m 755 "$OPL_BRIDGE_NODE_BINARY" "$helpers/node"
 else
     archive="node-v$node_version-darwin-$node_arch.tar.gz"
@@ -140,7 +140,7 @@ crossdesk_arch_key="macos-$node_arch"
 if [[ "${OPL_BRIDGE_SKIP_CROSSDESK_HOST:-0}" != 1 ]]; then
     if [[ -n "${OPL_BRIDGE_CROSSDESK_HOST_BINARY:-}" ]]; then
         test -x "$OPL_BRIDGE_CROSSDESK_HOST_BINARY"
-        /usr/bin/lipo -verify_arch "$arch" "$OPL_BRIDGE_CROSSDESK_HOST_BINARY"
+        /usr/bin/lipo "$OPL_BRIDGE_CROSSDESK_HOST_BINARY" -verify_arch "$arch"
         install -m 755 "$OPL_BRIDGE_CROSSDESK_HOST_BINARY" "$helpers/opl-crossdesk-host"
     elif [[ -f "$crossdesk_manifest" ]]; then
         read -r cd_url cd_sha256 cd_entry <<< "$(node -e '
@@ -161,7 +161,7 @@ if [[ "${OPL_BRIDGE_SKIP_CROSSDESK_HOST:-0}" != 1 ]]; then
             tar -xzf "$cd_archive" -C "$staging/crossdesk-host"
             cd_bin="$(find "$staging/crossdesk-host" -type f -name "$cd_entry" -print -quit)"
             test -n "$cd_bin"
-            /usr/bin/lipo -verify_arch "$arch" "$cd_bin"
+            /usr/bin/lipo "$cd_bin" -verify_arch "$arch"
             install -m 755 "$cd_bin" "$helpers/opl-crossdesk-host"
         else
             echo "Note: $crossdesk_manifest has no URL/SHA256 for $crossdesk_arch_key; skipping bundled opl-crossdesk-host" >&2
