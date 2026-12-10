@@ -2090,6 +2090,7 @@ public struct FleetLinkWorkbenchTabView: View {
         VStack(alignment: .leading, spacing: 9) {
             if let link {
                 remoteHeroSection(link)
+                desktopControlSection(link)
 
                 if let err = link.lastError, !err.isEmpty {
                     OPLMenuBarErrorBanner(message: err, tint: .orange)
@@ -2291,6 +2292,143 @@ public struct FleetLinkWorkbenchTabView: View {
         }
         .padding(13)
         .oplMenuBarCard(tint: heroTint, isHero: true, cornerRadius: 14)
+    }
+
+    private func desktopControlSection(_ link: FleetLinkSlotPayload) -> some View {
+        let isDark = colorScheme == .dark
+        let desktop = link.desktop
+        let needsScreenRec = desktop?.crossdeskInstalled == true && desktop?.screenRecordingGranted == false
+        let needsAccessibility = desktop?.crossdeskInstalled == true && desktop?.accessibilityGranted == false
+        let crossdeskReady = desktop?.crossdeskInstalled == true && desktop?.crossdeskConnected == true && !needsScreenRec && !needsAccessibility
+
+        let summaryText: String = {
+            guard let desktop else { return "加载中" }
+            if !desktop.crossdeskInstalled && !desktop.rustdeskAvailable {
+                return "未启用"
+            }
+            if needsScreenRec {
+                return "需授予屏幕录制"
+            }
+            if needsAccessibility {
+                return "需授予辅助功能"
+            }
+            if desktop.crossdeskConnected {
+                return desktop.crossdeskDeviceId.map { "CrossDesk \($0)" } ?? "CrossDesk 已在线"
+            }
+            if desktop.crossdeskInstalled {
+                return desktop.crossdeskLegacyPreserved ? "独立版已保留" : "CrossDesk 连接中"
+            }
+            return desktop.rustdeskDeviceId.map { "RustDesk \($0)" } ?? "RustDesk 待接入"
+        }()
+
+        let statusTint: Color = if needsScreenRec || needsAccessibility {
+            .orange
+        } else if crossdeskReady {
+            linkSwissAccent
+        } else {
+            .secondary
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "macwindow.on.rectangle")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(statusTint)
+                    .frame(width: 22, height: 22)
+                    .background(statusTint.opacity(isDark ? 0.18 : 0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("远程桌面")
+                            .font(.caption.weight(.semibold))
+                        if let cdId = desktop?.crossdeskDeviceId, !cdId.isEmpty {
+                            Text(cdId)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(statusTint)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1)
+                                .background(statusTint.opacity(isDark ? 0.16 : 0.10), in: Capsule())
+                        }
+                    }
+                    if let desktop {
+                        let hostText = desktop.crossdeskServerHost ?? "desk.medopl.com"
+                        Text(desktop.crossdeskConnected
+                            ? "CrossDesk 在线 · \(hostText)"
+                            : (desktop.crossdeskLegacyPreserved ? "检测到独立 CrossDesk · 保持不覆盖" : (desktop.crossdeskInstalled ? "CrossDesk 正在连接 \(hostText)…" : "可在下方接入 RustDesk")))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text("正在读取远程桌面组件状态…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Text(summaryText)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(statusTint)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(statusTint.opacity(isDark ? 0.16 : 0.10), in: Capsule())
+            }
+
+            if needsScreenRec || needsAccessibility {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(needsScreenRec
+                        ? "未获「屏幕录制」授权时远控画面会黑屏，请授权「OPL Fleet Bridge」后重连或重启后台。"
+                        : "未获「辅助功能」授权时远控无法操作鼠标与键盘。")
+                        .font(.caption2)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 6) {
+                        if needsScreenRec {
+                            Button("授予屏幕录制") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "prompt_screen_recording"))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.mini)
+                        }
+                        if needsAccessibility {
+                            Button("授予辅助功能") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "prompt_accessibility"))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+                .padding(8)
+                .background(Color.orange.opacity(isDark ? 0.14 : 0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if let desktop {
+                HStack(spacing: 6) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    Text(desktop.rustdeskConfigured
+                        ? "RustDesk \(desktop.rustdeskDeviceId ?? "") · 已接入"
+                        : (desktop.rustdeskAvailable ? "RustDesk 已安装 · 待接入" : "可选 RustDesk 未安装"))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button(desktop.rustdeskConfigured ? "同步" : "一键接入") {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "configure_rustdesk"))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(link.isMutating)
+                }
+            }
+        }
+        .padding(11)
+        .oplMenuBarCard(tint: needsScreenRec || needsAccessibility ? .orange : nil, cornerRadius: 13)
     }
 
     private func inlineQRCodeCard(_ pairing: LinkPairingSnapshot) -> some View {

@@ -1,7 +1,7 @@
 {
   "schema": "opl_crossdesk_host_manifest.v1",
   "repo": "gaofeng21cn/opl-crossdesk-host",
-  "tag": "v0.1.0",
+  "tag": "v0.2.0",
   "platforms": {
     "macos-arm64": {
       "asset": "opl-crossdesk-host-macos-arm64.tar.gz",
@@ -18,8 +18,8 @@
     "windows-x64": {
       "asset": "opl-crossdesk-host-windows-x64.zip",
       "binary": "opl-crossdesk-host.exe",
-      "url": "https://github.com/gaofeng21cn/opl-crossdesk-host/releases/download/v0.1.0/opl-crossdesk-host-windows-x64.zip",
-      "sha256": "95ed664c6ee1e2dd221a692e2b701e75561422d3c587743c3d0571340d157486"
+      "url": "https://github.com/gaofeng21cn/opl-crossdesk-host/releases/download/v0.2.0/opl-crossdesk-host-windows-x64.zip",
+      "sha256": "d082dd53b5f23eab1dd4d8defe6668729ec32311c795c67f97f6f62ab11fe5da"
     }
   }
 }

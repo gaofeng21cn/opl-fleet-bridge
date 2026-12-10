@@ -33,6 +33,7 @@ export interface CrossDeskSidecarStatus {
   running: boolean;
   connected: boolean;
   legacyPreserved: boolean;
+  unattendedService?: boolean;
   deviceId?: string;
   serverHost?: string;
   serverPort?: number;
@@ -297,6 +298,53 @@ export function resolveCrossDeskSidecarDir(dataDir: string): string {
   return join(dataDir, "crossdesk-host");
 }
 
+const WINDOWS_UNATTENDED_STATUS_MAX_AGE_MS = 60_000;
+
+/** Resolve Windows SYSTEM service unattended host directory across native win32 and WSL2. */
+export function resolveWindowsUnattendedHostDir(options: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+} = {}): string | undefined {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  if (platform === "win32") {
+    const programData = cleanString(env.OPL_WINDOWS_PROGRAMDATA) ?? cleanString(env.PROGRAMDATA) ?? "C:\\ProgramData";
+    return join(programData, "CrossDeskUnattended", "host");
+  }
+  if (isWsl(platform, env)) {
+    const override = cleanString(env.OPL_WINDOWS_PROGRAMDATA);
+    const converted = override ? windowsPathToWsl(override) : undefined;
+    if (converted) return posixPath.join(converted, "CrossDeskUnattended", "host");
+    if (existsSync("/mnt/c/ProgramData")) {
+      return "/mnt/c/ProgramData/CrossDeskUnattended/host";
+    }
+  }
+  return undefined;
+}
+
+/** Read an active Windows SYSTEM unattended CrossDesk service status fail-open. */
+export async function readActiveWindowsServiceStatus(options: {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  nowMs?: number;
+} = {}): Promise<{ dir: string; status: ParsedSidecarStatusFile } | undefined> {
+  const platform = options.platform ?? process.platform;
+  const dir = resolveWindowsUnattendedHostDir({ platform, env: options.env });
+  if (!dir) return undefined;
+  const parsed = await readCrossDeskSidecarStatusFile(dir, { checkPid: platform === "win32" });
+  if (!parsed || parsed.unattendedService !== true || parsed.running !== true) {
+    return undefined;
+  }
+  if (parsed.updatedAt) {
+    const updatedMs = Date.parse(parsed.updatedAt);
+    const nowMs = options.nowMs ?? Date.now();
+    if (Number.isFinite(updatedMs) && nowMs - updatedMs > WINDOWS_UNATTENDED_STATUS_MAX_AGE_MS) {
+      return undefined;
+    }
+  }
+  return { dir, status: parsed };
+}
+
 function ancestorDirs(startDir: string, depth = 6): string[] {
   const dirs: string[] = [];
   let current = resolve(startDir);
@@ -404,9 +452,11 @@ function isPidAlive(pid: number): boolean {
 export interface ParsedSidecarStatusFile {
   running?: boolean;
   connected?: boolean;
+  unattendedService?: boolean;
   deviceId?: string;
   serverHost?: string;
   serverPort?: number;
+  hasPassword?: boolean;
   passwordApplied?: boolean;
   permissions?: CrossDeskPermissions;
   pid?: number;
@@ -457,9 +507,11 @@ export async function readCrossDeskSidecarStatusFile(
   return {
     ...(running !== undefined ? { running } : {}),
     ...(connected !== undefined ? { connected } : {}),
+    ...(typeof record.unattendedService === "boolean" ? { unattendedService: record.unattendedService } : {}),
     ...(normalizeCrossDeskDeviceId(record.deviceId) ? { deviceId: normalizeCrossDeskDeviceId(record.deviceId) } : {}),
     ...(cleanString(record.serverHost) ? { serverHost: cleanString(record.serverHost) } : {}),
     ...(serverPort !== undefined ? { serverPort } : {}),
+    ...(typeof record.hasPassword === "boolean" ? { hasPassword: record.hasPassword } : {}),
     ...(typeof record.passwordApplied === "boolean" ? { passwordApplied: record.passwordApplied } : {}),
     ...(permissions ? { permissions } : {}),
     ...(pid !== undefined ? { pid } : {}),
@@ -489,6 +541,7 @@ export class CrossDeskSidecarManager {
   private started = false;
   private stopping = false;
   private legacyPreserved = false;
+  private externalServiceDir?: string;
   private binaryPath?: string;
   private lastError?: string;
   private lastStatusFile?: ParsedSidecarStatusFile;
@@ -558,6 +611,34 @@ export class CrossDeskSidecarManager {
     if (!Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) {
       throw new LinkError("invalid_link_request", "serverPort must be between 1 and 65535");
     }
+
+    this.stopping = false;
+    if (nextMode !== "legacy") {
+      const winService = await readActiveWindowsServiceStatus({ platform: this.platform, env: this.env });
+      if (winService) {
+        if (this.isChildRunning()) {
+          await this.stopChild();
+        }
+        this.clearTimers();
+        this.mode = nextMode;
+        this.serverHost = nextHost;
+        this.serverPort = nextPort;
+        if (override?.rotatePassword) {
+          this.password = generateCrossDeskPassword();
+        } else if (isValidCrossDeskPassword(override?.password)) {
+          this.password = override!.password;
+        }
+        this.externalServiceDir = winService.dir;
+        this.legacyPreserved = false;
+        this.started = true;
+        this.lastError = undefined;
+        await this.refreshStatusFile();
+        this.schedulePoll(this.lastStatusFile?.connected ? STATUS_POLL_STEADY_MS : STATUS_POLL_FAST_MS);
+        return this.buildStatus();
+      }
+    }
+    this.externalServiceDir = undefined;
+
     const nextPassword = override?.rotatePassword
       ? generateCrossDeskPassword()
       : isValidCrossDeskPassword(override?.password)
@@ -682,7 +763,7 @@ export class CrossDeskSidecarManager {
 
   private schedulePoll(ms: number): void {
     this.clearPollTimer();
-    if (this.stopping || !this.isChildRunning()) return;
+    if (this.stopping || (!this.isChildRunning() && !this.externalServiceDir)) return;
     this.pollTimer = setTimeout(() => {
       void this.pollLoop();
     }, ms);
@@ -690,7 +771,7 @@ export class CrossDeskSidecarManager {
   }
 
   private async pollLoop(): Promise<void> {
-    if (this.stopping || !this.isChildRunning()) return;
+    if (this.stopping || (!this.isChildRunning() && !this.externalServiceDir)) return;
     await this.refreshStatusFile();
     const isConnected = this.lastStatusFile?.connected === true;
     if (isConnected) {
@@ -703,7 +784,18 @@ export class CrossDeskSidecarManager {
   }
 
   private async refreshStatusFile(): Promise<void> {
-    const parsed = await readCrossDeskSidecarStatusFile(this.sidecarDir, { checkPid: false });
+    let parsed: ParsedSidecarStatusFile | undefined;
+    if (this.externalServiceDir) {
+      const winService = await readActiveWindowsServiceStatus({ platform: this.platform, env: this.env });
+      if (winService) {
+        this.externalServiceDir = winService.dir;
+        parsed = winService.status;
+      } else {
+        parsed = await readCrossDeskSidecarStatusFile(this.externalServiceDir, { checkPid: this.platform === "win32" });
+      }
+    } else {
+      parsed = await readCrossDeskSidecarStatusFile(this.sidecarDir, { checkPid: false });
+    }
     if (!parsed) return;
     this.lastStatusFile = parsed;
     if (parsed.lastError) this.lastError = parsed.lastError;
@@ -812,19 +904,25 @@ export class CrossDeskSidecarManager {
   }
 
   private buildStatus(): CrossDeskSidecarStatus {
-    const running = this.isChildRunning();
-    const managed = !this.legacyPreserved && Boolean(this.binaryPath || running || this.lastStatusFile);
+    const serviceActive = Boolean(
+      this.externalServiceDir
+      && this.lastStatusFile?.unattendedService === true
+      && this.lastStatusFile?.running === true,
+    );
+    const running = serviceActive || this.isChildRunning();
+    const managed = !this.legacyPreserved && Boolean(serviceActive || this.binaryPath || running || this.lastStatusFile);
     const connected = running && this.lastStatusFile?.connected === true;
-    const configPath = join(this.sidecarDir, "config.ini");
+    const configPath = this.externalServiceDir ? join(this.externalServiceDir, "config.ini") : join(this.sidecarDir, "config.ini");
     return {
       managed,
       running,
       connected,
       legacyPreserved: this.legacyPreserved,
+      ...(serviceActive ? { unattendedService: true } : {}),
       ...(this.lastStatusFile?.deviceId ? { deviceId: this.lastStatusFile.deviceId } : {}),
       serverHost: this.lastStatusFile?.serverHost ?? this.serverHost,
       serverPort: this.lastStatusFile?.serverPort ?? this.serverPort,
-      hasManagedPassword: Boolean(this.password),
+      hasManagedPassword: Boolean(this.password || this.lastStatusFile?.hasPassword),
       ...(this.lastStatusFile?.passwordApplied !== undefined ? { passwordApplied: this.lastStatusFile.passwordApplied } : {}),
       ...(this.lastStatusFile?.permissions ? { permissions: this.lastStatusFile.permissions } : {}),
       ...(managed ? { configPath } : {}),

@@ -114,7 +114,7 @@ jobs:
     name: Build, notarize & verify macOS release
     needs: preflight
     if: ${{ needs.preflight.outputs.run_macos == 'true' }}
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 45
     environment: release
     steps:
@@ -243,6 +243,8 @@ jobs:
           assert enclosure.get("url") == url
           assert enclosure.get("length") == str(os.path.getsize(dmg))
           assert enclosure.get(f"{{{namespace['sparkle']}}}edSignature")
+          hw_req = (item.findtext("sparkle:hardwareRequirements", namespaces=namespace) or "").strip()
+          assert hw_req != "arm64", f"Universal appcast must not restrict hardwareRequirements to {hw_req}"
           PY
 
           /usr/bin/codesign --verify --strict "$dmg"
@@ -254,7 +256,8 @@ jobs:
           /usr/bin/ditto -x -k "$zip" "$check_dir/standalone"
           mkdir "$check_dir/embedded"
           tar -xf "$archive" -C "$check_dir/embedded"
-          for app in "$check_dir"/{standalone,embedded}/"OPL Fleet Bridge.app"; do
+          for variant in standalone embedded; do
+            app="$check_dir/$variant/OPL Fleet Bridge.app"
             test "$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
             test "$(/usr/bin/plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = "$build"
             python3 - "$app/Contents/Info.plist" <<'PY'
@@ -265,12 +268,30 @@ jobs:
           info = plistlib.loads(Path(sys.argv[1]).read_bytes())
           assert info.get("CFBundleAllowMixedLocalizations") is True
           assert str(info.get("CFBundleDevelopmentRegion") or "").strip()
+          assert str(info.get("NSScreenCaptureUsageDescription") or "").strip()
           locs = info.get("CFBundleLocalizations") or []
           assert {"zh-Hans", "zh_CN", "en"}.issubset(locs), locs
           PY
             /usr/bin/codesign --verify --deep --strict "$app"
             xcrun stapler validate "$app"
             "$app/Contents/Helpers/opl-crossdesk-host" --version | grep -q 'v'
+            for universal_bin in \
+              "$app/Contents/MacOS/OPLFleetBridge" \
+              "$app/Contents/Helpers/OPL Pulse Fuel.app/Contents/MacOS/OPLPulseFuelPlugin" \
+              "$app/Contents/Helpers/OPL Fleet Link.app/Contents/MacOS/OPLFleetLinkPlugin" \
+              "$app/Contents/Helpers/OPL Fleet Host.app/Contents/MacOS/OPLFleetHostPlugin" \
+              "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager" \
+              "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync" \
+              "$app/Contents/Helpers/opl-crossdesk-host"; do
+              /usr/bin/lipo "$universal_bin" -verify_arch arm64
+              /usr/bin/lipo "$universal_bin" -verify_arch x86_64
+            done
+            if [[ "$variant" == "standalone" ]]; then
+              /usr/bin/lipo "$app/Contents/Helpers/node" -verify_arch arm64
+              /usr/bin/lipo "$app/Contents/Helpers/node" -verify_arch x86_64
+            fi
+            /usr/bin/lipo "$app/Contents/Resources/link-host/node_modules/@roamhq/wrtc-darwin-arm64/wrtc.node" -verify_arch arm64
+            /usr/bin/lipo "$app/Contents/Resources/link-host/node_modules/@roamhq/wrtc-darwin-x64/wrtc.node" -verify_arch x86_64
           done
 
       - name: Upload macOS release artifact
@@ -547,7 +568,7 @@ jobs:
 
   verify:
     if: ${{ github.event_name == 'release' && !github.event.release.prerelease }}
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -595,6 +616,8 @@ jobs:
           assert enclosure.get("url") == url
           assert enclosure.get("length") == str(os.path.getsize(dmg))
           assert enclosure.get(f"{{{namespace['sparkle']}}}edSignature")
+          hw_req = (item.findtext("sparkle:hardwareRequirements", namespaces=namespace) or "").strip()
+          assert hw_req != "arm64", f"Universal appcast must not restrict hardwareRequirements to {hw_req}"
           PY
 
           /usr/bin/codesign --verify --strict "$dmg"
@@ -602,7 +625,8 @@ jobs:
           /usr/bin/ditto -x -k "$zip" standalone
           mkdir embedded
           tar -xf "$archive" -C embedded
-          for app in {standalone,embedded}/"OPL Fleet Bridge.app"; do
+          for variant in standalone embedded; do
+            app="$variant/OPL Fleet Bridge.app"
             test "$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
             test "$(/usr/bin/plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = "$build"
             python3 - "$app/Contents/Info.plist" <<'PY'
@@ -613,11 +637,29 @@ jobs:
           info = plistlib.loads(Path(sys.argv[1]).read_bytes())
           assert info.get("CFBundleAllowMixedLocalizations") is True
           assert str(info.get("CFBundleDevelopmentRegion") or "").strip()
+          assert str(info.get("NSScreenCaptureUsageDescription") or "").strip()
           locs = info.get("CFBundleLocalizations") or []
           assert {"zh-Hans", "zh_CN", "en"}.issubset(locs), locs
           PY
             /usr/bin/codesign --verify --deep --strict "$app"
             xcrun stapler validate "$app"
+            for universal_bin in \
+              "$app/Contents/MacOS/OPLFleetBridge" \
+              "$app/Contents/Helpers/OPL Pulse Fuel.app/Contents/MacOS/OPLPulseFuelPlugin" \
+              "$app/Contents/Helpers/OPL Fleet Link.app/Contents/MacOS/OPLFleetLinkPlugin" \
+              "$app/Contents/Helpers/OPL Fleet Host.app/Contents/MacOS/OPLFleetHostPlugin" \
+              "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager" \
+              "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync" \
+              "$app/Contents/Helpers/opl-crossdesk-host"; do
+              /usr/bin/lipo "$universal_bin" -verify_arch arm64
+              /usr/bin/lipo "$universal_bin" -verify_arch x86_64
+            done
+            if [[ "$variant" == "standalone" ]]; then
+              /usr/bin/lipo "$app/Contents/Helpers/node" -verify_arch arm64
+              /usr/bin/lipo "$app/Contents/Helpers/node" -verify_arch x86_64
+            fi
+            /usr/bin/lipo "$app/Contents/Resources/link-host/node_modules/@roamhq/wrtc-darwin-arm64/wrtc.node" -verify_arch arm64
+            /usr/bin/lipo "$app/Contents/Resources/link-host/node_modules/@roamhq/wrtc-darwin-x64/wrtc.node" -verify_arch x86_64
           done
 
   sync-release-notes:

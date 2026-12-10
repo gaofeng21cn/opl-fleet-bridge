@@ -197,7 +197,7 @@ internal sealed class BridgeHostPayload
 
 internal sealed class BridgeViewState
 {
-    public string Version { get; init; } = "1.0.19";
+    public string Version { get; init; } = "1.0.20";
     public UsageSnapshot Usage { get; init; } = UsageSnapshot.Empty(DateTimeOffset.Now, CollectionStatus.SessionsDirectoryMissing);
     public Dictionary<string, bool> EnabledModules { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public BridgeLinkPayload? Link { get; init; }

@@ -64,6 +64,7 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "windows") | Out-Null
     Copy-Item (Join-Path $WindowsDir "gateway-worker.mjs") (Join-Path $StageDir "windows\gateway-worker.mjs")
     Copy-Item (Join-Path $WindowsDir "link-bridge-sync.mjs") (Join-Path $StageDir "windows\link-bridge-sync.mjs")
+    Copy-Item (Join-Path $WindowsDir "install-crossdesk-service.ps1") (Join-Path $StageDir "windows\install-crossdesk-service.ps1")
     Copy-Item (Join-Path $WindowsDir "modules.json") (Join-Path $StageDir "windows\modules.json")
 
     # Stage modules/fleet-link/host production closure
@@ -103,16 +104,24 @@ try {
     Copy-Item (Join-Path $SrcFleetHost "package.json") (Join-Path $StageFleetHost "package.json")
     Copy-Item -Recurse (Join-Path $SrcFleetHost "src") (Join-Path $StageFleetHost "src")
 
-    # Stage bundled headless opl-crossdesk-host helper when configured
+    # Stage bundled headless opl-crossdesk-host helper & Windows Service payload when configured
     $ResolvedCrossDeskHost = if ($CrossDeskHostBinary) { $CrossDeskHostBinary } else { $env:OPL_BRIDGE_CROSSDESK_HOST_BINARY }
     $StageCrossDeskDir = Join-Path $StageDir "helpers\crossdesk-host"
     $CrossDeskManifestPath = Join-Path $RootDir "scripts\crossdesk-host-manifest.json"
+    $CrossDeskBinaries = @("opl-crossdesk-host.exe", "opl-crossdesk-service.exe", "crossdesk_session_helper.exe", "wgc_plugin.dll")
     if ($ResolvedCrossDeskHost -and (Test-Path $ResolvedCrossDeskHost)) {
         New-Item -ItemType Directory -Force -Path $StageCrossDeskDir | Out-Null
         Copy-Item $ResolvedCrossDeskHost (Join-Path $StageCrossDeskDir "opl-crossdesk-host.exe")
-        $SiblingPlugin = Join-Path (Split-Path -Parent $ResolvedCrossDeskHost) "wgc_plugin.dll"
-        if (Test-Path $SiblingPlugin) {
-            Copy-Item $SiblingPlugin (Join-Path $StageCrossDeskDir "wgc_plugin.dll")
+        $SourceDir = Split-Path -Parent $ResolvedCrossDeskHost
+        foreach ($SiblingName in @("opl-crossdesk-service.exe", "crossdesk_session_helper.exe", "wgc_plugin.dll")) {
+            $SiblingPath = Join-Path $SourceDir $SiblingName
+            if (Test-Path $SiblingPath) {
+                Copy-Item $SiblingPath (Join-Path $StageCrossDeskDir $SiblingName)
+            }
+        }
+        $SiblingUsb = Join-Path $SourceDir "usbmmidd_v2"
+        if (Test-Path $SiblingUsb) {
+            Copy-Item -Recurse -Force $SiblingUsb (Join-Path $StageCrossDeskDir "usbmmidd_v2")
         }
     } elseif (($env:OPL_BRIDGE_SKIP_CROSSDESK_HOST -ne "1") -and (Test-Path $CrossDeskManifestPath)) {
         $ManifestData = Get-Content $CrossDeskManifestPath -Raw | ConvertFrom-Json
@@ -128,8 +137,12 @@ try {
             if (Test-Path $CdExtract) { Remove-Item -Recurse -Force $CdExtract }
             Expand-Archive -Path $CdZip -DestinationPath $CdExtract -Force
             New-Item -ItemType Directory -Force -Path $StageCrossDeskDir | Out-Null
-            Get-ChildItem $CdExtract -Recurse -File | Where-Object { $_.Name -in @("opl-crossdesk-host.exe", "wgc_plugin.dll") } | ForEach-Object {
+            Get-ChildItem $CdExtract -Recurse -File | Where-Object { $_.Name -in $CrossDeskBinaries } | ForEach-Object {
                 Copy-Item $_.FullName (Join-Path $StageCrossDeskDir $_.Name)
+            }
+            $ExtractedUsb = Get-ChildItem $CdExtract -Recurse -Directory -Filter "usbmmidd_v2" | Select-Object -First 1
+            if ($ExtractedUsb) {
+                Copy-Item -Recurse -Force $ExtractedUsb.FullName (Join-Path $StageCrossDeskDir "usbmmidd_v2")
             }
             Remove-Item -Recurse -Force $CdExtract -ErrorAction SilentlyContinue
         }
