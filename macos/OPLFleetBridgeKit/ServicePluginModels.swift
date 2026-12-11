@@ -1,0 +1,494 @@
+#if os(macOS)
+import Foundation
+import OPLMacMenuBarKit
+
+public enum ServicePluginCategory: String, Codable, CaseIterable, Identifiable, Sendable {
+    case infrastructure = "infrastructure"
+    case daemon = "daemon"
+    case personal = "personal"
+    case scheduled = "scheduled"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .infrastructure: return "基础设施"
+        case .daemon: return "常驻服务"
+        case .personal: return "本机工具"
+        case .scheduled: return "定时任务"
+        }
+    }
+
+    public var sortOrder: Int {
+        switch self {
+        case .infrastructure: return 0
+        case .daemon: return 1
+        case .personal: return 2
+        case .scheduled: return 3
+        }
+    }
+}
+
+public enum ServicePluginDriver: String, Codable, Equatable, Sendable {
+    case process = "process"
+    case launchd = "launchd"
+
+    public var badgeTitle: String {
+        switch self {
+        case .process: return "进程托管"
+        case .launchd: return "Launchd"
+        }
+    }
+}
+
+public struct ServicePluginProcessSpec: Codable, Equatable, Sendable {
+    public var name: String
+    public var executable: String
+    public var arguments: [String]
+    public var workingDirectory: String?
+    public var environment: [String: String]
+    public var logPath: String?
+    public var stderrLogPath: String?
+    public var restartDelaySeconds: Double
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case executable
+        case arguments
+        case workingDirectory = "working_directory"
+        case environment
+        case logPath = "log_path"
+        case stderrLogPath = "stderr_log_path"
+        case restartDelaySeconds = "restart_delay_seconds"
+    }
+
+    public init(
+        name: String,
+        executable: String,
+        arguments: [String] = [],
+        workingDirectory: String? = nil,
+        environment: [String: String] = [:],
+        logPath: String? = nil,
+        stderrLogPath: String? = nil,
+        restartDelaySeconds: Double = 3.0
+    ) {
+        self.name = name
+        self.executable = executable
+        self.arguments = arguments
+        self.workingDirectory = workingDirectory
+        self.environment = environment
+        self.logPath = logPath
+        self.stderrLogPath = stderrLogPath
+        self.restartDelaySeconds = restartDelaySeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.executable = try c.decode(String.self, forKey: .executable)
+        self.arguments = try c.decodeIfPresent([String].self, forKey: .arguments) ?? []
+        self.workingDirectory = try c.decodeIfPresent(String.self, forKey: .workingDirectory)
+        self.environment = try c.decodeIfPresent([String: String].self, forKey: .environment) ?? [:]
+        self.logPath = try c.decodeIfPresent(String.self, forKey: .logPath)
+        self.stderrLogPath = try c.decodeIfPresent(String.self, forKey: .stderrLogPath)
+        self.restartDelaySeconds = max(1.0, try c.decodeIfPresent(Double.self, forKey: .restartDelaySeconds) ?? 3.0)
+    }
+}
+
+public struct ServicePluginLaunchdSpec: Codable, Equatable, Sendable {
+    public var label: String
+    public var plistPath: String?
+    public var kind: String?
+    public var allowRunNow: Bool
+    public var runNowCommand: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case plistPath = "plist_path"
+        case kind
+        case allowRunNow = "allow_run_now"
+        case runNowCommand = "run_now_command"
+    }
+
+    public init(
+        label: String,
+        plistPath: String? = nil,
+        kind: String? = nil,
+        allowRunNow: Bool = false,
+        runNowCommand: [String]? = nil
+    ) {
+        self.label = label
+        self.plistPath = plistPath
+        self.kind = kind
+        self.allowRunNow = allowRunNow
+        self.runNowCommand = runNowCommand
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.label = try c.decode(String.self, forKey: .label)
+        self.plistPath = try c.decodeIfPresent(String.self, forKey: .plistPath)
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        self.allowRunNow = try c.decodeIfPresent(Bool.self, forKey: .allowRunNow) ?? false
+        self.runNowCommand = try c.decodeIfPresent([String].self, forKey: .runNowCommand)
+    }
+}
+
+public struct ServicePluginEndpoint: Codable, Equatable, Sendable {
+    public var host: String
+    public var port: Int
+    public var label: String?
+
+    public init(host: String, port: Int, label: String? = nil) {
+        self.host = host
+        self.port = port
+        self.label = label
+    }
+}
+
+public struct ServicePluginHealthSpec: Codable, Equatable, Sendable {
+    public var type: String
+    public var url: String?
+    public var host: String?
+    public var port: Int?
+    public var endpoints: [ServicePluginEndpoint]?
+    public var receiptPath: String?
+    public var staleHours: Double?
+    public var timeoutSeconds: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case type
+        case url
+        case host
+        case port
+        case endpoints
+        case receiptPath = "receipt_path"
+        case staleHours = "stale_hours"
+        case timeoutSeconds = "timeout_seconds"
+    }
+
+    public init(
+        type: String,
+        url: String? = nil,
+        host: String? = nil,
+        port: Int? = nil,
+        endpoints: [ServicePluginEndpoint]? = nil,
+        receiptPath: String? = nil,
+        staleHours: Double? = nil,
+        timeoutSeconds: Double? = nil
+    ) {
+        self.type = type
+        self.url = url
+        self.host = host
+        self.port = port
+        self.endpoints = endpoints
+        self.receiptPath = receiptPath
+        self.staleHours = staleHours
+        self.timeoutSeconds = timeoutSeconds
+    }
+}
+
+public struct ServicePluginManifest: Codable, Equatable, Identifiable, Sendable {
+    public var schema: String?
+    public var id: String
+    public var title: String
+    public var summary: String
+    public var category: ServicePluginCategory
+    public var symbol: String?
+    public var enabledByDefault: Bool
+    public var driver: ServicePluginDriver
+    public var processes: [ServicePluginProcessSpec]
+    public var launchd: ServicePluginLaunchdSpec?
+    public var health: ServicePluginHealthSpec?
+    public var logPath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case schema
+        case id
+        case title
+        case summary
+        case category
+        case symbol
+        case enabledByDefault = "enabled_by_default"
+        case driver
+        case processes
+        case launchd
+        case health
+        case logPath = "log_path"
+    }
+
+    public init(
+        schema: String? = "opl.fleet.bridge.service_plugin.v1",
+        id: String,
+        title: String,
+        summary: String,
+        category: ServicePluginCategory,
+        symbol: String? = nil,
+        enabledByDefault: Bool = true,
+        driver: ServicePluginDriver,
+        processes: [ServicePluginProcessSpec] = [],
+        launchd: ServicePluginLaunchdSpec? = nil,
+        health: ServicePluginHealthSpec? = nil,
+        logPath: String? = nil
+    ) {
+        self.schema = schema
+        self.id = id
+        self.title = title
+        self.summary = summary
+        self.category = category
+        self.symbol = symbol
+        self.enabledByDefault = enabledByDefault
+        self.driver = driver
+        self.processes = processes
+        self.launchd = launchd
+        self.health = health
+        self.logPath = logPath
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schema = try c.decodeIfPresent(String.self, forKey: .schema)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.title = try c.decode(String.self, forKey: .title)
+        self.summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        self.category = try c.decodeIfPresent(ServicePluginCategory.self, forKey: .category) ?? .personal
+        self.symbol = try c.decodeIfPresent(String.self, forKey: .symbol)
+        self.enabledByDefault = try c.decodeIfPresent(Bool.self, forKey: .enabledByDefault) ?? true
+        self.driver = try c.decode(ServicePluginDriver.self, forKey: .driver)
+        self.processes = try c.decodeIfPresent([ServicePluginProcessSpec].self, forKey: .processes) ?? []
+        self.launchd = try c.decodeIfPresent(ServicePluginLaunchdSpec.self, forKey: .launchd)
+        self.health = try c.decodeIfPresent(ServicePluginHealthSpec.self, forKey: .health)
+        self.logPath = try c.decodeIfPresent(String.self, forKey: .logPath)
+    }
+
+    public var resolvedSymbol: String {
+        if let symbol, !symbol.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return symbol
+        }
+        switch category {
+        case .infrastructure: return "server.rack"
+        case .daemon: return "bolt.horizontal.circle"
+        case .personal: return "wrench.and.screwdriver"
+        case .scheduled: return "clock.arrow.circlepath"
+        }
+    }
+}
+
+public enum ServicePluginHealthState: String, Codable, Equatable, Sendable {
+    case healthy = "healthy"
+    case degraded = "degraded"
+    case failed = "failed"
+    case starting = "starting"
+    case stopped = "stopped"
+
+    public var isAttention: Bool {
+        self == .failed || self == .degraded
+    }
+}
+
+public struct ServicePluginRuntimeStatus: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var title: String
+    public var summary: String
+    public var category: ServicePluginCategory
+    public var symbol: String
+    public var driver: ServicePluginDriver
+    public var enabled: Bool
+    public var state: ServicePluginHealthState
+    public var detail: String
+    public var pids: [Int32]
+    public var logPath: String?
+    public var canRestart: Bool
+    public var canRunNow: Bool
+    public var updatedAt: Date
+
+    public init(
+        id: String,
+        title: String,
+        summary: String,
+        category: ServicePluginCategory,
+        symbol: String,
+        driver: ServicePluginDriver,
+        enabled: Bool,
+        state: ServicePluginHealthState,
+        detail: String,
+        pids: [Int32] = [],
+        logPath: String? = nil,
+        canRestart: Bool = false,
+        canRunNow: Bool = false,
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.summary = summary
+        self.category = category
+        self.symbol = symbol
+        self.driver = driver
+        self.enabled = enabled
+        self.state = state
+        self.detail = detail
+        self.pids = pids
+        self.logPath = logPath
+        self.canRestart = canRestart
+        self.canRunNow = canRunNow
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct ServicePluginSnapshot: Codable, Equatable, Sendable {
+    public var schema: String
+    public var updatedAt: Date
+    public var bridgePid: Int32
+    public var plugins: [ServicePluginRuntimeStatus]
+
+    enum CodingKeys: String, CodingKey {
+        case schema
+        case updatedAt = "updated_at"
+        case bridgePid = "bridge_pid"
+        case plugins
+    }
+
+    public init(
+        schema: String = "opl.fleet.bridge.service_plugins.v1",
+        updatedAt: Date = Date(),
+        bridgePid: Int32,
+        plugins: [ServicePluginRuntimeStatus]
+    ) {
+        self.schema = schema
+        self.updatedAt = updatedAt
+        self.bridgePid = bridgePid
+        self.plugins = plugins
+    }
+}
+
+private struct ServicePluginStateEnvelope: Codable {
+    var schema: String = "opl.fleet.bridge.service_plugins_state.v1"
+    var enabled: [String: Bool]
+    var updatedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case schema
+        case enabled
+        case updatedAt = "updated_at"
+    }
+}
+
+public struct ServicePluginConfigStore: Sendable {
+    public let pluginsDirectoryURL: URL
+    public let stateFileURL: URL
+    public let statusSnapshotFileURL: URL
+
+    public static func defaultPluginsDirectoryURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        if let override = environment["OPL_FLEET_BRIDGE_PLUGINS_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return URL(fileURLWithPath: expandTilde(override, home: environment["HOME"] ?? NSHomeDirectory()), isDirectory: true)
+        }
+        let homeURL = URL(fileURLWithPath: environment["HOME"] ?? NSHomeDirectory(), isDirectory: true)
+        return OPLPaths.configDir(
+            slug: "opl-fleet-bridge",
+            homeDirectory: homeURL,
+            environment: environment
+        ).appendingPathComponent("plugins", isDirectory: true)
+    }
+
+    public init(
+        pluginsDirectoryURL: URL = ServicePluginConfigStore.defaultPluginsDirectoryURL(),
+        bridgeStateDirectoryURL: URL = FleetBridgeBus.defaultBaseDirectoryURL()
+    ) {
+        self.pluginsDirectoryURL = pluginsDirectoryURL
+        self.stateFileURL = bridgeStateDirectoryURL.appendingPathComponent("service-plugins-state.json", isDirectory: false)
+        self.statusSnapshotFileURL = bridgeStateDirectoryURL.appendingPathComponent("service-plugins-status.json", isDirectory: false)
+    }
+
+    public static func expandTilde(_ path: String, home: String = NSHomeDirectory()) -> String {
+        if path == "~" { return home }
+        if path.hasPrefix("~/") {
+            return home + "/" + path.dropFirst(2)
+        }
+        return path
+    }
+
+    public func loadManifests(fileManager: FileManager = .default) -> [ServicePluginManifest] {
+        guard let urls = try? fileManager.contentsOfDirectory(
+            at: pluginsDirectoryURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        let decoder = JSONDecoder()
+        var manifests: [ServicePluginManifest] = []
+        var seenIDs = Set<String>()
+        for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard url.pathExtension.lowercased() == "json",
+                  let data = try? Data(contentsOf: url),
+                  let manifest = try? decoder.decode(ServicePluginManifest.self, from: data),
+                  !manifest.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  seenIDs.insert(manifest.id).inserted else {
+                continue
+            }
+            manifests.append(manifest)
+        }
+        return manifests.sorted { lhs, rhs in
+            if lhs.category.sortOrder != rhs.category.sortOrder {
+                return lhs.category.sortOrder < rhs.category.sortOrder
+            }
+            return lhs.title.localizedStandardCompare(rhs.title) == .orderedAscending
+        }
+    }
+
+    public func readEnabledOverrides() -> [String: Bool] {
+        guard let data = try? Data(contentsOf: stateFileURL) else {
+            return [:]
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let envelope = try? decoder.decode(ServicePluginStateEnvelope.self, from: data) {
+            return envelope.enabled
+        }
+        if let raw = try? JSONDecoder().decode([String: Bool].self, from: data) {
+            return raw
+        }
+        return [:]
+    }
+
+    public func isEnabled(_ manifest: ServicePluginManifest, overrides: [String: Bool]) -> Bool {
+        overrides[manifest.id] ?? manifest.enabledByDefault
+    }
+
+    public func writeEnabledOverrides(_ overrides: [String: Bool]) throws {
+        let envelope = ServicePluginStateEnvelope(enabled: overrides, updatedAt: Date())
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        try atomicWrite(encoder.encode(envelope), to: stateFileURL)
+    }
+
+    public func writeStatusSnapshot(_ snapshot: ServicePluginSnapshot) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        try atomicWrite(encoder.encode(snapshot), to: statusSnapshotFileURL)
+    }
+
+    private func atomicWrite(_ data: Data, to targetURL: URL) throws {
+        let fm = FileManager.default
+        let dir = targetURL.deletingLastPathComponent()
+        if !fm.fileExists(atPath: dir.path) {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        let tempURL = dir.appendingPathComponent(".\(targetURL.lastPathComponent).tmp.\(UUID().uuidString)")
+        try data.write(to: tempURL)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
+        if fm.fileExists(atPath: targetURL.path) {
+            _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL)
+        } else {
+            try fm.moveItem(at: tempURL, to: targetURL)
+        }
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
+    }
+}
+#endif

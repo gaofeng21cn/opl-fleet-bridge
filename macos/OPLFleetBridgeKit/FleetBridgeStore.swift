@@ -627,6 +627,7 @@ public struct FleetBridgeState: Equatable, Sendable {
     public let agentPayload: FleetAgentSlotPayload?
     public let linkPayload: FleetLinkSlotPayload?
     public let gatewayPayload: FleetGatewaySlotPayload?
+    public let servicePlugins: [ServicePluginRuntimeStatus]
     public let stripText: String
     public let statusSymbolName: String
     public let hasAttentionWarning: Bool
@@ -672,10 +673,12 @@ public enum FleetBridgeElection {
     public static func evaluate(
         selfSlot: FleetBridgeSlotID,
         preferences: FleetBridgePreferences,
-        slots: [FleetBridgeSlotID: FleetBridgeSlotEnvelope]
+        slots: [FleetBridgeSlotID: FleetBridgeSlotEnvelope],
+        servicePlugins: [ServicePluginRuntimeStatus] = []
     ) -> FleetBridgeState {
         evaluate(selfSlot: selfSlot, cooperationEnabled: preferences.cooperationEnabled,
-                 stripMode: preferences.stripMode, slots: slots, enabledPlugins: preferences.enabledPlugins)
+                 stripMode: preferences.stripMode, slots: slots, enabledPlugins: preferences.enabledPlugins,
+                 servicePlugins: servicePlugins)
     }
 
     public static func evaluate(
@@ -683,7 +686,8 @@ public enum FleetBridgeElection {
         cooperationEnabled: Bool = true,
         stripMode: FleetBridgeStripMode = .throughput,
         slots: [FleetBridgeSlotID: FleetBridgeSlotEnvelope],
-        enabledPlugins: Set<FleetBridgePluginID> = Set(FleetBridgePluginID.allCases)
+        enabledPlugins: Set<FleetBridgePluginID> = Set(FleetBridgePluginID.allCases),
+        servicePlugins: [ServicePluginRuntimeStatus] = []
     ) -> FleetBridgeState {
         let leadCandidates = slots.values
             .filter { $0.canLead }
@@ -715,6 +719,7 @@ public enum FleetBridgeElection {
             if enabledPlugins.contains(.pulseFuel) || enabledPlugins.contains(.gateway) { detectedTabs.append(.fuel) }
             if enabledPlugins.contains(.fleetLink) { detectedTabs.append(.link) }
             if enabledPlugins.contains(.fleetHost) { detectedTabs.append(.fleet) }
+            if !servicePlugins.isEmpty { detectedTabs.append(.services) }
         } else {
             if agent != nil || gateway != nil { detectedTabs.append(.fuel) }
             if link != nil { detectedTabs.append(.link) }
@@ -730,7 +735,7 @@ public enum FleetBridgeElection {
         }
 
         let isUnified = isBridge || (cooperationEnabled && (detectedTabs.count >= 2 || selfSlot == .host))
-        let tabs: [FleetBridgeTab] = isUnified && !isBridge ? FleetBridgeTab.allCases : detectedTabs
+        let tabs: [FleetBridgeTab] = isUnified && !isBridge ? [.fuel, .link, .fleet] : detectedTabs
         let strip = buildStripSummary(
             selfSlot: selfSlot,
             isUnified: isUnified,
@@ -741,9 +746,11 @@ public enum FleetBridgeElection {
             gateway: gateway
         )
 
+        let hasServiceWarning = servicePlugins.contains { $0.enabled && $0.state.isAttention }
         let hasWarning = (host?.daemonAlive == false) || (host?.fdaGranted == false)
             || ((host?.flowNeedsActionCount ?? 0) > 0)
             || ((host?.flowBlockedCount ?? 0) > 0)
+            || hasServiceWarning
 
         let symbol: String
         if let host, !host.daemonAlive {
@@ -771,6 +778,7 @@ public enum FleetBridgeElection {
             agentPayload: agent,
             linkPayload: link,
             gatewayPayload: gateway,
+            servicePlugins: isBridge ? servicePlugins : [],
             stripText: strip,
             statusSymbolName: symbol,
             hasAttentionWarning: hasWarning
