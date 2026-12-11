@@ -1771,3 +1771,124 @@ test('requestDaemon retries seamlessly across restart gap when token exists and 
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('Regression (SM-015 & SM-016): early cancelJob during runTurn setup aborts turn on start, and persisted codex_app_server running jobs become interrupted on restart', async () => {
+  const { JobManager } = await import('../src/job-store.ts');
+  const stateDir = `/tmp/opl-bridge-test-${process.pid}-sm015-016`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(stateDir, 'jobs'), { recursive: true, mode: 0o700 });
+
+  const zombieId = 'job_zombie_codex_app_server';
+  const zombieMetaPath = path.join(stateDir, 'jobs', `${zombieId}.json`);
+  const zombieLogPath = path.join(stateDir, 'jobs', `${zombieId}.log`);
+  fs.writeFileSync(zombieLogPath, 'partial stream output\n', { mode: 0o600 });
+  fs.writeFileSync(
+    zombieMetaPath,
+    JSON.stringify({
+      id: zombieId,
+      backend: 'codex',
+      transport: 'codex_app_server',
+      workdir: REPO_DIR,
+      prompt_preview: 'zombie test',
+      sandbox: 'workspace-write',
+      model: null,
+      reasoning_effort: null,
+      profile: null,
+      thread_id: '01a22fa0-0000-0000-0000-000000000099',
+      thread_uri: 'codex://threads/01a22fa0-0000-0000-0000-000000000099',
+      turn_id: 'turn_99',
+      status: 'running',
+      pid: process.pid,
+      exit_code: null,
+      signal: null,
+      started_at: new Date(Date.now() - 30_000).toISOString(),
+      finished_at: null,
+      timeout_sec: null,
+      auto_archive: false,
+      thread_archived: false,
+      log_path: zombieLogPath,
+      meta_path: zombieMetaPath,
+      git_summary: null,
+      error: null,
+    }),
+    { mode: 0o600 },
+  );
+
+  const slowSetupServer = path.join(stateDir, 'mock-slow-setup-codex.mjs');
+  const interruptRecordPath = path.join(stateDir, 'interrupted.log');
+  fs.writeFileSync(
+    slowSetupServer,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { serverInfo: { name: 'mock-slow-setup' } } });
+    return;
+  }
+  if (msg.method === 'thread/start') {
+    setTimeout(() => {
+      send({ id: msg.id, result: { thread: { id: '01a22fd0-0000-0000-0000-000000000001' } } });
+    }, 120);
+    return;
+  }
+  if (msg.method === 'turn/start') {
+    send({ id: msg.id, result: { turn: { id: 'turn_slow_1' } } });
+    return;
+  }
+  if (msg.method === 'turn/interrupt') {
+    fs.appendFileSync(${JSON.stringify(interruptRecordPath)}, String(msg.params?.turnId) + '\\n');
+    send({ id: msg.id, result: {} });
+    send({
+      method: 'turn/completed',
+      params: {
+        threadId: msg.params?.threadId,
+        turn: { id: msg.params?.turnId, status: 'interrupted' },
+      },
+    });
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const prevCodexBin = process.env.CODEX_BIN;
+  const prevCodexArgs = process.env.CODEX_APP_SERVER_ARGS;
+  process.env.CODEX_BIN = process.execPath;
+  process.env.CODEX_APP_SERVER_ARGS = slowSetupServer;
+
+  const mgr = new JobManager(stateDir);
+  try {
+    const recovered = mgr.getJobStatus(zombieId);
+    assert.equal(recovered.status, 'interrupted');
+    assert.match(recovered.error || '', /detached across daemon restart/i);
+
+    const started = mgr.startJob({
+      backend: 'codex',
+      workdir: REPO_DIR,
+      prompt: 'cancel-during-handshake',
+      autoArchive: false,
+    });
+    const cancelledView = mgr.cancelJob(started.id);
+    assert.equal(cancelledView.status, 'cancelled');
+
+    for (let i = 0; i < 40; i++) {
+      if (fs.existsSync(interruptRecordPath)) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(fs.existsSync(interruptRecordPath), true, 'Expected delayed runTurn to immediately fire turn/interrupt');
+    assert.equal(fs.readFileSync(interruptRecordPath, 'utf8').trim(), 'turn_slow_1');
+  } finally {
+    await mgr.shutdown();
+    if (prevCodexBin === undefined) delete process.env.CODEX_BIN;
+    else process.env.CODEX_BIN = prevCodexBin;
+    if (prevCodexArgs === undefined) delete process.env.CODEX_APP_SERVER_ARGS;
+    else process.env.CODEX_APP_SERVER_ARGS = prevCodexArgs;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+

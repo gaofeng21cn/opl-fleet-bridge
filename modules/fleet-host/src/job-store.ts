@@ -120,6 +120,7 @@ export interface JobOutputResult {
 interface AppServerRunnerState {
   client: CodexAppServerClient;
   interrupt: (() => Promise<void>) | null;
+  interruptRequested: boolean;
 }
 
 function envPositiveInt(name: string, fallback: number): number {
@@ -302,10 +303,17 @@ export class JobManager {
         const raw = fs.readFileSync(path.join(this.jobsDir, file), 'utf8');
         const job = JSON.parse(raw) as JobRecord;
         if (!job?.id) continue;
-        if (job.status === 'running' && !isPidAlive(job.pid)) {
+        if (
+          job.status === 'running' &&
+          (job.transport === 'codex_app_server' || !isPidAlive(job.pid))
+        ) {
           job.status = 'interrupted';
           job.finished_at = job.finished_at || new Date().toISOString();
-          job.error = job.error || 'Process exited while MCP server was offline.';
+          job.error =
+            job.error ||
+            (job.transport === 'codex_app_server'
+              ? 'Codex app-server RPC stream detached across daemon restart.'
+              : 'Process exited while MCP server was offline.');
           this._persistMeta(job);
         }
         this.jobs.set(job.id, job);
@@ -428,6 +436,10 @@ export class JobManager {
     const runningJob = normalized
       ? [...this.jobs.values()].find((j) => j.status === 'running' && j.thread_id === normalized)
       : null;
+    if (runningJob) {
+      const runner = this.appServerRunners.get(runningJob.id);
+      if (runner) runner.interruptRequested = true;
+    }
     const resolvedTurnId = turnId || runningJob?.turn_id || null;
     const result = await client.interruptThread(threadId, { turnId: resolvedTurnId });
     if (runningJob && runningJob.status === 'running') {
@@ -669,7 +681,7 @@ export class JobManager {
     const maxLogBytes = envPositiveInt('OPL_BRIDGE_MAX_LOG_BYTES', DEFAULT_MAX_LOG_BYTES);
     const logStream = createCappedLogWriter(job.log_path, maxLogBytes);
 
-    const runnerState: AppServerRunnerState = { client, interrupt: null };
+    const runnerState: AppServerRunnerState = { client, interrupt: null, interruptRequested: false };
     this.jobs.set(job.id, job);
     this.appServerRunners.set(job.id, runnerState);
     this._persistMeta(job);
@@ -721,6 +733,9 @@ export class JobManager {
         runnerState.interrupt = run.interrupt;
         if (client.process?.pid) job.pid = client.process.pid;
         this._persistMeta(job);
+        if (runnerState.interruptRequested || job.status !== 'running') {
+          await run.interrupt().catch(() => {});
+        }
 
         const completed = await run.completion;
         if (completed.threadId) job.thread_id = completed.threadId;
@@ -873,6 +888,7 @@ export class JobManager {
   async _interruptAppServerRunner(jobId: string): Promise<void> {
     const runner = this.appServerRunners.get(jobId);
     if (!runner) return;
+    runner.interruptRequested = true;
     try {
       await runner.interrupt?.();
     } catch {
