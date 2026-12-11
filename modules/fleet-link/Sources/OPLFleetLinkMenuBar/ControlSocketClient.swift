@@ -113,10 +113,14 @@ public final class ControlSocketClient: @unchecked Sendable {
         )
     }
 
-    public func reuseOplAccount() async throws {
+    public func reuseOplAccount(accessToken: String? = nil) async throws {
+        var params: [String: AnyCodableValue] = ["mode": AnyCodableValue("reuse_opl")]
+        if let token = accessToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            params["accessToken"] = AnyCodableValue(token)
+        }
         _ = try await invokeRaw(
             command: "authorizeAccount",
-            params: ["mode": AnyCodableValue("reuse_opl")],
+            params: params,
             timeout: 45.0
         )
     }

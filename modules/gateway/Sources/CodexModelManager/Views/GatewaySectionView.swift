@@ -5,6 +5,7 @@ struct GatewaySectionView: View {
     @ObservedObject var gatewayStore: GatewayCompanionStore
     @State private var emailInput: String = ""
     @State private var passwordInput: String = ""
+    @State private var totpCodeInput: String = ""
     @State private var customBaseURL: String = ""
     @State private var showEndpointOverride = false
 
@@ -72,55 +73,106 @@ struct GatewaySectionView: View {
 
     private var loginSection: some View {
         Section {
-            TextField("账户邮箱", text: $emailInput, prompt: Text("name@example.com"))
-                .textContentType(.username)
-
-            SecureField("登录密码", text: $passwordInput, prompt: Text("仅换取会话令牌，不保存明文密码"))
-                .textContentType(.password)
-                .onSubmit { submitLogin() }
-
-            DisclosureGroup("控制面端点", isExpanded: $showEndpointOverride) {
-                LabeledContent("服务地址") {
-                    HStack(spacing: 8) {
-                        TextField(OPLGatewayControlClient.defaultControlBaseURL, text: $customBaseURL)
-                            .multilineTextAlignment(.trailing)
-                            .font(.caption.monospaced())
-                        Button("恢复默认") {
-                            customBaseURL = OPLGatewayControlClient.defaultControlBaseURL
-                        }
-                        .controlSize(.small)
+            if gatewayStore.localOplReusable && gatewayStore.pending2FAToken == nil {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("检测到本机已登录 One Person Lab")
+                            .fontWeight(.medium)
+                        Text("可一键复用本机 OPL Cloud 会话并同步网关密钥与 OPL Link 远控")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    Button {
+                        Task { await gatewayStore.reuseLocalOPLAccount() }
+                    } label: {
+                        if gatewayStore.isSigningIn {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("复用本机 OPL Cloud 账号")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(gatewayStore.isSigningIn)
                 }
             }
 
-            HStack {
-                Text("本机标识：\(gatewayStore.state.hostIdentifier)")
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
+            if gatewayStore.pending2FAToken != nil {
+                TextField("6 位两步验证码", text: $totpCodeInput, prompt: Text("123456"))
+                    .onSubmit { submitTwoFactor() }
 
-                Spacer()
+                HStack {
+                    Button("返回重新登录") {
+                        totpCodeInput = ""
+                        gatewayStore.cancelPendingSignIn()
+                    }
+                    Spacer()
+                    Button {
+                        submitTwoFactor()
+                    } label: {
+                        if gatewayStore.isSigningIn {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("验证并登录")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(
+                        gatewayStore.isSigningIn
+                            || totpCodeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+            } else {
+                TextField("OPL Cloud 账号邮箱", text: $emailInput, prompt: Text("name@example.com"))
+                    .textContentType(.username)
 
-                Button {
-                    submitLogin()
-                } label: {
-                    if gatewayStore.isSigningIn {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text("登录并认领本机密钥")
+                SecureField("登录密码", text: $passwordInput, prompt: Text("仅换取会话令牌，不保存明文密码"))
+                    .textContentType(.password)
+                    .onSubmit { submitLogin() }
+
+                DisclosureGroup("控制面端点", isExpanded: $showEndpointOverride) {
+                    LabeledContent("服务地址") {
+                        HStack(spacing: 8) {
+                            TextField(OPLGatewayControlClient.defaultControlBaseURL, text: $customBaseURL)
+                                .multilineTextAlignment(.trailing)
+                                .font(.caption.monospaced())
+                            Button("恢复默认") {
+                                customBaseURL = OPLGatewayControlClient.defaultControlBaseURL
+                            }
+                            .controlSize(.small)
+                        }
                     }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(
-                    gatewayStore.isSigningIn
-                        || emailInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        || passwordInput.isEmpty
-                )
+
+                HStack {
+                    Text("本机标识：\(gatewayStore.state.hostIdentifier)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+
+                    Spacer()
+
+                    Button {
+                        submitLogin()
+                    } label: {
+                        if gatewayStore.isSigningIn {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("登录 OPL Cloud 并认领密钥")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(
+                        gatewayStore.isSigningIn
+                            || emailInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || passwordInput.isEmpty
+                    )
+                }
             }
         } header: {
-            Text("账户登录")
+            Text("OPL Cloud 账号登录（网关与远控单点互通）")
         } footer: {
-            Text("会话令牌与各协议分组 sk-* 密钥均安全存入 macOS 钥匙串。")
+            Text("会话令牌与各协议分组 sk-* 密钥均安全保存在本机 0600 凭据保险库中。")
         }
     }
 
@@ -261,6 +313,15 @@ struct GatewaySectionView: View {
                 password: pwd,
                 customBaseURL: endpoint.isEmpty ? nil : endpoint
             )
+        }
+    }
+
+    private func submitTwoFactor() {
+        let code = totpCodeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { return }
+        totpCodeInput = ""
+        Task {
+            await gatewayStore.verifyTwoFactor(code: code)
         }
     }
 

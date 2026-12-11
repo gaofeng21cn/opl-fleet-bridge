@@ -7,6 +7,8 @@ import SwiftUI
 final class GatewayCompanionStore: ObservableObject {
     @Published private(set) var state: GatewayMetadataState
     @Published private(set) var isSignedIn: Bool
+    @Published private(set) var localOplReusable: Bool
+    @Published private(set) var pending2FAToken: String?
     @Published private(set) var installationStatuses: [AgentTargetID: AgentInstallationStatus] = [:]
     @Published private(set) var planDiffs: [AgentTargetID: AgentPlanDiff] = [:]
     @Published private(set) var connectivityReports: [AgentTargetID: AgentConnectivityReport] = [:]
@@ -49,6 +51,10 @@ final class GatewayCompanionStore: ObservableObject {
 
     private var bridgeWatcher: FleetBridgeDirectoryWatcher?
 
+    private var effectiveHomeDirectory: URL {
+        environmentPathsOverride?.homeDirectory ?? AgentEnvironmentPaths.resolvedHomeDirectory()
+    }
+
     init(
         configurationURL: URL = AppConfiguration.defaultURL,
         secretStore: GatewaySecretStore? = nil,
@@ -75,9 +81,11 @@ final class GatewayCompanionStore: ObservableObject {
         } else {
             self.fleetBridgeBus = nil
         }
+        let homeURL = environmentPathsOverride?.homeDirectory ?? AgentEnvironmentPaths.resolvedHomeDirectory()
         let initial = self.metadataStore.load()
         self.state = initial
         self.isSignedIn = resolvedSecretStore.hasSession()
+        self.localOplReusable = OPLGatewayCoordinator.hasReusableLocalOPLSession(homeDirectory: homeURL)
         reloadLocalSnapshots(includePlanDiffs: includePlanDiffs)
         if listenForBridgeActions { startBridgeActionLoopIfNeeded() }
     }
@@ -113,10 +121,38 @@ final class GatewayCompanionStore: ObservableObject {
             guard !email.isEmpty, !password.isEmpty else { return }
             errorMessage = nil
             statusBannerMessage = nil
+            pending2FAToken = nil
             publishFleetGatewaySlot(forceBusy: true)
             await signIn(email: email, password: password, customBaseURL: baseURL.isEmpty ? nil : baseURL)
+        case "verify_2fa":
+            let code = (cmd.arguments["code"] ?? cmd.arguments["totp_code"] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !code.isEmpty else { return }
+            errorMessage = nil
+            statusBannerMessage = nil
+            publishFleetGatewaySlot(forceBusy: true)
+            await verifyTwoFactor(code: code)
+        case "cancel_sign_in":
+            cancelPendingSignIn()
+        case "reuse_opl_account":
+            errorMessage = nil
+            statusBannerMessage = nil
+            pending2FAToken = nil
+            publishFleetGatewaySlot(forceBusy: true)
+            await reuseLocalOPLAccount(propagateToLink: cmd.arguments["from_peer"] != "true")
+        case "provide_sso_token":
+            await provideSSOTokenToLink()
+        case "import_session":
+            let access = cmd.arguments["access_token"] ?? ""
+            let refresh = cmd.arguments["refresh_token"] ?? ""
+            guard !refresh.isEmpty else { return }
+            errorMessage = nil
+            pending2FAToken = nil
+            publishFleetGatewaySlot(forceBusy: true)
+            await importPeerSession(accessToken: access, refreshToken: refresh)
         case "sign_out":
             errorMessage = nil
+            pending2FAToken = nil
             await signOut()
         case "refresh_gateway":
             errorMessage = nil
@@ -182,6 +218,9 @@ final class GatewayCompanionStore: ObservableObject {
             }
             store.state = store.metadataStore.load()
             store.isSignedIn = store.secretStore.hasSession()
+            store.localOplReusable = OPLGatewayCoordinator.hasReusableLocalOPLSession(
+                homeDirectory: store.effectiveHomeDirectory
+            )
             store.publishFleetGatewaySlot()
             try? await Task.sleep(nanoseconds: 2_000_000_000)
         }
@@ -191,7 +230,8 @@ final class GatewayCompanionStore: ObservableObject {
         OPLGatewayCoordinator(
             secretStore: secretStore,
             metadataStore: metadataStore,
-            transport: transport
+            transport: transport,
+            homeDirectory: effectiveHomeDirectory
         )
     }
 
@@ -209,6 +249,7 @@ final class GatewayCompanionStore: ObservableObject {
     func reloadLocalSnapshots(includePlanDiffs: Bool? = nil) {
         state = metadataStore.load()
         isSignedIn = secretStore.hasSession()
+        localOplReusable = OPLGatewayCoordinator.hasReusableLocalOPLSession(homeDirectory: effectiveHomeDirectory)
         let orchestrator = makeOrchestrator()
         let statuses = orchestrator.detectAll()
         installationStatuses = Dictionary(uniqueKeysWithValues: statuses.map { ($0.targetID, $0) })
@@ -293,7 +334,10 @@ final class GatewayCompanionStore: ObservableObject {
 
         let payload = FleetGatewaySlotPayload(
             signedIn: isSignedIn || state.account != nil || !quotas.isEmpty,
+            accountEmail: profile?.email,
             accountEmailMasked: FleetBridgeBus.maskEmail(profile?.email),
+            localOplReusable: localOplReusable,
+            pending2FA: pending2FAToken != nil,
             balanceAmount: profile?.balanceAmount,
             balanceCurrency: currency,
             todayCost: usage?.todayCost,
@@ -317,14 +361,41 @@ final class GatewayCompanionStore: ObservableObject {
         try? bus.publishSlot(envelope)
     }
 
+    private func propagateSSOToLinkIfNeeded() {
+        guard let bus = fleetBridgeBus else { return }
+        let linkSignedIn = bus.readActiveSlots()[.link]?.link?.accountSignedIn ?? false
+        guard !linkSignedIn else { return }
+        let accessToken = (try? secretStore.readSession())?.accessToken ?? ""
+        var arguments: [String: String] = ["from_peer": "true"]
+        if !accessToken.isEmpty {
+            arguments["access_token"] = accessToken
+        }
+        try? bus.enqueueAction(
+            FleetBridgeActionCommand(
+                targetSlot: .link,
+                action: "sync_from_gateway_vault",
+                arguments: arguments
+            )
+        )
+    }
+
+    private func provideSSOTokenToLink() async {
+        if isSignedIn {
+            await refreshGatewayAccountAndGroups()
+            propagateSSOToLinkIfNeeded()
+        } else if localOplReusable {
+            await reuseLocalOPLAccount(propagateToLink: true)
+        }
+    }
+
     func signIn(email: String, password: String, customBaseURL: String?) async {
         guard !isSigningIn else { return }
         isSigningIn = true
         defer { isSigningIn = false }
         let coordinator = makeCoordinator()
         do {
-            _ = try await Task.detached(priority: .userInitiated) {
-                try await coordinator.login(
+            let outcome = try await Task.detached(priority: .userInitiated) {
+                try await coordinator.beginLogin(
                     email: email,
                     password: password,
                     controlBaseURL: customBaseURL,
@@ -332,11 +403,110 @@ final class GatewayCompanionStore: ObservableObject {
                     probeModelsAfterLogin: true
                 )
             }.value
-            reloadLocalSnapshots()
-            statusBannerMessage = "已成功登录 OPL Gateway 并同步协议分组密钥与实时模型白名单。"
+            switch outcome {
+            case .twoFactorRequired(let tempToken):
+                pending2FAToken = tempToken
+                errorMessage = nil
+                statusBannerMessage = "该账号启用了两步验证，请输入 6 位动态验证码。"
+                publishFleetGatewaySlot()
+            case .authenticated:
+                pending2FAToken = nil
+                reloadLocalSnapshots()
+                statusBannerMessage = "已成功登录 OPL Cloud 并同步协议分组密钥、模型白名单与远控会话。"
+                publishFleetGatewaySlot()
+                propagateSSOToLinkIfNeeded()
+            }
         } catch {
             reloadLocalSnapshots()
             errorMessage = GatewayRedaction.scrubText(error.localizedDescription)
+            publishFleetGatewaySlot()
+        }
+    }
+
+    func verifyTwoFactor(code: String) async {
+        guard !isSigningIn else { return }
+        guard let token = pending2FAToken, !token.isEmpty else {
+            errorMessage = "两步验证挑战已过期，请重新登录。"
+            publishFleetGatewaySlot()
+            return
+        }
+        isSigningIn = true
+        defer { isSigningIn = false }
+        let coordinator = makeCoordinator()
+        do {
+            _ = try await Task.detached(priority: .userInitiated) {
+                try await coordinator.verifyTwoFactorLogin(
+                    tempToken: token,
+                    totpCode: code,
+                    claimAllGroups: true,
+                    probeModelsAfterLogin: true
+                )
+            }.value
+            pending2FAToken = nil
+            reloadLocalSnapshots()
+            statusBannerMessage = "已完成两步验证并同步 OPL Cloud 网关密钥与远控会话。"
+            publishFleetGatewaySlot()
+            propagateSSOToLinkIfNeeded()
+        } catch {
+            reloadLocalSnapshots()
+            errorMessage = GatewayRedaction.scrubText(error.localizedDescription)
+            publishFleetGatewaySlot()
+        }
+    }
+
+    func cancelPendingSignIn() {
+        pending2FAToken = nil
+        errorMessage = nil
+        statusBannerMessage = nil
+        publishFleetGatewaySlot()
+    }
+
+    func reuseLocalOPLAccount(propagateToLink: Bool = true) async {
+        guard !isSigningIn else { return }
+        isSigningIn = true
+        defer { isSigningIn = false }
+        let coordinator = makeCoordinator()
+        do {
+            _ = try await Task.detached(priority: .userInitiated) {
+                try await coordinator.reuseLocalOPLSession(
+                    claimAllGroups: true,
+                    probeModelsAfterLogin: true
+                )
+            }.value
+            pending2FAToken = nil
+            reloadLocalSnapshots()
+            statusBannerMessage = "已复用本机 OPL Cloud 账号并自动同步分组密钥与模型白名单。"
+            publishFleetGatewaySlot()
+            if propagateToLink {
+                propagateSSOToLinkIfNeeded()
+            }
+        } catch {
+            reloadLocalSnapshots()
+            errorMessage = GatewayRedaction.scrubText(error.localizedDescription)
+            publishFleetGatewaySlot()
+        }
+    }
+
+    func importPeerSession(accessToken: String, refreshToken: String) async {
+        guard !isSigningIn, !isSignedIn else { return }
+        isSigningIn = true
+        defer { isSigningIn = false }
+        let coordinator = makeCoordinator()
+        do {
+            _ = try await Task.detached(priority: .userInitiated) {
+                try await coordinator.importSession(
+                    accessToken: accessToken,
+                    refreshToken: refreshToken,
+                    claimAllGroups: true,
+                    probeModelsAfterLogin: true
+                )
+            }.value
+            pending2FAToken = nil
+            reloadLocalSnapshots()
+            statusBannerMessage = "已从 OPL Link 单点登录自动同步网关密钥与模型白名单。"
+            publishFleetGatewaySlot()
+        } catch {
+            reloadLocalSnapshots()
             publishFleetGatewaySlot()
         }
     }
@@ -347,8 +517,10 @@ final class GatewayCompanionStore: ObservableObject {
             _ = try await Task.detached(priority: .userInitiated) {
                 try await coordinator.logout(clearGroupKeysFromVault: false)
             }.value
+            pending2FAToken = nil
             reloadLocalSnapshots()
-            statusBannerMessage = "已退出 OPL Gateway 会话（本地已写入的 Agent 配置保持可用）。"
+            statusBannerMessage = "已退出 OPL Cloud 网关会话（本地已写入的 Agent 配置保持可用）。"
+            publishFleetGatewaySlot()
         } catch {
             errorMessage = GatewayRedaction.scrubText(error.localizedDescription)
             publishFleetGatewaySlot()
@@ -389,6 +561,7 @@ final class GatewayCompanionStore: ObservableObject {
             }.value
             reloadLocalSnapshots()
             statusBannerMessage = "\(result.created ? "已新建" : "已认领")分组 \(slug) 密钥（\(result.metadata.maskedKey)）。"
+            publishFleetGatewaySlot()
         } catch {
             reloadLocalSnapshots()
             errorMessage = GatewayRedaction.scrubText(error.localizedDescription)
@@ -408,6 +581,7 @@ final class GatewayCompanionStore: ObservableObject {
             }.value
             reloadLocalSnapshots()
             statusBannerMessage = "已同步全部授权分组密钥并刷新模型清单。"
+            publishFleetGatewaySlot()
         } catch {
             reloadLocalSnapshots()
             errorMessage = GatewayRedaction.scrubText(error.localizedDescription)
@@ -429,6 +603,7 @@ final class GatewayCompanionStore: ObservableObject {
         } else if let diff = outcome.diff, diff.hasChanges {
             statusBannerMessage = "检测到模型列表更新：\(diff.summaryText)"
         }
+        publishFleetGatewaySlot()
     }
 
     func probeAllGroupModels() async {
@@ -445,6 +620,7 @@ final class GatewayCompanionStore: ObservableObject {
         } else {
             statusBannerMessage = "已刷新全部已配置分组的真实可用模型。"
         }
+        publishFleetGatewaySlot()
     }
 
     func setAgentGatewayEnabled(_ enabled: Bool, for target: AgentTargetID) {
@@ -483,6 +659,7 @@ final class GatewayCompanionStore: ObservableObject {
                 statusBannerMessage = first.message
             }
         }
+        publishFleetGatewaySlot()
     }
 
     func applyAllInstalledAgents() async {
@@ -501,6 +678,7 @@ final class GatewayCompanionStore: ObservableObject {
         } else {
             statusBannerMessage = "已完成 \(appliedCount) 个已安装 Agent 的网关配置同步。"
         }
+        publishFleetGatewaySlot()
     }
 
     func rollbackAgent(_ target: AgentTargetID) async {
@@ -519,6 +697,7 @@ final class GatewayCompanionStore: ObservableObject {
                 statusBannerMessage = first.message
             }
         }
+        publishFleetGatewaySlot()
     }
 
     func verifyAgentConnectivity(_ target: AgentTargetID) async {
@@ -568,6 +747,7 @@ final class GatewayCompanionStore: ObservableObject {
         } else {
             statusBannerMessage = "已将最新分组模型白名单自动同步至受影响 Agent。"
         }
+        publishFleetGatewaySlot()
     }
 
     func dismissPendingModelChanges() {

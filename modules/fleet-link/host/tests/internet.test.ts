@@ -9,7 +9,7 @@ import test from "node:test";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { WebSocketServer } from "ws";
 import { mkdir } from "node:fs/promises";
-import { authorizeLinkHost, CREDENTIAL_FILE, createLinkInternet, LINK_SERVICE_ORIGIN, loginGatewayForHost, relayOrigin } from "../dist/internet.js";
+import { authorizeLinkHost, CREDENTIAL_FILE, createLinkInternet, LINK_SERVICE_ORIGIN, loginGatewayForHost, relayOrigin, reuseLocalGatewayOrOplForHost } from "../dist/internet.js";
 import { findOplBinary } from "../dist/runtime.js";
 import { remoteRtc } from "../dist/vendor.js";
 import { mockBinary, temporary } from "./helpers.ts";
@@ -155,6 +155,42 @@ test("Gateway login handles two-factor verification and returns only bound Relay
     deviceId: identity.deviceId, identityKey: identity.publicKey, ...issued
   } });
   assert.equal(calls.length, 5);
+});
+
+test("Peer Gateway SSO token reuse and includeGatewaySession return synchronized Link enrollment", async () => {
+  const origin = "https://relay.example.test";
+  const { calls, fetchImplementation, issued } = gatewayFixture({ origin });
+  const reused = await reuseLocalGatewayOrOplForHost({
+    accessToken: gatewayToken,
+    identity,
+    relayOrigin: origin,
+    fetchImplementation,
+  });
+  assert.deepEqual(reused, {
+    status: "signed_in",
+    email: profile.email,
+    credentials: {
+      schema: "opl_link_remote_credentials.v1",
+      role: "host",
+      accountScope,
+      serverUrl: origin,
+      deviceId: identity.deviceId,
+      identityKey: identity.publicKey,
+      ...issued,
+    },
+  });
+  assert.equal(calls.length, 3);
+
+  const withGatewaySession = await loginGatewayForHost({
+    tempToken: "verification-token",
+    totpCode: "012345",
+    identity,
+    relayOrigin: origin,
+    fetchImplementation,
+    includeGatewaySession: true,
+  });
+  assert.equal(withGatewaySession.status, "signed_in");
+  assert.equal("gatewayAccessToken" in withGatewaySession && withGatewaySession.gatewayAccessToken, gatewayToken);
 });
 
 test("Gateway login supports legacy, 5xx and timeout fallback and rejects explicit denial or invalid responses", async () => {

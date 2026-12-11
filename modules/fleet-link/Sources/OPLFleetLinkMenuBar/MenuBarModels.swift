@@ -382,6 +382,22 @@ public struct HostAccountAuthResult: Codable, Equatable, Sendable {
     public let status: String
     public let email: String?
     public let tempToken: String?
+    public let gatewayAccessToken: String?
+    public let gatewayRefreshToken: String?
+
+    public init(
+        status: String,
+        email: String? = nil,
+        tempToken: String? = nil,
+        gatewayAccessToken: String? = nil,
+        gatewayRefreshToken: String? = nil
+    ) {
+        self.status = status
+        self.email = email
+        self.tempToken = tempToken
+        self.gatewayAccessToken = gatewayAccessToken
+        self.gatewayRefreshToken = gatewayRefreshToken
+    }
 }
 
 public enum MenuBarStatusLogic {
