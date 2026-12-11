@@ -220,17 +220,20 @@ test('serializes bridge state mutations under lock and deduplicates two-phase te
     }, root);
     recordBridgeDispatchAndNotify({
       run_id: `rc-job-job-${i}`,
-      node_id: 'workstation',
-      node_name: 'Workstation',
+      origin_node: 'local-mac',
+      origin_carrier: 'mcp',
+      origin_context: 'test',
+      executed_on: 'workstation',
       route_channel: 'lan',
-      status: 'started',
-      task_category: 'general',
       command_summary: `task ${i}`,
+      status: 'started',
       started_at: nowIso,
-      finished_at: null,
-      duration_ms: null,
+      finished_at: nowIso,
+      duration_ms: 0,
+      exit_code: null,
       woken: false,
-    }, root);
+      fallback: false,
+    }, { stateRoot: root });
   }
   assert.equal(readInflightRemoteJobs(root).length, 12);
 
