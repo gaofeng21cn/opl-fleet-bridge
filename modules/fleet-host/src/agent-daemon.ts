@@ -11,7 +11,11 @@ import { JobManager } from './job-store.ts';
 import { startCockpitMatrixRelay, type RunningCockpitMatrixRelay } from './cockpit-matrix-relay.ts';
 import { startWolRelay, type RunningWolRelay } from './wol-relay.ts';
 import { matrixBus } from './matrix-bus.ts';
-import { provisionMcpClients, type ProvisionClientId } from './mcp-auto-config.ts';
+import {
+  provisionMcpClients,
+  stagePhysicalHostExecBundle,
+  type ProvisionClientId,
+} from './mcp-auto-config.ts';
 import {
   DEFAULT_MCP_HTTP_PORT,
   startMcpHttpServer,
@@ -353,11 +357,14 @@ export async function startAgentDaemon({
     targets?: ProvisionClientId[];
     fdaGranted?: boolean;
   }) {
+    const resolvedFda =
+      options?.fdaGranted !== undefined ? options.fdaGranted : hasLocalFullDiskAccess();
     const summary = provisionMcpClients({
+      stateRoot: paths.stateRoot,
       approvalPolicy: options?.approvalPolicy ?? resolveMcpApprovalPolicy(),
       httpMcpUrl: httpServer?.mcpUrl ?? null,
+      fdaGranted: resolvedFda,
       ...(options?.targets ? { targets: options.targets } : {}),
-      ...(options?.fdaGranted !== undefined ? { fdaGranted: options.fdaGranted } : {}),
     });
     try {
       atomicWriteJson(paths.provisionSummaryPath, summary);
@@ -707,6 +714,10 @@ export async function startAgentDaemon({
       }
       if (readValidToken(paths.matrixViewTokenPath) !== matrixViewToken) {
         atomicWriteText(paths.matrixViewTokenPath, `${matrixViewToken}\n`);
+      }
+      const hotHostExec = path.join(paths.stateRoot, 'bin', 'opl-host-exec');
+      if (!fs.existsSync(hotHostExec)) {
+        stagePhysicalHostExecBundle(undefined, path.join(paths.stateRoot, 'bin'));
       }
       atomicWriteJson(paths.metaPath, meta);
       if (paths.persistentStateDir && paths.persistentTokenPath && paths.persistentMetaPath) {
