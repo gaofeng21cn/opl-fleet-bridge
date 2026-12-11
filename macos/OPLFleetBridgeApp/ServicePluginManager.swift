@@ -217,7 +217,7 @@ final class ServicePluginManager: ObservableObject {
     }
 
     func openPluginsFolder() {
-        let dir = store.pluginsDirectoryURL
+        let dir = store.preferredPluginsDirectoryURL()
         if !FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
