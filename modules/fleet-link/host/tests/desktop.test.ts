@@ -16,9 +16,14 @@ import {
   configureRustDesk,
   DESKTOP_STATE_FILE,
   encodeRustDeskConfig,
+  issueDeskSyncToken,
   readCrossDeskStatus,
+  readDeskSyncToken,
   readDesktopInfo,
+  readLocalFleetNodeMetadata,
   readRustDesk2Config,
+  saveCrossDeskState,
+  syncDesktopPersistent,
   writeRustDesk2Config,
 } from "../dist/desktop.js";
 import { LinkLoopback, LINK_VIRTUAL_PORT } from "../dist/loopback.js";
@@ -687,4 +692,121 @@ test("configureRustDesk preserves stored CrossDesk sidecar metadata and password
   assert.equal(preserved.deviceId, "504739572");
   assert.equal(preserved.password, "Cd34Ef");
   assert.equal(preserved.mode, "embedded");
+});
+
+test("readLocalFleetNodeMetadata, issueDeskSyncToken, and syncDesktopPersistent reuse 0600 deskSyncToken and recover on 401", async t => {
+  const dir = await temporary(t);
+  const homeDir = join(dir, "home");
+  const dataDir = join(dir, "link-host");
+  await mkdir(join(homeDir, ".config", "opl-fleet"), { recursive: true });
+  await writeFile(
+    join(homeDir, ".config", "opl-fleet", "node.json"),
+    JSON.stringify({ fleet_node_id: "gaofeng-workstation", site: "home", hardware_summary: "RTX 4090 · Windows" }),
+  );
+
+  const meta = await readLocalFleetNodeMetadata({ home: homeDir, env: {} });
+  assert.equal(meta.fleetNodeId, "gaofeng-workstation");
+  assert.equal(meta.site, "home");
+  assert.equal(meta.hardwareSummary, "RTX 4090 · Windows");
+
+  const calls: Array<{ url: string; auth?: string; body: any }> = [];
+  let rejectSyncToken = false;
+  let tokenCounter = 0;
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : undefined;
+    calls.push({ url: req.url ?? "", auth: req.headers.authorization, body });
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/devices/issue-sync-token") {
+      tokenCounter += 1;
+      res.end(JSON.stringify({ ok: true, sync_token: `rdtk_persistent_${tokenCounter}`, expires_in: 30 * 86400 }));
+      return;
+    }
+    if (req.url === "/api/devices/sync-link-host") {
+      if (rejectSyncToken && req.headers.authorization === "Bearer rdtk_persistent_1") {
+        res.statusCode = 401;
+        res.end(JSON.stringify({ detail: "expired" }));
+        return;
+      }
+      res.end(JSON.stringify({ ok: true, matched: true, device_id: "772590003" }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end("{}");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const addr = server.address();
+  const deskOrigin = `http://127.0.0.1:${typeof addr === "object" && addr ? addr.port : 0}`;
+
+  // 1. Initial sync with short-lived grant exchanges for rdtk_persistent_1 and sends Fleet metadata
+  const first = await syncDesktopPersistent({
+    dataDir,
+    deskOrigin,
+    grantToken: "grant-jwt-1",
+    linkHostId: "lh-ws-1",
+    crossdeskId: "772590003",
+    crossdeskPassword: "Secret12",
+    home: homeDir,
+    env: {},
+  });
+  assert.equal(first.synced, true);
+  assert.equal(first.issuedSyncToken, true);
+  assert.equal(first.usedStoredSyncToken, true);
+  assert.equal(first.fleetNodeId, "gaofeng-workstation");
+  assert.equal(first.site, "home");
+  assert.equal(calls[0]?.url, "/api/devices/issue-sync-token");
+  assert.equal(calls[1]?.auth, "Bearer rdtk_persistent_1");
+  assert.equal(calls[1]?.body.fleet_node_id, "gaofeng-workstation");
+  assert.equal(calls[1]?.body.site, "home");
+
+  // Save CrossDesk state afterward -> must preserve deskSyncToken inside 0600 desktop.json
+  await saveCrossDeskState(dataDir, { crossdeskDeviceId: "772590003", crossdeskPassword: "Secret12" });
+  const storedAfterSave = await readDeskSyncToken(dataDir);
+  assert.equal(storedAfterSave?.token, "rdtk_persistent_1");
+  const mode = (await stat(join(dataDir, DESKTOP_STATE_FILE))).mode & 0o777;
+  assert.equal(mode, 0o600);
+
+  // 2. Subsequent sync without grantToken reuses stored rdtk_persistent_1
+  const second = await syncDesktopPersistent({
+    dataDir,
+    deskOrigin,
+    linkHostId: "lh-ws-1",
+    crossdeskId: "772590003",
+    crossdeskPassword: "Secret12",
+    home: homeDir,
+    env: {},
+  });
+  assert.equal(second.synced, true);
+  assert.equal(second.usedStoredSyncToken, true);
+  assert.equal(second.issuedSyncToken, false);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2]?.auth, "Bearer rdtk_persistent_1");
+
+  // 3. Stale stored token triggers 401 -> clears and re-issues rdtk_persistent_2 when grant is provided
+  rejectSyncToken = true;
+  const recovered = await syncDesktopPersistent({
+    dataDir,
+    deskOrigin,
+    grantToken: "grant-jwt-2",
+    linkHostId: "lh-ws-1",
+    crossdeskId: "772590003",
+    crossdeskPassword: "Secret12",
+    home: homeDir,
+    env: {},
+  });
+  assert.equal(recovered.synced, true);
+  assert.equal(recovered.issuedSyncToken, true);
+  assert.equal((await readDeskSyncToken(dataDir))?.token, "rdtk_persistent_2");
+
+  // 4. Smoke test CLI `desktop sync-desk` without printing secret tokens/passwords
+  const cliRes = await run(process.execPath, [cliPath, "desktop", "sync-desk", "--desk-origin", deskOrigin, "--data-dir", dataDir, "--json"], {
+    env: { ...process.env, HOME: homeDir, OPL_FLEET_NODE_ID: "gaofeng-workstation", OPL_FLEET_SITE: "home" },
+  });
+  assert.ok(!cliRes.stdout.includes("rdtk_persistent"), "Must not print sync token");
+  assert.ok(!cliRes.stdout.includes("Secret12"), "Must not print CrossDesk password");
+  const parsedCli = JSON.parse(cliRes.stdout) as { synced: boolean; crossdeskId: string };
+  assert.equal(parsedCli.synced, true);
+  assert.equal(parsedCli.crossdeskId, "772590003");
 });

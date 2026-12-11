@@ -4,7 +4,8 @@ param(
     [string]$BackupDir = "$env:ProgramData\OPLFleetBridge\backups\crossdesk-unattended-$(Get-Date -Format 'yyyyMMdd-HHmmss')",
     [string]$ServerEndpoint = "",
     [int]$WaitSeconds = 15,
-    [switch]$SkipServiceStart
+    [switch]$SkipServiceStart,
+    [switch]$RemoveStandalone
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,10 +30,44 @@ if (-not (Test-Path (Join-Path $ResolvedSource "crossdesk_session_helper.exe")))
 
 $UnattendedRoot = Join-Path $env:ProgramData "CrossDeskUnattended"
 $UnattendedHostDir = Join-Path $UnattendedRoot "host"
+$SharedIdentitySrc = Join-Path $UnattendedHostDir "shared-identity.json"
+$SharedIdentityBackup = Join-Path $BackupDir "shared-identity.json"
 if (Test-Path $UnattendedHostDir) {
     New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
-    Copy-Item -Recurse -Force $UnattendedHostDir (Join-Path $BackupDir "host")
-    Write-Output "Backed up existing unattended host state to: $BackupDir"
+    $BackupHostDir = Join-Path $BackupDir "host"
+    New-Item -ItemType Directory -Force -Path $BackupHostDir | Out-Null
+    try {
+        if (Test-Path $SharedIdentitySrc) {
+            Copy-Item -Force $SharedIdentitySrc $SharedIdentityBackup -ErrorAction Stop
+        }
+    } catch {
+        Write-Warning "Skipping unreadable shared-identity.json backup (SYSTEM ACL): $($_.Exception.Message)"
+    }
+    $ItemsToCopy = Get-ChildItem -LiteralPath $UnattendedHostDir -Recurse -Force -ErrorAction SilentlyContinue
+    $AclWarnings = 0
+    foreach ($Item in $ItemsToCopy) {
+        $RelPath = $Item.FullName.Substring($UnattendedHostDir.Length).TrimStart('\', '/')
+        if (-not $RelPath) { continue }
+        $DstItem = Join-Path $BackupHostDir $RelPath
+        try {
+            if ($Item.PSIsContainer) {
+                New-Item -ItemType Directory -Force -Path $DstItem -ErrorAction Stop | Out-Null
+            } else {
+                $DstParent = Split-Path -Parent $DstItem
+                if ($DstParent -and -not (Test-Path $DstParent)) {
+                    New-Item -ItemType Directory -Force -Path $DstParent -ErrorAction Stop | Out-Null
+                }
+                Copy-Item -LiteralPath $Item.FullName -Destination $DstItem -Force -ErrorAction Stop
+            }
+        } catch {
+            $AclWarnings++
+        }
+    }
+    if ($AclWarnings -gt 0) {
+        Write-Warning "Backed up $UnattendedHostDir to $BackupDir with $AclWarnings SYSTEM-only ACL item(s) skipped."
+    } else {
+        Write-Output "Backed up existing unattended host state to: $BackupDir"
+    }
 }
 
 $ExistingSvc = Get-Service -Name "CrossDeskService" -ErrorAction SilentlyContinue
@@ -40,6 +75,56 @@ if ($ExistingSvc -and $ExistingSvc.Status -ne "Stopped") {
     Write-Output "Stopping existing CrossDeskService before updating service binary path..."
     Stop-Service -Name "CrossDeskService" -Force -ErrorAction SilentlyContinue
     $ExistingSvc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(15))
+}
+
+if ($RemoveStandalone) {
+    Write-Output "Checking for standalone CrossDesk installation to remove..."
+    Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.ProcessName -match '^crossdesk' -and $_.Path -and (-not $_.Path.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase))
+    } | ForEach-Object {
+        try {
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        } catch {}
+    }
+
+    $UninstallKeys = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )
+    $Uninstallers = @()
+    foreach ($KeyPattern in $UninstallKeys) {
+        $Entries = Get-ItemProperty $KeyPattern -ErrorAction SilentlyContinue | Where-Object {
+            $_.DisplayName -like '*CrossDesk*' -and (-not $_.InstallLocation -or (-not $_.InstallLocation.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase)))
+        }
+        if ($Entries) { $Uninstallers += $Entries }
+    }
+    foreach ($Entry in $Uninstallers) {
+        $Cmd = if ($Entry.QuietUninstallString) { $Entry.QuietUninstallString } else { $Entry.UninstallString }
+        if ($Cmd) {
+            Write-Output "Running standalone uninstaller for $($Entry.DisplayName)..."
+            try {
+                if ($Cmd -match '^\s*"([^"]+)"\s*(.*)$') {
+                    $Exe = $matches[1]
+                    $ArgStr = ($matches[2] + " /S").Trim()
+                    Start-Process -FilePath $Exe -ArgumentList $ArgStr -Wait -WindowStyle Hidden -ErrorAction Stop
+                } elseif (Test-Path $Cmd) {
+                    Start-Process -FilePath $Cmd -ArgumentList "/S" -Wait -WindowStyle Hidden -ErrorAction Stop
+                }
+            } catch {
+                Write-Warning "Standalone uninstaller warning: $($_.Exception.Message)"
+            }
+        }
+    }
+    foreach ($DefaultUninst in @("$env:ProgramFiles\CrossDesk\uninstall.exe", "${env:ProgramFiles(x86)}\CrossDesk\uninstall.exe")) {
+        if (Test-Path $DefaultUninst) {
+            try {
+                Start-Process -FilePath $DefaultUninst -ArgumentList "/S" -Wait -WindowStyle Hidden -ErrorAction Stop
+            } catch {
+                Write-Warning "Default uninstaller warning: $($_.Exception.Message)"
+            }
+        }
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -76,6 +161,21 @@ if ($ServerEndpoint) {
 & $TargetServiceExe --install
 if ($LASTEXITCODE -ne 0) {
     throw "opl-crossdesk-service.exe --install failed with exit code $LASTEXITCODE"
+}
+
+if ((Test-Path $SharedIdentityBackup) -and -not (Test-Path $SharedIdentitySrc)) {
+    New-Item -ItemType Directory -Force -Path $UnattendedHostDir | Out-Null
+    Copy-Item -Force $SharedIdentityBackup $SharedIdentitySrc -ErrorAction SilentlyContinue
+    Write-Output "Restored shared-identity.json from backup."
+}
+
+$PostSvc = Get-CimInstance Win32_Service -Filter "Name='CrossDeskService'" -ErrorAction SilentlyContinue
+if (-not $PostSvc -or ($PostSvc.PathName -notlike "*$TargetServiceExe*")) {
+    Write-Warning "CrossDeskService registration missing or mismatched after install/uninstall cleanup; re-installing..."
+    & $TargetServiceExe --install
+    if ($LASTEXITCODE -ne 0) {
+        throw "Re-registration of CrossDeskService failed with exit code $LASTEXITCODE"
+    }
 }
 
 if ($SkipServiceStart) {

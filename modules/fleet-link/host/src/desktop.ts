@@ -70,6 +70,8 @@ export interface DesktopConfigState {
   crossdeskDeviceId?: string;
   crossdeskPassword?: string;
   crossdeskSidecarMode?: CrossDeskSidecarMode;
+  deskSyncToken?: string;
+  deskSyncTokenExpiresAt?: string;
   updatedAt: string;
 }
 
@@ -582,6 +584,21 @@ async function readStoredDesktopState(dataDir: string): Promise<Partial<DesktopC
   return undefined;
 }
 
+/** Validate and normalize an HTTPS (or loopback HTTP) OPL Desk origin. */
+export function normalizeDeskOrigin(raw: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    throw new LinkError("invalid_desk_origin", "Desk origin must be a valid HTTPS URL");
+  }
+  const isLoopback = parsed.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(parsed.hostname);
+  if ((parsed.protocol !== "https:" && !isLoopback) || parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) {
+    throw new LinkError("invalid_desk_origin", "Desk origin must use HTTPS");
+  }
+  return parsed.origin;
+}
+
 /** Fetch public unauthenticated server/relay/API/key configuration from OPL Desk. */
 export async function fetchDeskPublicConfig(
   deskOrigin = DEFAULT_DESK_ORIGIN,
@@ -733,6 +750,8 @@ export async function saveCrossDeskState(
     ...(crossdeskDeviceId ? { crossdeskDeviceId } : {}),
     ...(crossdeskPassword ? { crossdeskPassword } : {}),
     ...(crossdeskSidecarMode ? { crossdeskSidecarMode } : {}),
+    ...(cleanString(stored?.deskSyncToken) ? { deskSyncToken: cleanString(stored?.deskSyncToken) } : {}),
+    ...(cleanString(stored?.deskSyncTokenExpiresAt) ? { deskSyncTokenExpiresAt: cleanString(stored?.deskSyncTokenExpiresAt) } : {}),
     updatedAt: new Date().toISOString(),
   };
   await privateDirectory(dataDir);
@@ -919,6 +938,8 @@ export async function configureCrossDesk({
       crossdeskDeviceId: cleanDeviceId,
       ...(isValidCrossDeskPassword(stored?.crossdeskPassword) ? { crossdeskPassword: stored!.crossdeskPassword } : {}),
       ...(stored?.crossdeskSidecarMode ? { crossdeskSidecarMode: stored.crossdeskSidecarMode } : {}),
+      ...(cleanString(stored?.deskSyncToken) ? { deskSyncToken: cleanString(stored?.deskSyncToken) } : {}),
+      ...(cleanString(stored?.deskSyncTokenExpiresAt) ? { deskSyncTokenExpiresAt: cleanString(stored?.deskSyncTokenExpiresAt) } : {}),
       updatedAt: new Date().toISOString(),
     };
     await privateDirectory(dataDir);
@@ -1174,6 +1195,8 @@ export async function configureRustDesk({
     ...(stored?.crossdeskDeviceId ? { crossdeskDeviceId: stored.crossdeskDeviceId } : {}),
     ...(isValidCrossDeskPassword(stored?.crossdeskPassword) ? { crossdeskPassword: stored!.crossdeskPassword } : {}),
     ...(stored?.crossdeskSidecarMode ? { crossdeskSidecarMode: stored.crossdeskSidecarMode } : {}),
+    ...(cleanString(stored?.deskSyncToken) ? { deskSyncToken: cleanString(stored?.deskSyncToken) } : {}),
+    ...(cleanString(stored?.deskSyncTokenExpiresAt) ? { deskSyncTokenExpiresAt: cleanString(stored?.deskSyncTokenExpiresAt) } : {}),
     updatedAt: new Date().toISOString(),
   };
 
@@ -1325,11 +1348,169 @@ export async function autoConfigureRustDesk({
   return result;
 }
 
-/** Fail-open silent synchronization of CrossDesk / RustDesk host credentials to OPL Desk using a Cloud service grant. */
+export interface LocalFleetNodeMetadata {
+  fleetNodeId?: string;
+  site?: string;
+  hardwareSummary?: string;
+}
+
+/** Read local OPL Fleet node identity metadata (~/.config/opl-fleet/node.json or env) fail-open. */
+export async function readLocalFleetNodeMetadata({
+  env = process.env,
+  home,
+}: {
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+} = {}): Promise<LocalFleetNodeMetadata> {
+  const userHome = cleanString(home) ?? cleanString(env.HOME) ?? homedir();
+  let fileRecord: Record<string, unknown> | undefined;
+  try {
+    const rawText = await readFile(join(userHome, ".config", "opl-fleet", "node.json"), "utf8");
+    const raw: unknown = JSON.parse(rawText);
+    if (isRecord(raw)) fileRecord = raw;
+  } catch {
+    // Fail-open when ~/.config/opl-fleet/node.json is absent or unreadable.
+  }
+  const sched = fileRecord && isRecord(fileRecord.scheduling) ? fileRecord.scheduling : undefined;
+  const fleetNodeId = cleanString(env.OPL_FLEET_NODE_ID)
+    ?? cleanString(fileRecord?.fleet_node_id)
+    ?? cleanString(fileRecord?.fleetNodeId)
+    ?? cleanString(fileRecord?.node_id)
+    ?? cleanString(fileRecord?.id)
+    ?? cleanString(hostname());
+  const site = cleanString(env.OPL_FLEET_SITE)
+    ?? cleanString(fileRecord?.site)
+    ?? cleanString(sched?.site);
+  const hardwareSummary = cleanString(env.OPL_FLEET_HARDWARE_SUMMARY)
+    ?? cleanString(fileRecord?.hardware_summary)
+    ?? cleanString(fileRecord?.hardwareSummary)
+    ?? cleanString(fileRecord?.display_name);
+  return {
+    ...(fleetNodeId ? { fleetNodeId } : {}),
+    ...(site ? { site } : {}),
+    ...(hardwareSummary ? { hardwareSummary } : {}),
+  };
+}
+
+/** Persist or clear private long-lived OPL Desk sync token inside desktop.json (0600). */
+export async function saveDeskSyncToken(
+  dataDir: string,
+  patch: { token: string | null; expiresAt?: string; deskUrl?: string },
+): Promise<void> {
+  const stored = await readStoredDesktopState(dataDir);
+  const stateFile = join(dataDir, DESKTOP_STATE_FILE);
+  const nextToken = patch.token === null ? undefined : cleanString(patch.token);
+  const nextExp = patch.token === null ? undefined : cleanString(patch.expiresAt);
+  const nextState: DesktopConfigState = {
+    schema: DESKTOP_STATE_SCHEMA,
+    protocol: "rustdesk",
+    serverHost: cleanString(stored?.serverHost) ?? DEFAULT_CROSSDESK_HOST,
+    relayHost: cleanString(stored?.relayHost) ?? DEFAULT_CROSSDESK_HOST,
+    apiServer: cleanString(stored?.apiServer) ?? DEFAULT_DESK_ORIGIN,
+    key: cleanString(stored?.key) ?? "",
+    configString: cleanString(stored?.configString) ?? "",
+    deskUrl: cleanString(patch.deskUrl) ?? cleanString(stored?.deskUrl) ?? DEFAULT_DESK_URL,
+    ...(stored?.deviceId ? { deviceId: stored.deviceId } : {}),
+    ...(typeof stored?.password === "string" && stored.password ? { password: stored.password } : {}),
+    ...(stored?.cliApplied !== undefined ? { cliApplied: stored.cliApplied } : {}),
+    ...(stored?.tomlApplied !== undefined ? { tomlApplied: stored.tomlApplied } : {}),
+    ...(stored?.passwordApplied !== undefined ? { passwordApplied: stored.passwordApplied } : {}),
+    ...(stored?.configApplied !== undefined ? { configApplied: stored.configApplied } : {}),
+    ...(stored?.autoConfigured !== undefined ? { autoConfigured: stored.autoConfigured } : {}),
+    ...(stored?.rustdeskConfigPath ? { rustdeskConfigPath: stored.rustdeskConfigPath } : {}),
+    ...(stored?.linkHostId ? { linkHostId: stored.linkHostId } : {}),
+    ...(stored?.crossdeskDeviceId ? { crossdeskDeviceId: stored.crossdeskDeviceId } : {}),
+    ...(isValidCrossDeskPassword(stored?.crossdeskPassword) ? { crossdeskPassword: stored!.crossdeskPassword } : {}),
+    ...(stored?.crossdeskSidecarMode ? { crossdeskSidecarMode: stored.crossdeskSidecarMode } : {}),
+    ...(nextToken ? { deskSyncToken: nextToken } : {}),
+    ...(nextToken && nextExp ? { deskSyncTokenExpiresAt: nextExp } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+  await privateDirectory(dataDir);
+  await writePrivateJson(stateFile, nextState);
+}
+
+export async function readDeskSyncToken(dataDir: string): Promise<{ token: string; expiresAtMs?: number } | undefined> {
+  const stored = await readStoredDesktopState(dataDir);
+  const token = cleanString(stored?.deskSyncToken);
+  if (!token) return undefined;
+  const rawExp = cleanString(stored?.deskSyncTokenExpiresAt);
+  const expMs = rawExp ? Date.parse(rawExp) : Number.NaN;
+  if (Number.isFinite(expMs) && expMs <= Date.now()) {
+    return undefined;
+  }
+  return {
+    token,
+    ...(Number.isFinite(expMs) ? { expiresAtMs: expMs } : {}),
+  };
+}
+
+/** Exchange an ephemeral Cloud grant (or active token) for a persistent headless OPL Desk sync token. */
+export async function issueDeskSyncToken({
+  deskOrigin = DEFAULT_DESK_ORIGIN,
+  grantToken,
+  linkHostId,
+  hostname: machineHostname,
+  platform: machinePlatform = process.platform,
+  fetchImplementation = fetch,
+}: {
+  deskOrigin?: string;
+  grantToken: string;
+  linkHostId?: string;
+  hostname?: string;
+  platform?: string;
+  fetchImplementation?: typeof fetch;
+}): Promise<{ token: string; expiresAt?: string } | null> {
+  const cleanGrant = cleanString(grantToken);
+  if (!cleanGrant) return null;
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(deskOrigin);
+  } catch {
+    return null;
+  }
+  if (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") return null;
+  try {
+    const response = await fetchImplementation(parsedOrigin.origin + "/api/devices/issue-sync-token", {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        authorization: "Bearer " + cleanGrant,
+      },
+      body: JSON.stringify({
+        link_host_id: cleanString(linkHostId) ?? "",
+        hostname: cleanString(machineHostname) ?? hostname(),
+        platform: cleanString(machinePlatform) ?? process.platform,
+      }),
+    });
+    const data = await response.json().catch(() => undefined);
+    await response.body?.cancel().catch(() => {});
+    if (!response.ok || !isRecord(data)) return null;
+    const token = cleanString(data.sync_token);
+    if (!token) return null;
+    const expiresIn = typeof data.expires_in === "number" && Number.isFinite(data.expires_in) && data.expires_in > 0
+      ? data.expires_in
+      : undefined;
+    return {
+      token,
+      ...(expiresIn ? { expiresAt: new Date(Date.now() + expiresIn * 1000).toISOString() } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Fail-open silent synchronization of CrossDesk / RustDesk host credentials to OPL Desk using a Cloud service grant or persistent sync token. */
 export async function syncDesktopToDesk({
   deskOrigin = DEFAULT_DESK_ORIGIN,
   grantToken,
   linkHostId,
+  fleetNodeId,
+  site,
+  hardwareSummary,
   alias,
   hostname: machineHostname,
   platform: machinePlatform = process.platform,
@@ -1342,6 +1523,9 @@ export async function syncDesktopToDesk({
   deskOrigin?: string;
   grantToken?: string;
   linkHostId?: string;
+  fleetNodeId?: string;
+  site?: string;
+  hardwareSummary?: string;
   alias?: string;
   hostname?: string;
   platform?: string;
@@ -1369,9 +1553,15 @@ export async function syncDesktopToDesk({
   if (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") {
     return { synced: false, warning: "Invalid deskOrigin protocol" };
   }
+  const cleanFleetId = cleanString(fleetNodeId);
+  const cleanSite = cleanString(site);
+  const cleanHardware = cleanString(hardwareSummary);
   const body = {
     target_device_id: "",
     link_host_id: cleanString(linkHostId) ?? "",
+    ...(cleanFleetId ? { fleet_node_id: cleanFleetId } : {}),
+    ...(cleanSite ? { site: cleanSite } : {}),
+    ...(cleanHardware ? { hardware_summary: cleanHardware } : {}),
     alias: cleanString(alias) ?? "",
     hostname: cleanString(machineHostname) ?? hostname(),
     platform: cleanString(machinePlatform) ?? process.platform,
@@ -1410,4 +1600,147 @@ export async function syncDesktopToDesk({
       warning: error instanceof Error ? error.message : "Desk sync request failed",
     };
   }
+}
+
+/** Sync host desktop credentials to OPL Desk using persisted sync token fallback & fail-open Fleet metadata. */
+export async function syncDesktopPersistent({
+  dataDir,
+  deskOrigin = DEFAULT_DESK_ORIGIN,
+  grantToken,
+  linkHostId,
+  alias,
+  hostname: machineHostname,
+  platform: machinePlatform = process.platform,
+  crossdeskId,
+  crossdeskPassword,
+  rustdeskId,
+  rustdeskPassword,
+  env = process.env,
+  home,
+  fetchImplementation = fetch,
+}: {
+  dataDir: string;
+  deskOrigin?: string;
+  grantToken?: string;
+  linkHostId?: string;
+  alias?: string;
+  hostname?: string;
+  platform?: string;
+  crossdeskId?: string;
+  crossdeskPassword?: string;
+  rustdeskId?: string;
+  rustdeskPassword?: string;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  fetchImplementation?: typeof fetch;
+}): Promise<{
+  synced: boolean;
+  matched?: boolean;
+  status?: number;
+  warning?: string;
+  usedStoredSyncToken: boolean;
+  issuedSyncToken: boolean;
+  fleetNodeId?: string;
+  site?: string;
+}> {
+  const cleanGrant = cleanString(grantToken);
+  const fleetMeta = await readLocalFleetNodeMetadata({ env, home });
+  const effectiveHostname = cleanString(machineHostname) ?? fleetMeta.fleetNodeId ?? hostname();
+  let stored = await readDeskSyncToken(dataDir);
+  let issuedSyncToken = false;
+
+  const needsRenewal = !stored
+    || (stored.expiresAtMs !== undefined && stored.expiresAtMs - Date.now() <= 24 * 60 * 60 * 1000);
+  if (cleanGrant && needsRenewal) {
+    const issued = await issueDeskSyncToken({
+      deskOrigin,
+      grantToken: cleanGrant,
+      linkHostId,
+      hostname: effectiveHostname,
+      platform: machinePlatform,
+      fetchImplementation,
+    });
+    if (issued) {
+      await saveDeskSyncToken(dataDir, { token: issued.token, expiresAt: issued.expiresAt, deskUrl: deskOrigin });
+      stored = { token: issued.token };
+      issuedSyncToken = true;
+    }
+  }
+
+  let authToken = stored?.token ?? cleanGrant;
+  let usedStoredSyncToken = Boolean(stored?.token && authToken === stored.token);
+  if (!authToken) {
+    return {
+      synced: false,
+      warning: "No opl_desk grant token or stored deskSyncToken available",
+      usedStoredSyncToken: false,
+      issuedSyncToken,
+      ...(fleetMeta.fleetNodeId ? { fleetNodeId: fleetMeta.fleetNodeId } : {}),
+      ...(fleetMeta.site ? { site: fleetMeta.site } : {}),
+    };
+  }
+
+  let res = await syncDesktopToDesk({
+    deskOrigin,
+    grantToken: authToken,
+    linkHostId,
+    fleetNodeId: fleetMeta.fleetNodeId,
+    site: fleetMeta.site,
+    hardwareSummary: fleetMeta.hardwareSummary,
+    alias,
+    hostname: effectiveHostname,
+    platform: machinePlatform,
+    crossdeskId,
+    crossdeskPassword,
+    rustdeskId,
+    rustdeskPassword,
+    fetchImplementation,
+  });
+
+  if (usedStoredSyncToken && !res.synced && res.status === 401) {
+    await saveDeskSyncToken(dataDir, { token: null });
+    if (cleanGrant) {
+      const reissued = await issueDeskSyncToken({
+        deskOrigin,
+        grantToken: cleanGrant,
+        linkHostId,
+        hostname: effectiveHostname,
+        platform: machinePlatform,
+        fetchImplementation,
+      });
+      if (reissued) {
+        await saveDeskSyncToken(dataDir, { token: reissued.token, expiresAt: reissued.expiresAt, deskUrl: deskOrigin });
+        issuedSyncToken = true;
+        authToken = reissued.token;
+        usedStoredSyncToken = true;
+      } else {
+        authToken = cleanGrant;
+        usedStoredSyncToken = false;
+      }
+      res = await syncDesktopToDesk({
+        deskOrigin,
+        grantToken: authToken,
+        linkHostId,
+        fleetNodeId: fleetMeta.fleetNodeId,
+        site: fleetMeta.site,
+        hardwareSummary: fleetMeta.hardwareSummary,
+        alias,
+        hostname: effectiveHostname,
+        platform: machinePlatform,
+        crossdeskId,
+        crossdeskPassword,
+        rustdeskId,
+        rustdeskPassword,
+        fetchImplementation,
+      });
+    }
+  }
+
+  return {
+    ...res,
+    usedStoredSyncToken,
+    issuedSyncToken,
+    ...(fleetMeta.fleetNodeId ? { fleetNodeId: fleetMeta.fleetNodeId } : {}),
+    ...(fleetMeta.site ? { site: fleetMeta.site } : {}),
+  };
 }
