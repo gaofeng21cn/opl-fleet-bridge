@@ -223,10 +223,12 @@ public enum FleetBridgeSlotID: String, Codable, CaseIterable, Identifiable, Send
 /// 1. `.fuel` ("本机脉搏" — local machine pulse + OPL Gateway + Dual-Track Fuel)
 /// 2. `.link` ("手机远控" — OPL Fleet Link mobile pairing/harnesses + One Person Lab workbench)
 /// 3. `.fleet` ("多机舰队" — cross-machine Fleet nodes + real-time task & agent dispatch stream)
+/// 4. `.services` ("本机服务" — declarative local service plugins & LaunchAgents)
 public enum FleetBridgeTab: String, Codable, CaseIterable, Identifiable, Sendable {
     case fuel = "fuel"
     case link = "link"
     case fleet = "fleet"
+    case services = "services"
 
     public var id: String { rawValue }
 
@@ -235,6 +237,7 @@ public enum FleetBridgeTab: String, Codable, CaseIterable, Identifiable, Sendabl
         case .fuel: return "本机脉搏"
         case .link: return "OPL Link"
         case .fleet: return "多机舰队"
+        case .services: return "本机服务"
         }
     }
 
@@ -243,6 +246,7 @@ public enum FleetBridgeTab: String, Codable, CaseIterable, Identifiable, Sendabl
         case .fuel: return "waveform.path.ecg"
         case .link: return "iphone"
         case .fleet: return "server.rack"
+        case .services: return "square.stack.3d.up"
         }
     }
 }

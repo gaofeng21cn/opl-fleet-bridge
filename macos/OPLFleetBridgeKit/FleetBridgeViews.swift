@@ -27,6 +27,8 @@ private extension FleetBridgeTab {
                 : Color(red: 0.012, green: 0.412, blue: 0.631)
         case .fleet:
             return .teal
+        case .services:
+            return scheme == .dark ? .mint : .green
         }
     }
 }
@@ -80,6 +82,11 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
     public let notificationsEnabled: Bool
     public let onRefresh: () -> Void
     public let onPluginsChanged: ((FleetBridgePreferences) -> Void)?
+    public let onToggleServicePlugin: ((String, Bool) -> Void)?
+    public let onRestartServicePlugin: ((String) -> Void)?
+    public let onRunServicePluginNow: ((String) -> Void)?
+    public let onOpenServicePluginLog: ((String) -> Void)?
+    public let onOpenServicePluginsFolder: (() -> Void)?
     public let pluginStatus: [FleetBridgePluginID: String]
     private let preferencesBus: FleetBridgeBus
     @State private var showsPlugins = false
@@ -108,6 +115,11 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         preferencesBus: FleetBridgeBus = FleetBridgeBus(),
         pluginStatus: [FleetBridgePluginID: String] = [:],
         onPluginsChanged: ((FleetBridgePreferences) -> Void)? = nil,
+        onToggleServicePlugin: ((String, Bool) -> Void)? = nil,
+        onRestartServicePlugin: ((String) -> Void)? = nil,
+        onRunServicePluginNow: ((String) -> Void)? = nil,
+        onOpenServicePluginLog: ((String) -> Void)? = nil,
+        onOpenServicePluginsFolder: (() -> Void)? = nil,
         @ViewBuilder extraDiagnostics: () -> ExtraDiagnostics
     ) {
         self.state = state
@@ -123,6 +135,11 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         self.preferencesBus = preferencesBus
         self.pluginStatus = pluginStatus
         self.onPluginsChanged = onPluginsChanged
+        self.onToggleServicePlugin = onToggleServicePlugin
+        self.onRestartServicePlugin = onRestartServicePlugin
+        self.onRunServicePluginNow = onRunServicePluginNow
+        self.onOpenServicePluginLog = onOpenServicePluginLog
+        self.onOpenServicePluginsFolder = onOpenServicePluginsFolder
         self.notificationsEnabled = notificationsEnabled
         self.onSendAction = onSendAction
         self.onToggleCooperation = onToggleCooperation
@@ -251,6 +268,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         let isDark = colorScheme == .dark
         let tint = tab.accentTint(for: colorScheme)
         let activeTasks = state.hostPayload?.totalActiveTasks ?? 0
+        let serviceAlerts = state.servicePlugins.filter { $0.enabled && $0.state.isAttention }.count
 
         return Button {
             withAnimation(.snappy(duration: 0.16)) { selectedTab = tab }
@@ -275,6 +293,17 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                             in: Capsule()
                         )
                         .accessibilityLabel("\(activeTasks) 个运行中任务")
+                } else if tab == .services && serviceAlerts > 0 {
+                    Text("\(serviceAlerts)")
+                        .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(selected ? .white : .red)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            selected ? Color.red : Color.red.opacity(isDark ? 0.24 : 0.16),
+                            in: Capsule()
+                        )
+                        .accessibilityLabel("\(serviceAlerts) 个服务异常")
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 28)
@@ -356,6 +385,16 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                 host: state.hostPayload,
                 scrollProxy: scrollProxy,
                 onSendAction: onSendAction
+            )
+        case .services:
+            ServicePluginsTabView(
+                plugins: state.servicePlugins,
+                onToggle: { onToggleServicePlugin?($0, $1) },
+                onRestart: { onRestartServicePlugin?($0) },
+                onRunNow: { onRunServicePluginNow?($0) },
+                onOpenLog: { onOpenServicePluginLog?($0) },
+                onOpenFolder: { onOpenServicePluginsFolder?() },
+                onRefresh: onRefresh
             )
         }
     }
@@ -647,6 +686,47 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                 }
                 .padding(9)
                 .oplMenuBarCard(tint: .accentColor, cornerRadius: 10)
+            }
+            if !state.servicePlugins.isEmpty {
+                Divider().padding(.vertical, 4)
+                HStack {
+                    Text("外置服务插件（\(state.servicePlugins.count)）")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if let onOpenServicePluginsFolder {
+                        Button("打开目录", action: onOpenServicePluginsFolder)
+                            .font(.caption)
+                            .buttonStyle(.borderless)
+                    }
+                }
+                ForEach(state.servicePlugins) { service in
+                    HStack(spacing: 8) {
+                        OPLMenuBarSymbolIcon(systemImage: service.symbol, tint: service.state.isAttention && service.enabled ? .orange : .green)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Text(service.title).font(.caption.weight(.semibold))
+                                Text(service.driver.badgeTitle)
+                                    .font(.system(size: 9, weight: .medium))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(.quaternary, in: Capsule())
+                            }
+                            Text(service.detail)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        Toggle(service.title, isOn: Binding(
+                            get: { service.enabled },
+                            set: { onToggleServicePlugin?(service.id, $0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    }
+                    .padding(8)
+                    .oplMenuBarCard(tint: service.state.isAttention && service.enabled ? .orange : .green, cornerRadius: 9)
+                }
             }
             if let preferencesError {
                 OPLMenuBarErrorBanner(message: preferencesError, tint: .red)

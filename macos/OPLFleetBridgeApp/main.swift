@@ -14,6 +14,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     @Published var selectedTab: FleetBridgeTab = .fuel
     @Published private(set) var state = FleetBridgeElection.evaluate(selfSlot: .bridge, slots: [:])
     @Published private(set) var pluginStatus: [FleetBridgePluginID: String] = [:]
+    let servicePlugins = ServicePluginManager()
     @Published private(set) var actionError: String?
     @Published private(set) var actionMessage: String?
     @Published private(set) var autoApproveEnabled = true
@@ -273,6 +274,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         publishHeartbeat()
         refreshHostSettings()
         reconcile(bus.readPreferences())
+        servicePlugins.probeIfDue { [weak self] in
+            guard let self else { return }
+            self.reconcile(self.bus.readPreferences())
+        }
         deliverPendingHostNotifications()
         for command in bus.drainActions(for: .bridge) { send(command) }
         if !hasLegacyHost, state.enabledPlugins.contains(.fleetHost) {
@@ -390,6 +395,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func reconcile(_ preferences: FleetBridgePreferences) {
+        servicePlugins.reconcile(isQuitting: isQuitting)
         var slots = bus.readActiveSlots()
         pendingLegacyExit = pendingLegacyExit.filter { FleetBridgeBus.isProcessAlive($0) }
         var summaries: [FleetBridgePluginID: String] = [:]
@@ -487,7 +493,12 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             slots[.host] = hostSlot
         }
         if summaries != pluginStatus { pluginStatus = summaries }
-        let projected = FleetBridgeElection.evaluate(selfSlot: .bridge, preferences: preferences, slots: slots)
+        let projected = FleetBridgeElection.evaluate(
+            selfSlot: .bridge,
+            preferences: preferences,
+            slots: slots,
+            servicePlugins: servicePlugins.statuses
+        )
         if state != projected { state = projected }
         updateStatusItem()
     }
@@ -1047,6 +1058,9 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         let menu = NSMenu()
         let hostEnabled = state.enabledPlugins.contains(.fleetHost)
         addMenuItem("打开舰桥总控面板", action: #selector(openPopoverFromMenu), to: menu)
+        if !servicePlugins.statuses.isEmpty {
+            addMenuItem("本机服务插件面板", action: #selector(openServicesTabFromMenu), to: menu)
+        }
         addHostMenuItem("打开算力矩阵视窗（Matrix）", "open_matrix_wall", key: "m",
                         enabled: hostEnabled && daemonIsAlive(), to: menu)
         addHostMenuItem("打开 OPL Flow 看板", "open_flow_dashboard", to: menu)
@@ -1116,6 +1130,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     @objc private func openPopoverFromMenu() { openPopover() }
+    @objc private func openServicesTabFromMenu() { openTab(.services) }
     @objc private func checkForUpdatesFromMenu() { updater.checkForUpdates() }
     @objc private func quitFromMenu() { NSApp.terminate(nil) }
     @objc private func openPluginCenterFromMenu() {
@@ -1135,6 +1150,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     private func openPopover() {
         guard !popover.isShown, let button = statusItem?.button else { return }
         refreshHostSettings()
+        servicePlugins.refreshNow { [weak self] in
+            guard let self else { return }
+            self.reconcile(self.bus.readPreferences())
+        }
         reconcile(bus.readPreferences())
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         NSApp.activate(ignoringOtherApps: true)
@@ -1147,6 +1166,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     func applicationWillTerminate(_ notification: Notification) {
         isQuitting = true
+        servicePlugins.stopAllManagedProcesses()
         MatrixViewportWindowController.shared.closeIfOpen()
         timer?.invalidate()
         for plugin in FleetBridgePluginID.allCases where plugin != .fleetHost { stop(plugin) }
@@ -1182,12 +1202,36 @@ struct BridgeView: View {
                 onToggleNotifications: app.setNotifications,
                 onRefresh: {
                     app.refreshHostSettings()
+                    app.servicePlugins.refreshNow {
+                        app.reconcile(app.bus.readPreferences())
+                    }
                     app.reconcile(app.bus.readPreferences())
                 },
                 onQuit: { NSApp.terminate(nil) },
                 preferencesBus: app.bus,
                 pluginStatus: app.pluginStatus,
-                onPluginsChanged: app.reconcile
+                onPluginsChanged: app.reconcile,
+                onToggleServicePlugin: { id, enabled in
+                    app.servicePlugins.setEnabled(id: id, enabled: enabled) {
+                        app.reconcile(app.bus.readPreferences())
+                    }
+                },
+                onRestartServicePlugin: { id in
+                    app.servicePlugins.restart(id: id) {
+                        app.reconcile(app.bus.readPreferences())
+                    }
+                },
+                onRunServicePluginNow: { id in
+                    app.servicePlugins.runNow(id: id) {
+                        app.reconcile(app.bus.readPreferences())
+                    }
+                },
+                onOpenServicePluginLog: { id in
+                    app.servicePlugins.openLog(id: id)
+                },
+                onOpenServicePluginsFolder: {
+                    app.servicePlugins.openPluginsFolder()
+                }
             ) {
                 let hostEnabled = app.state.enabledPlugins.contains(.fleetHost)
                 Button("打开算力矩阵视窗（Matrix）") { app.hostAction("open_matrix_wall") }
