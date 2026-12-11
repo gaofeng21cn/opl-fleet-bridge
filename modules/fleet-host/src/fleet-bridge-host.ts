@@ -82,15 +82,94 @@ function defaultStateRoot(): string {
   return process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion';
 }
 
+const heldStateLocks = new Set<string>();
+const SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function isLockOwnerAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+export function withBridgeStateLock<T>(stateRoot: string, fn: () => T, timeoutMs = 4000): T {
+  const resolvedRoot = path.resolve(stateRoot || defaultStateRoot());
+  if (heldStateLocks.has(resolvedRoot)) {
+    return fn();
+  }
+  fs.mkdirSync(resolvedRoot, { recursive: true, mode: 0o700 });
+  const lockPath = path.join(resolvedRoot, '.bridge-state.lock');
+  const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`;
+  const deadline = Date.now() + Math.max(100, timeoutMs);
+  let acquired = false;
+
+  while (Date.now() < deadline) {
+    try {
+      const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
+      try {
+        fs.writeFileSync(fd, token, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+        break;
+      }
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8').trim();
+        const [pidStr, tsStr] = raw.split(':');
+        const ownerPid = Number.parseInt(pidStr || '', 10);
+        const ownerTs = Number.parseInt(tsStr || '', 10);
+        const ageMs = Number.isFinite(ownerTs) ? Date.now() - ownerTs : Number.POSITIVE_INFINITY;
+        if ((!isLockOwnerAlive(ownerPid) && ageMs >= 0) || ageMs > 10_000) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // lock vanished or unreadable; retry immediately
+      }
+      Atomics.wait(SYNC_SLEEP_BUF, 0, 0, 5);
+    }
+  }
+
+  heldStateLocks.add(resolvedRoot);
+  try {
+    return fn();
+  } finally {
+    heldStateLocks.delete(resolvedRoot);
+    if (acquired) {
+      try {
+        if (fs.readFileSync(lockPath, 'utf8').trim() === token) {
+          fs.unlinkSync(lockPath);
+        }
+      } catch {
+        // already cleaned up
+      }
+    }
+  }
+}
+
 function atomicWritePrivateJson(targetPath: string, data: unknown): void {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 });
+  const fd = fs.openSync(tmpPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
   try {
-    fs.chmodSync(tmpPath, 0o600);
-  } catch {
-    // ignore
+    fs.writeFileSync(fd, JSON.stringify(data, null, 2), 'utf8');
+    try {
+      fs.fchmodSync(fd, 0o600);
+    } catch {
+      // ignore
+    }
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
   }
   fs.renameSync(tmpPath, targetPath);
 }
@@ -239,73 +318,75 @@ export function recordBridgeDispatchAndNotify(
 ): void {
   const stateRoot = opts.stateRoot || defaultStateRoot();
   try {
-    const snap = readFleetHostBridgeSnapshot(stateRoot);
-    const others = snap.recent_dispatches.filter(
-      (item) => item.run_id !== record.run_id && (!opts.removeRunId || item.run_id !== opts.removeRunId),
-    );
-    const combined = [record, ...others];
-    const startedRecords = combined.filter((item) => item.status === 'started');
-    const finishedRecords = combined.filter((item) => item.status !== 'started').slice(0, 25);
-    snap.recent_dispatches = [...startedRecords, ...finishedRecords];
+    withBridgeStateLock(stateRoot, () => {
+      const snap = readFleetHostBridgeSnapshot(stateRoot);
+      const others = snap.recent_dispatches.filter(
+        (item) => item.run_id !== record.run_id && (!opts.removeRunId || item.run_id !== opts.removeRunId),
+      );
+      const combined = [record, ...others];
+      const startedRecords = combined.filter((item) => item.status === 'started');
+      const finishedRecords = combined.filter((item) => item.status !== 'started').slice(0, 25);
+      snap.recent_dispatches = [...startedRecords, ...finishedRecords];
 
-    const notifications = [...snap.notifications];
-    const originText = record.origin_context
-      ? `${record.origin_carrier}(${record.origin_context})`
-      : record.origin_carrier;
+      const notifications = [...snap.notifications];
+      const originText = record.origin_context
+        ? `${record.origin_carrier}(${record.origin_context})`
+        : record.origin_carrier;
 
-    // Graded Notification Rules:
-    // L0: Short sync remote_exec (< 10_000ms) with no wake/fallback stays silent in notification center!
-    // L1: Wake/fallback, background/repo job start, long sync exec (>= 10_000ms), or terminal job completion/failure.
-    if (record.woken || opts.notifyWakeOrFallback) {
-      notifications.unshift({
-        id: `wake-${record.run_id}`,
-        category: 'opl.fleet.power.fallback',
-        title: record.woken ? '已自动唤醒算力节点' : '算力选机通道回退',
-        subtitle: `${originText} → ${record.executed_on}`,
-        body: opts.notifyWakeOrFallback || record.command_summary,
-        created_at: new Date().toISOString(),
-      });
-    }
+      // Graded Notification Rules:
+      // L0: Short sync remote_exec (< 10_000ms) with no wake/fallback stays silent in notification center!
+      // L1: Wake/fallback, background/repo job start, long sync exec (>= 10_000ms), or terminal job completion/failure.
+      if (record.woken || opts.notifyWakeOrFallback) {
+        notifications.unshift({
+          id: `wake-${record.run_id}`,
+          category: 'opl.fleet.power.fallback',
+          title: record.woken ? '已自动唤醒算力节点' : '算力选机通道回退',
+          subtitle: `${originText} → ${record.executed_on}`,
+          body: opts.notifyWakeOrFallback || record.command_summary,
+          created_at: new Date().toISOString(),
+        });
+      }
 
-    if (record.status === 'started' && opts.isBackgroundOrRepoJob) {
-      notifications.unshift({
-        id: `start-${record.run_id}`,
-        category: 'opl.fleet.dispatch.started',
-        title: record.promoted_job_id ? '同步长任务已自动转入后台' : '舰队后台任务已投递',
-        subtitle: `${originText} → ${record.executed_on}`,
-        body: record.command_summary,
-        created_at: record.started_at,
-      });
-    } else if (record.status !== 'started' && (opts.isBackgroundOrRepoJob || record.duration_ms >= 10_000 || record.status === 'failed' || record.status === 'timed_out')) {
-      const ok = record.status === 'completed';
-      const sec = (record.duration_ms / 1000).toFixed(1);
-      notifications.unshift({
-        id: `done-${record.run_id}-${record.status}`,
-        category: 'opl.fleet.dispatch.finished',
-        title: ok
-          ? '舰队任务已完成'
-          : record.status === 'timed_out'
-            ? timeoutNotificationTitle(record.timeout_reason)
-            : '舰队任务执行失败',
-        subtitle: `${originText} → ${record.executed_on} (${sec}s)`,
-        body: record.failure_excerpt
-          ? `${record.command_summary}\n${record.failure_excerpt.split('\n')[0]}`
-          : record.command_summary,
-        created_at: record.finished_at,
-      });
-    }
+      if (record.status === 'started' && opts.isBackgroundOrRepoJob) {
+        notifications.unshift({
+          id: `start-${record.run_id}`,
+          category: 'opl.fleet.dispatch.started',
+          title: record.promoted_job_id ? '同步长任务已自动转入后台' : '舰队后台任务已投递',
+          subtitle: `${originText} → ${record.executed_on}`,
+          body: record.command_summary,
+          created_at: record.started_at,
+        });
+      } else if (record.status !== 'started' && (opts.isBackgroundOrRepoJob || record.duration_ms >= 10_000 || record.status === 'failed' || record.status === 'timed_out')) {
+        const ok = record.status === 'completed';
+        const sec = (record.duration_ms / 1000).toFixed(1);
+        notifications.unshift({
+          id: `done-${record.run_id}-${record.status}`,
+          category: 'opl.fleet.dispatch.finished',
+          title: ok
+            ? '舰队任务已完成'
+            : record.status === 'timed_out'
+              ? timeoutNotificationTitle(record.timeout_reason)
+              : '舰队任务执行失败',
+          subtitle: `${originText} → ${record.executed_on} (${sec}s)`,
+          body: record.failure_excerpt
+            ? `${record.command_summary}\n${record.failure_excerpt.split('\n')[0]}`
+            : record.command_summary,
+          created_at: record.finished_at,
+        });
+      }
 
-    // Deduplicate notification IDs and cap at 30
-    const seen = new Set<string>();
-    snap.notifications = notifications.filter((n) => {
-      if (seen.has(n.id)) return false;
-      seen.add(n.id);
-      return true;
-    }).slice(0, 30);
+      // Deduplicate notification IDs and cap at 30
+      const seen = new Set<string>();
+      snap.notifications = notifications.filter((n) => {
+        if (seen.has(n.id)) return false;
+        seen.add(n.id);
+        return true;
+      }).slice(0, 30);
 
-    snap.remote_running_jobs = readInflightRemoteJobs(stateRoot).length;
-    snap.updated_at = new Date().toISOString();
-    atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+      snap.remote_running_jobs = readInflightRemoteJobs(stateRoot).length;
+      snap.updated_at = new Date().toISOString();
+      atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+    });
   } catch {
     // Bridge telemetry must never fail a primary remote compute operation.
   }
@@ -317,23 +398,25 @@ export function recordBridgeLeaseConflictNotification(
   stateRoot = defaultStateRoot(),
 ): void {
   try {
-    const snap = readFleetHostBridgeSnapshot(stateRoot);
-    const id = `lease-conflict-${hostId}-${Math.floor(Date.now() / 10_000)}`;
-    if (!snap.notifications.some((n) => n.id === id)) {
-      snap.notifications = [
-        {
-          id,
-          category: 'opl.fleet.power.fallback' as const,
-          title: '算力节点存在活动租约',
-          subtitle: hostId,
-          body: summary || '目标主机正在执行其他受保护租约任务，已拒绝并发占用。',
-          created_at: new Date().toISOString(),
-        },
-        ...snap.notifications,
-      ].slice(0, 30);
-      snap.updated_at = new Date().toISOString();
-      atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
-    }
+    withBridgeStateLock(stateRoot, () => {
+      const snap = readFleetHostBridgeSnapshot(stateRoot);
+      const id = `lease-conflict-${hostId}-${Math.floor(Date.now() / 10_000)}`;
+      if (!snap.notifications.some((n) => n.id === id)) {
+        snap.notifications = [
+          {
+            id,
+            category: 'opl.fleet.power.fallback' as const,
+            title: '算力节点存在活动租约',
+            subtitle: hostId,
+            body: summary || '目标主机正在执行其他受保护租约任务，已拒绝并发占用。',
+            created_at: new Date().toISOString(),
+          },
+          ...snap.notifications,
+        ].slice(0, 30);
+        snap.updated_at = new Date().toISOString();
+        atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+      }
+    });
   } catch {
     // ignore
   }
@@ -348,13 +431,15 @@ export function readInflightRemoteJobs(stateRoot = defaultStateRoot()): Inflight
 
 export function registerInflightRemoteJob(entry: InflightRemoteJobEntry, stateRoot = defaultStateRoot()): void {
   try {
-    const current = readInflightRemoteJobs(stateRoot).filter((j) => j.job_id !== entry.job_id);
-    current.push(entry);
-    atomicWritePrivateJson(inflightJobsPath(stateRoot), { jobs: current });
-    const snap = readFleetHostBridgeSnapshot(stateRoot);
-    snap.remote_running_jobs = current.length;
-    snap.updated_at = new Date().toISOString();
-    atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+    withBridgeStateLock(stateRoot, () => {
+      const current = readInflightRemoteJobs(stateRoot).filter((j) => j.job_id !== entry.job_id);
+      current.push(entry);
+      atomicWritePrivateJson(inflightJobsPath(stateRoot), { jobs: current });
+      const snap = readFleetHostBridgeSnapshot(stateRoot);
+      snap.remote_running_jobs = current.length;
+      snap.updated_at = new Date().toISOString();
+      atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+    });
   } catch {
     // ignore
   }
@@ -362,17 +447,19 @@ export function registerInflightRemoteJob(entry: InflightRemoteJobEntry, stateRo
 
 export function unregisterInflightRemoteJob(jobId: string, stateRoot = defaultStateRoot()): InflightRemoteJobEntry | undefined {
   try {
-    const current = readInflightRemoteJobs(stateRoot);
-    const matched = current.find((j) => j.job_id === jobId);
-    const remaining = current.filter((j) => j.job_id !== jobId);
-    if (remaining.length !== current.length) {
-      atomicWritePrivateJson(inflightJobsPath(stateRoot), { jobs: remaining });
-      const snap = readFleetHostBridgeSnapshot(stateRoot);
-      snap.remote_running_jobs = remaining.length;
-      snap.updated_at = new Date().toISOString();
-      atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
-    }
-    return matched;
+    return withBridgeStateLock(stateRoot, () => {
+      const current = readInflightRemoteJobs(stateRoot);
+      const matched = current.find((j) => j.job_id === jobId);
+      const remaining = current.filter((j) => j.job_id !== jobId);
+      if (remaining.length !== current.length) {
+        atomicWritePrivateJson(inflightJobsPath(stateRoot), { jobs: remaining });
+        const snap = readFleetHostBridgeSnapshot(stateRoot);
+        snap.remote_running_jobs = remaining.length;
+        snap.updated_at = new Date().toISOString();
+        atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+      }
+      return matched;
+    });
   } catch {
     return undefined;
   }
@@ -392,11 +479,13 @@ export function writeFleetNodesToBridgeSnapshot(
         nodes: liveProbesMap,
       });
     }
-    const snap = readFleetHostBridgeSnapshot(stateRoot);
-    snap.nodes = nodes;
-    snap.remote_running_jobs = readInflightRemoteJobs(stateRoot).length;
-    snap.updated_at = new Date().toISOString();
-    atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+    withBridgeStateLock(stateRoot, () => {
+      const snap = readFleetHostBridgeSnapshot(stateRoot);
+      snap.nodes = nodes;
+      snap.remote_running_jobs = readInflightRemoteJobs(stateRoot).length;
+      snap.updated_at = new Date().toISOString();
+      atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+    });
   } catch {
     // ignore
   }

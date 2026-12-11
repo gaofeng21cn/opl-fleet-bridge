@@ -1760,11 +1760,25 @@ function parseLeaseHandle(raw: unknown): LeaseHandle | undefined {
   return { node_id: nodeId, lease_id: leaseId, generation, nonce, owner_task: ownerTask };
 }
 
-async function finalizeJobTerminalResponse(
+const finalizingTerminalJobs = new Map<string, Promise<Fields>>();
+const finalizedTerminalJobKeys = new Set<string>();
+const MAX_FINALIZED_JOB_CACHE = 2048;
+
+function rememberFinalizedTerminalJob(key: string): void {
+  finalizedTerminalJobKeys.add(key);
+  while (finalizedTerminalJobKeys.size > MAX_FINALIZED_JOB_CACHE) {
+    const oldest = finalizedTerminalJobKeys.values().next().value;
+    if (!oldest) break;
+    finalizedTerminalJobKeys.delete(oldest);
+  }
+}
+
+export async function finalizeJobTerminalResponse(
   host: Host,
   id: string,
   rawResponse: Fields,
   stateRoot?: string,
+  ackWorkerFn?: (host: Host, jobId: string) => Promise<unknown>,
 ): Promise<Fields> {
   const response: Fields = { ...rawResponse, host_id: host.id };
   const activeLease = parseLeaseHandle(response._active_lease);
@@ -1789,83 +1803,124 @@ async function finalizeJobTerminalResponse(
           previous_lease: activeLease,
         }).catch(() => null);
       }
+    } else if (response.status !== 'running') {
+      unregisterInflightRemoteJob(id, stateRoot);
+      untrackMatrixBackgroundJob(id);
     }
     return response;
   }
-  const inflight = unregisterInflightRemoteJob(id, stateRoot);
-  const finishedAt = string(terminalEvent.finished_at) ?? new Date().toISOString();
-  const startedAt = string(terminalEvent.started_at) ?? inflight?.started_at ?? finishedAt;
-  const summary = string(terminalEvent.summary) ?? inflight?.summary ?? `remote-job ${id}`;
-  const cwd = string(terminalEvent.cwd) ?? inflight?.cwd;
-  const exitCode = typeof response.exit_code === 'number' && Number.isInteger(response.exit_code)
-    ? response.exit_code : null;
-  const isTimedOut = response.status === 'timed_out' || response.timed_out === true;
-  const terminalStatus: 'completed' | 'failed' | 'timed_out' =
-    response.status === 'completed' ? 'completed' : isTimedOut ? 'timed_out' : 'failed';
-  const timeoutReason: TimeoutReason | undefined = isTimedOut
-    ? (((string(terminalEvent.timeout_reason) ?? string(response.timeout_reason)) as TimeoutReason | undefined) ??
-      'exec_timeout')
-    : undefined;
-  if (timeoutReason && response.timeout_reason === undefined) {
-    response.timeout_reason = timeoutReason;
+
+  const dedupeKey = `${stateRoot ?? ''}::${host.id}::${id}`;
+  const existingFlight = finalizingTerminalJobs.get(dedupeKey);
+  if (existingFlight) {
+    const settled = await existingFlight;
+    if (settled.lease_released !== undefined) {
+      response.lease_released = settled.lease_released;
+    }
+    if (settled.timeout_reason !== undefined && response.timeout_reason === undefined) {
+      response.timeout_reason = settled.timeout_reason;
+    }
+    if (settled.timed_out !== undefined && response.timed_out === undefined) {
+      response.timed_out = settled.timed_out;
+    }
+    return response;
   }
-  if (isTimedOut && response.timed_out === undefined) {
-    response.timed_out = true;
+
+  if (finalizedTerminalJobKeys.has(dedupeKey)) {
+    unregisterInflightRemoteJob(id, stateRoot);
+    untrackMatrixBackgroundJob(id);
+    const ackFn = ackWorkerFn ?? ((targetHost: Host, jobId: string) => workerJson(targetHost, 'ack_terminal', { id: jobId }, 8_000));
+    await ackFn(host, id).catch(() => null);
+    return response;
   }
-  const failureExcerpt =
-    terminalStatus === 'completed'
-      ? null
-      : extractFailureExcerpt(
-          typeof response.stderr === 'string' ? response.stderr : '',
-          typeof response.output === 'string' ? response.output : '',
-          hostSecrets,
-        );
-  const lease = parseLeaseHandle(terminalEvent.lease);
-  const rawMetrics = object(terminalEvent.metrics);
-  const jobMetrics: WorkerResourceMetrics = {
-    ...(typeof rawMetrics.exec_ms === 'number' ? { exec_ms: rawMetrics.exec_ms } : {}),
-    ...(typeof rawMetrics.peak_rss_mb === 'number' ? { peak_rss_mb: rawMetrics.peak_rss_mb } : {}),
-    ...(typeof rawMetrics.cpu_user_ms === 'number' ? { cpu_user_ms: rawMetrics.cpu_user_ms } : {}),
-    ...(typeof rawMetrics.cpu_sys_ms === 'number' ? { cpu_sys_ms: rawMetrics.cpu_sys_ms } : {}),
-    ...(typeof rawMetrics.load_1m === 'number' ? { load_1m: rawMetrics.load_1m } : {}),
-    ...(typeof rawMetrics.worker_timed_out === 'boolean' ? { worker_timed_out: rawMetrics.worker_timed_out } : {}),
-    ...(timeoutReason ? { timeout_reason: timeoutReason } : {}),
-  };
-  untrackMatrixBackgroundJob(id);
-  matrixBus.completePane({
-    paneId,
-    status: terminalStatus,
-    exitCode,
-    finishedAt,
-    peakRssMb: jobMetrics.peak_rss_mb ?? null,
-  });
-  await recordFleetRunHistory(host, {
-    runId: 'rc-job-' + id,
-    status: terminalStatus,
-    summary,
-    cwd,
-    exitCode,
-    timedOut: isTimedOut,
-    timeoutReason,
-    failureExcerpt,
-    stateRoot,
-    startedAt,
-    finishedAt,
-    dispatchId: lease?.lease_id,
-    taskCategory: classifyTaskCategory(summary, { cwd }),
-    originNode: inflight?.origin_node,
-    originCarrier: inflight?.origin_carrier,
-    originContext: inflight?.origin_context,
-    routeChannel: inflight?.route_channel ?? null,
-    woken: inflight?.woken === true,
-    metrics: jobMetrics,
-    isBackgroundOrRepoJob: true,
-  });
-  if (lease) {
-    response.lease_released = await releaseFleetLease(lease);
+
+  const runFinalization = (async (): Promise<Fields> => {
+    const inflight = unregisterInflightRemoteJob(id, stateRoot);
+    const finishedAt = string(terminalEvent.finished_at) ?? new Date().toISOString();
+    const startedAt = string(terminalEvent.started_at) ?? inflight?.started_at ?? finishedAt;
+    const summary = string(terminalEvent.summary) ?? inflight?.summary ?? `remote-job ${id}`;
+    const cwd = string(terminalEvent.cwd) ?? inflight?.cwd;
+    const exitCode = typeof response.exit_code === 'number' && Number.isInteger(response.exit_code)
+      ? response.exit_code : null;
+    const isTimedOut = response.status === 'timed_out' || response.timed_out === true;
+    const terminalStatus: 'completed' | 'failed' | 'timed_out' =
+      response.status === 'completed' ? 'completed' : isTimedOut ? 'timed_out' : 'failed';
+    const timeoutReason: TimeoutReason | undefined = isTimedOut
+      ? (((string(terminalEvent.timeout_reason) ?? string(response.timeout_reason)) as TimeoutReason | undefined) ??
+        'exec_timeout')
+      : undefined;
+    if (timeoutReason && response.timeout_reason === undefined) {
+      response.timeout_reason = timeoutReason;
+    }
+    if (isTimedOut && response.timed_out === undefined) {
+      response.timed_out = true;
+    }
+    const failureExcerpt =
+      terminalStatus === 'completed'
+        ? null
+        : extractFailureExcerpt(
+            typeof response.stderr === 'string' ? response.stderr : '',
+            typeof response.output === 'string' ? response.output : '',
+            hostSecrets,
+          );
+    const lease = parseLeaseHandle(terminalEvent.lease);
+    const rawMetrics = object(terminalEvent.metrics);
+    const jobMetrics: WorkerResourceMetrics = {
+      ...(typeof rawMetrics.exec_ms === 'number' ? { exec_ms: rawMetrics.exec_ms } : {}),
+      ...(typeof rawMetrics.peak_rss_mb === 'number' ? { peak_rss_mb: rawMetrics.peak_rss_mb } : {}),
+      ...(typeof rawMetrics.cpu_user_ms === 'number' ? { cpu_user_ms: rawMetrics.cpu_user_ms } : {}),
+      ...(typeof rawMetrics.cpu_sys_ms === 'number' ? { cpu_sys_ms: rawMetrics.cpu_sys_ms } : {}),
+      ...(typeof rawMetrics.load_1m === 'number' ? { load_1m: rawMetrics.load_1m } : {}),
+      ...(typeof rawMetrics.worker_timed_out === 'boolean' ? { worker_timed_out: rawMetrics.worker_timed_out } : {}),
+      ...(timeoutReason ? { timeout_reason: timeoutReason } : {}),
+    };
+    untrackMatrixBackgroundJob(id);
+    matrixBus.completePane({
+      paneId,
+      status: terminalStatus,
+      exitCode,
+      finishedAt,
+      peakRssMb: jobMetrics.peak_rss_mb ?? null,
+    });
+    await recordFleetRunHistory(host, {
+      runId: 'rc-job-' + id,
+      status: terminalStatus,
+      summary,
+      cwd,
+      exitCode,
+      timedOut: isTimedOut,
+      timeoutReason,
+      failureExcerpt,
+      stateRoot,
+      startedAt,
+      finishedAt,
+      dispatchId: lease?.lease_id,
+      taskCategory: classifyTaskCategory(summary, { cwd }),
+      originNode: inflight?.origin_node,
+      originCarrier: inflight?.origin_carrier,
+      originContext: inflight?.origin_context,
+      routeChannel: inflight?.route_channel ?? null,
+      woken: inflight?.woken === true,
+      metrics: jobMetrics,
+      isBackgroundOrRepoJob: true,
+    });
+    if (lease) {
+      response.lease_released = await releaseFleetLease(lease);
+    }
+    rememberFinalizedTerminalJob(dedupeKey);
+    const ackFn = ackWorkerFn ?? ((targetHost: Host, jobId: string) => workerJson(targetHost, 'ack_terminal', { id: jobId }, 8_000));
+    await ackFn(host, id).catch(() => null);
+    return response;
+  })();
+
+  finalizingTerminalJobs.set(dedupeKey, runFinalization);
+  try {
+    return await runFinalization;
+  } finally {
+    finalizingTerminalJobs.delete(dedupeKey);
   }
-  return response;
 }
+
 
 async function resolveTargetHost(
   hosts: Map<string, Host>,

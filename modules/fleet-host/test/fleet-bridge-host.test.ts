@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import {
   executeRemoteComputeTool,
+  finalizeJobTerminalResponse,
   probeFleetNodesForBridge,
   reapInflightRemoteJobsOnce,
 } from '../src/remote-compute.ts';
@@ -15,6 +16,10 @@ import {
   bridgeHostSnapshotPath,
   inflightJobsPath,
   readFleetHostBridgeSnapshot,
+  readInflightRemoteJobs,
+  recordBridgeDispatchAndNotify,
+  registerInflightRemoteJob,
+  unregisterInflightRemoteJob,
   writeFleetNodesToBridgeSnapshot,
 } from '../src/fleet-bridge-host.ts';
 
@@ -199,4 +204,84 @@ test('publishes active and recent jobs while dropping only stale orphaned starts
   assert.deepEqual(snapshot.recent_dispatches.map((item: { run_id: string }) => item.run_id), [
     'rc-job-active', 'rc-job-recent', 'rc-job-finished',
   ]);
+});
+
+test('serializes bridge state mutations under lock and deduplicates two-phase terminal job acknowledgments', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-fleet-terminal-ack-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const nowIso = new Date().toISOString();
+  for (let i = 0; i < 12; i += 1) {
+    registerInflightRemoteJob({
+      job_id: `job-${i}`,
+      host_id: 'workstation',
+      summary: `task ${i}`,
+      started_at: nowIso,
+    }, root);
+    recordBridgeDispatchAndNotify({
+      run_id: `rc-job-job-${i}`,
+      node_id: 'workstation',
+      node_name: 'Workstation',
+      route_channel: 'lan',
+      status: 'started',
+      task_category: 'general',
+      command_summary: `task ${i}`,
+      started_at: nowIso,
+      finished_at: null,
+      duration_ms: null,
+      woken: false,
+    }, root);
+  }
+  assert.equal(readInflightRemoteJobs(root).length, 12);
+
+  const fakeHost = {
+    id: 'workstation',
+    name: 'Workstation',
+    local: true,
+    os: 'macos',
+    arch: 'arm64',
+    enabled: true,
+    capabilities: [],
+    specialties: [],
+    route: {},
+  } as unknown as Parameters<typeof finalizeJobTerminalResponse>[0];
+
+  const ackedIds: string[] = [];
+  const rawTerminal = {
+    job_id: 'job-0',
+    status: 'completed',
+    exit_code: 0,
+    output: 'done\n',
+    stderr: '',
+    _terminal_event: {
+      started_at: nowIso,
+      finished_at: new Date().toISOString(),
+      summary: 'task 0',
+      metrics: { exec_ms: 42 },
+    },
+  };
+
+  const [r1, r2] = await Promise.all([
+    finalizeJobTerminalResponse(fakeHost, 'job-0', rawTerminal, root, async (_h, jid) => {
+      await delay(25);
+      ackedIds.push(jid);
+    }),
+    finalizeJobTerminalResponse(fakeHost, 'job-0', rawTerminal, root, async (_h, jid) => {
+      ackedIds.push(jid);
+    }),
+  ]);
+  assert.equal(r1.status, 'completed');
+  assert.equal(r2.status, 'completed');
+  assert.deepEqual(ackedIds, ['job-0']);
+  assert.equal(readInflightRemoteJobs(root).some((j) => j.job_id === 'job-0'), false);
+
+  // Even if worker already acked (_terminal_event omitted on retry), non-running response clears leftover inflight entry
+  await finalizeJobTerminalResponse(fakeHost, 'job-1', {
+    job_id: 'job-1',
+    status: 'completed',
+    exit_code: 0,
+  }, root, async () => null);
+  assert.equal(readInflightRemoteJobs(root).some((j) => j.job_id === 'job-1'), false);
+  unregisterInflightRemoteJob('job-2', root);
+  assert.equal(readInflightRemoteJobs(root).length, 9);
 });

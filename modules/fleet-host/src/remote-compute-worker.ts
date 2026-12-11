@@ -468,14 +468,10 @@ def cleanup_job_worktree(meta):
     else:
         shutil.rmtree(wt_path, ignore_errors=True)
 
-def claim_terminal_event(directory, state):
+def read_terminal_event(directory, state):
     if state.get('status') == 'running':
         return None
-    marker = directory / 'terminal_recorded'
-    try:
-        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-    except OSError:
+    if (directory / 'terminal_acked').exists():
         return None
     try:
         meta = json.loads((directory / 'meta.json').read_text(encoding='utf-8'))
@@ -483,7 +479,15 @@ def claim_terminal_event(directory, state):
         meta = {}
     if not isinstance(meta, dict):
         meta = {}
-    cleanup_job_worktree(meta)
+    wt_marker = directory / 'worktree_cleaned'
+    try:
+        fd = os.open(wt_marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        first_cleanup = True
+    except OSError:
+        first_cleanup = False
+    if first_cleanup:
+        cleanup_job_worktree(meta)
     finished_at = None
     try:
         finished_at = (directory / 'finished_at').read_text(encoding='utf-8').strip() or None
@@ -678,6 +682,9 @@ def job_tool(action, options, source):
         meta['lease'] = next_lease
         atomic_text(meta_path, json.dumps(meta, ensure_ascii=True))
         return dict(updated=True)
+    if action == 'ack_terminal':
+        atomic_text(directory / 'terminal_acked', datetime.datetime.now(datetime.timezone.utc).isoformat())
+        return dict(acked=True, job_id=directory.name)
     state = job_state(directory)
     if action == 'kill':
         if state['status'] == 'running':
@@ -687,7 +694,7 @@ def job_tool(action, options, source):
                 time.sleep(0.08)
                 state = job_state(directory)
         res = dict(job_id=directory.name, **state)
-        event = claim_terminal_event(directory, state)
+        event = read_terminal_event(directory, state)
         if event is not None:
             res['_terminal_event'] = event
         return res
@@ -701,7 +708,7 @@ def job_tool(action, options, source):
                 res['_active_lease'] = meta.get('lease')
         except (OSError, ValueError):
             pass
-    event = claim_terminal_event(directory, state)
+    event = read_terminal_event(directory, state)
     if event is not None:
         res['_terminal_event'] = event
     return res
