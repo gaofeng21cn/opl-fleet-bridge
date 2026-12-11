@@ -374,32 +374,82 @@ private struct ServicePluginStateEnvelope: Codable {
 }
 
 public struct ServicePluginConfigStore: Sendable {
-    public let pluginsDirectoryURL: URL
+    public let pluginsDirectoryURLs: [URL]
+    public var pluginsDirectoryURL: URL {
+        pluginsDirectoryURLs.first ?? Self.defaultPluginsDirectoryURL()
+    }
     public let stateFileURL: URL
     public let statusSnapshotFileURL: URL
 
-    public static func defaultPluginsDirectoryURL(
+    public static func defaultPluginsDirectoryURLs(
         environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> URL {
+    ) -> [URL] {
+        let home = environment["HOME"] ?? NSHomeDirectory()
         if let override = environment["OPL_FLEET_BRIDGE_PLUGINS_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !override.isEmpty {
-            return URL(fileURLWithPath: expandTilde(override, home: environment["HOME"] ?? NSHomeDirectory()), isDirectory: true)
+            return [URL(fileURLWithPath: expandTilde(override, home: home), isDirectory: true)]
         }
-        let homeURL = URL(fileURLWithPath: environment["HOME"] ?? NSHomeDirectory(), isDirectory: true)
-        return OPLPaths.configDir(
+        let homeURL = URL(fileURLWithPath: home, isDirectory: true)
+        let primary = OPLPaths.configDir(
             slug: "opl-fleet-bridge",
             homeDirectory: homeURL,
             environment: environment
         ).appendingPathComponent("plugins", isDirectory: true)
+        let xdgFallback = homeURL
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("opl-fleet-bridge", isDirectory: true)
+            .appendingPathComponent("plugins", isDirectory: true)
+        var urls = [primary]
+        if !urls.contains(where: { $0.standardizedFileURL.path == xdgFallback.standardizedFileURL.path }) {
+            urls.append(xdgFallback)
+        }
+        return urls
+    }
+
+    public static func defaultPluginsDirectoryURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        defaultPluginsDirectoryURLs(environment: environment)[0]
     }
 
     public init(
-        pluginsDirectoryURL: URL = ServicePluginConfigStore.defaultPluginsDirectoryURL(),
+        pluginsDirectoryURLs: [URL] = ServicePluginConfigStore.defaultPluginsDirectoryURLs(),
         bridgeStateDirectoryURL: URL = FleetBridgeBus.defaultBaseDirectoryURL()
     ) {
-        self.pluginsDirectoryURL = pluginsDirectoryURL
+        self.pluginsDirectoryURLs = pluginsDirectoryURLs.isEmpty
+            ? Self.defaultPluginsDirectoryURLs()
+            : pluginsDirectoryURLs
         self.stateFileURL = bridgeStateDirectoryURL.appendingPathComponent("service-plugins-state.json", isDirectory: false)
         self.statusSnapshotFileURL = bridgeStateDirectoryURL.appendingPathComponent("service-plugins-status.json", isDirectory: false)
+    }
+
+    public init(
+        pluginsDirectoryURL: URL,
+        bridgeStateDirectoryURL: URL = FleetBridgeBus.defaultBaseDirectoryURL()
+    ) {
+        self.init(
+            pluginsDirectoryURLs: [pluginsDirectoryURL],
+            bridgeStateDirectoryURL: bridgeStateDirectoryURL
+        )
+    }
+
+    public func preferredPluginsDirectoryURL(fileManager: FileManager = .default) -> URL {
+        for url in pluginsDirectoryURLs {
+            if let urls = try? fileManager.contentsOfDirectory(
+                at: url,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ), urls.contains(where: { $0.pathExtension.lowercased() == "json" }) {
+                return url
+            }
+        }
+        for url in pluginsDirectoryURLs {
+            var isDir: ObjCBool = false
+            if fileManager.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                return url
+            }
+        }
+        return pluginsDirectoryURL
     }
 
     public static func expandTilde(_ path: String, home: String = NSHomeDirectory()) -> String {
@@ -411,25 +461,27 @@ public struct ServicePluginConfigStore: Sendable {
     }
 
     public func loadManifests(fileManager: FileManager = .default) -> [ServicePluginManifest] {
-        guard let urls = try? fileManager.contentsOfDirectory(
-            at: pluginsDirectoryURL,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
         let decoder = JSONDecoder()
         var manifests: [ServicePluginManifest] = []
         var seenIDs = Set<String>()
-        for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            guard url.pathExtension.lowercased() == "json",
-                  let data = try? Data(contentsOf: url),
-                  let manifest = try? decoder.decode(ServicePluginManifest.self, from: data),
-                  !manifest.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  seenIDs.insert(manifest.id).inserted else {
+        for directoryURL in pluginsDirectoryURLs {
+            guard let urls = try? fileManager.contentsOfDirectory(
+                at: directoryURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else {
                 continue
             }
-            manifests.append(manifest)
+            for url in urls.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                guard url.pathExtension.lowercased() == "json",
+                      let data = try? Data(contentsOf: url),
+                      let manifest = try? decoder.decode(ServicePluginManifest.self, from: data),
+                      !manifest.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      seenIDs.insert(manifest.id).inserted else {
+                    continue
+                }
+                manifests.append(manifest)
+            }
         }
         return manifests.sorted { lhs, rhs in
             if lhs.category.sortOrder != rhs.category.sortOrder {

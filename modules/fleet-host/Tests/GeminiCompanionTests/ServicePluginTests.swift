@@ -140,6 +140,69 @@ final class ServicePluginTests: XCTestCase {
         )
         XCTAssertTrue(warningState.hasAttentionWarning)
     }
+
+    func testConfigStoreScansMultipleDirectoriesAndDeduplicatesByID() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let envURLs = ServicePluginConfigStore.defaultPluginsDirectoryURLs(environment: ["HOME": home.path])
+        XCTAssertTrue(envURLs.contains(where: { $0.path.hasSuffix("/.config/opl-fleet-bridge/plugins") }))
+
+        let overrideURLs = ServicePluginConfigStore.defaultPluginsDirectoryURLs(environment: [
+            "HOME": home.path,
+            "OPL_FLEET_BRIDGE_PLUGINS_DIR": "~/custom-plugins",
+        ])
+        XCTAssertEqual(overrideURLs.count, 1)
+        XCTAssertEqual(overrideURLs[0].path, home.appendingPathComponent("custom-plugins").path)
+
+        let primaryDir = home.appendingPathComponent("primary/plugins", isDirectory: true)
+        let fallbackDir = home.appendingPathComponent("fallback/plugins", isDirectory: true)
+        let bridgeDir = home.appendingPathComponent("state", isDirectory: true)
+        try FileManager.default.createDirectory(at: fallbackDir, withIntermediateDirectories: true)
+
+        func makeJSON(id: String, title: String) -> String {
+            """
+            {
+              "schema": "opl.fleet.bridge.service_plugin.v1",
+              "id": "\(id)",
+              "title": "\(title)",
+              "summary": "Summary",
+              "category": "daemon",
+              "driver": "launchd",
+              "launchd": { "label": "org.example.\(id)" }
+            }
+            """
+        }
+
+        try makeJSON(id: "shared", title: "From Fallback").write(
+            to: fallbackDir.appendingPathComponent("shared.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try makeJSON(id: "beta", title: "Beta").write(
+            to: fallbackDir.appendingPathComponent("beta.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let store = ServicePluginConfigStore(
+            pluginsDirectoryURLs: [primaryDir, fallbackDir],
+            bridgeStateDirectoryURL: bridgeDir
+        )
+        XCTAssertEqual(store.preferredPluginsDirectoryURL().standardizedFileURL.path, fallbackDir.standardizedFileURL.path)
+
+        try FileManager.default.createDirectory(at: primaryDir, withIntermediateDirectories: true)
+        try makeJSON(id: "shared", title: "From Primary").write(
+            to: primaryDir.appendingPathComponent("shared.json"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let manifests = store.loadManifests()
+        XCTAssertEqual(manifests.map(\.id), ["beta", "shared"])
+        XCTAssertEqual(manifests.first(where: { $0.id == "shared" })?.title, "From Primary")
+        XCTAssertEqual(store.preferredPluginsDirectoryURL().standardizedFileURL.path, primaryDir.standardizedFileURL.path)
+    }
 }
 
 private extension JSONDecoder {
