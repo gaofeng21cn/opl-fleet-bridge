@@ -378,10 +378,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         NSApp.setActivationPolicy(.accessory)
         if EmbeddedLifecycle.enabled {
             signalSource = EmbeddedLifecycle.terminateApplicationOnSignal()
-            autoApprover.onStateChange = { [weak self] in self?.refreshAutoApproverState() }
             ensureSpaceFreeMcpSymlinks()
-            autoApprover.start()
-            refreshAutoApproverState()
             ensureHostedDaemonRunning()
             stateDirWatcher = HostStateDirectoryWatcher(stateDir: stateDir) { [weak self] in
                 self?.refreshStatusAsync(checkFdaPrompt: false)
@@ -393,8 +390,6 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             }
             timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.autoApprover.reloadPolicyFromDisk()
-                    self?.autoApprover.refreshTrustStatus()
                     self?.ensureHostedDaemonRunning()
                     self?.refreshStatusAsync(checkFdaPrompt: false)
                 }
@@ -1645,38 +1640,72 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         }
     }
 
+    private func stagePhysicalHostExecBundle(to targetDir: String) -> String? {
+        let fm = FileManager.default
+        let hostExecFiles = ["opl-host-exec.sh", "opl-host-exec.mjs", "opl-host-exec.py", "lib-node.sh"]
+        guard fm.fileExists(atPath: "\(runtimeLocation.path)/bin/opl-host-exec.sh"),
+              fm.fileExists(atPath: "\(runtimeLocation.path)/bin/opl-host-exec.mjs") else {
+            return nil
+        }
+        try? fm.createDirectory(atPath: targetDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        var stagedAll = true
+        for fileName in hostExecFiles {
+            let src = "\(runtimeLocation.path)/bin/\(fileName)"
+            guard fm.fileExists(atPath: src) else { continue }
+            let dst = "\(targetDir)/\(fileName)"
+            if (try? fm.destinationOfSymbolicLink(atPath: dst)) != nil {
+                try? fm.removeItem(atPath: dst)
+            }
+            let tmp = "\(dst).tmp.\(UUID().uuidString)"
+            do {
+                try fm.copyItem(atPath: src, toPath: tmp)
+                let perms: Int = fileName == "lib-node.sh" ? 0o644 : 0o755
+                try? fm.setAttributes([.posixPermissions: perms], ofItemAtPath: tmp)
+                if rename(tmp, dst) != 0 {
+                    try? fm.removeItem(atPath: tmp)
+                    stagedAll = false
+                }
+            } catch {
+                try? fm.removeItem(atPath: tmp)
+                stagedAll = false
+            }
+        }
+        let directEntry = "\(targetDir)/opl-host-exec"
+        if (try? fm.destinationOfSymbolicLink(atPath: directEntry)) != nil {
+            try? fm.removeItem(atPath: directEntry)
+        }
+        let tmpEntry = "\(directEntry).tmp.\(UUID().uuidString)"
+        do {
+            try fm.copyItem(atPath: "\(runtimeLocation.path)/bin/opl-host-exec.sh", toPath: tmpEntry)
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmpEntry)
+            if rename(tmpEntry, directEntry) != 0 {
+                try? fm.removeItem(atPath: tmpEntry)
+                stagedAll = false
+            }
+        } catch {
+            try? fm.removeItem(atPath: tmpEntry)
+            stagedAll = false
+        }
+        return stagedAll ? "\(targetDir)/opl-host-exec.sh" : nil
+    }
+
     private func ensureSpaceFreeMcpSymlinks() {
         let fm = FileManager.default
         let home = NSHomeDirectory()
         let binDir = "\(home)/.local/bin"
         try? fm.createDirectory(atPath: binDir, withIntermediateDirectories: true)
 
-        var stagedHostExecTarget: String? = nil
         let stagedHostExecDir = "\(home)/.local/state/opl-fleet/host-exec"
-        let hostExecFiles = ["opl-host-exec.sh", "opl-host-exec.mjs", "lib-node.sh"]
-        if hostExecFiles.allSatisfy({ fm.fileExists(atPath: "\(runtimeLocation.path)/bin/\($0)") }) {
-            try? fm.createDirectory(atPath: stagedHostExecDir, withIntermediateDirectories: true)
-            var stagedAll = true
-            for fileName in hostExecFiles {
-                let src = "\(runtimeLocation.path)/bin/\(fileName)"
-                let dst = "\(stagedHostExecDir)/\(fileName)"
-                let tmp = "\(dst).tmp.\(UUID().uuidString)"
-                do {
-                    try fm.copyItem(atPath: src, toPath: tmp)
-                    let perms: Int = fileName == "lib-node.sh" ? 0o644 : 0o755
-                    try? fm.setAttributes([.posixPermissions: perms], ofItemAtPath: tmp)
-                    if rename(tmp, dst) != 0 {
-                        try? fm.removeItem(atPath: tmp)
-                        stagedAll = false
-                    }
-                } catch {
-                    try? fm.removeItem(atPath: tmp)
-                    stagedAll = false
-                }
-            }
-            if stagedAll {
-                stagedHostExecTarget = "\(stagedHostExecDir)/opl-host-exec.sh"
-            }
+        let stagedHostExecTarget = stagePhysicalHostExecBundle(to: stagedHostExecDir)
+        _ = stagePhysicalHostExecBundle(to: "\(stateDir)/bin")
+
+        let geminiUsersRoot = "\(home)/.gemini/users"
+        var geminiUserDirs = (try? fm.contentsOfDirectory(atPath: geminiUsersRoot)) ?? []
+        if geminiUserDirs.isEmpty && (fm.fileExists(atPath: "\(home)/.gemini") || fm.fileExists(atPath: "/Applications/Gemini.app")) {
+            geminiUserDirs = ["user1"]
+        }
+        for userName in geminiUserDirs {
+            _ = stagePhysicalHostExecBundle(to: "\(geminiUsersRoot)/\(userName)/.local/bin")
         }
 
         let mappings = [

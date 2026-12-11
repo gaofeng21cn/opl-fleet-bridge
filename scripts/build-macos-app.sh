@@ -132,27 +132,10 @@ install_icon() {
     /usr/bin/iconutil -c icns "$iconset" -o "$destination"
 }
 
-build_helper_bundle() {
-    local display_name="$1" binary_name="$2" icon_source="$3" plist_template="$4"
-    local helper_app="$helpers/${display_name}.app"
-    local helper_contents="$helper_app/Contents"
-    local helper_plist="$helper_contents/Info.plist"
-    mkdir -p "$helper_contents/MacOS" "$helper_contents/Resources"
-    install -m 755 "$products/$binary_name" "$helper_contents/MacOS/$binary_name"
-    /usr/bin/install_name_tool -add_rpath '@executable_path/../../../../Frameworks' "$helper_contents/MacOS/$binary_name"
-    install_icon "$icon_source" "$helper_contents/Resources/AppIcon.icns" "$binary_name"
-    cp "$plist_template" "$helper_plist"
-    /usr/bin/plutil -replace CFBundleIconFile -string AppIcon "$helper_plist"
-    /usr/bin/plutil -replace LSUIElement -bool YES "$helper_plist"
-    /usr/bin/plutil -replace NSHighResolutionCapable -bool YES "$helper_plist"
-    /usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$helper_plist"
-    /usr/bin/plutil -replace CFBundleVersion -string "$build" "$helper_plist"
-}
-
 install -m 755 "$products/OPLFleetBridge" "$contents/MacOS/OPLFleetBridge"
-build_helper_bundle "OPL Pulse Fuel" "OPLPulseFuelPlugin" "$root/modules/pulse-fuel/Resources/AppIcon.png" "$root/macos/Resources/PulseFuelHelperInfo.plist"
-build_helper_bundle "OPL Fleet Link" "OPLFleetLinkPlugin" "$root/modules/fleet-link/Resources/OPLFleetLinkMenuBar/AppIcon.png" "$root/macos/Resources/FleetLinkHelperInfo.plist"
-build_helper_bundle "OPL Fleet Host" "OPLFleetHostPlugin" "$root/modules/fleet-host/Resources/AppIcon.icns" "$root/macos/Resources/HostHelperInfo.plist"
+for helper_binary in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin; do
+    install -m 755 "$products/$helper_binary" "$helpers/$helper_binary"
+done
 /usr/bin/ditto "$sparkle" "$contents/Frameworks/Sparkle.framework"
 cp macos/Resources/Info.plist "$contents/Info.plist"
 /usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$contents/Info.plist"
@@ -317,7 +300,7 @@ sign_app() {
     if [[ -f "$bundle_helpers/opl-crossdesk-host" ]]; then
         sign "$bundle_helpers/opl-crossdesk-host"
     fi
-    for product in "OPL Pulse Fuel.app" "OPL Fleet Link.app" "OPL Fleet Host.app"; do sign "$bundle_helpers/$product"; done
+    for product in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin; do sign "$bundle_helpers/$product"; done
     sign "$bundle_gateway/Contents/MacOS/CodexModelSync"
     sign "$bundle_gateway"
     sign "$bundle"

@@ -161,26 +161,32 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
 
+            if !showsPlugins, let host = state.hostPayload, shouldShowUnifiedOnboarding(host) {
+                unifiedOnboardingCard(host)
+            }
+
             if !showsPlugins, let err = state.hostPayload?.lastError, !err.isEmpty {
                 if err.contains("完全磁盘访问") {
-                    HStack(spacing: 8) {
-                        Image(systemName: "lock.shield.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                        Text(err)
-                            .font(.caption.weight(.medium))
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 6)
-                        Button("去授权") {
-                            onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_fda_settings"))
+                    if state.onboardingDismissed || state.selfSlot != .bridge {
+                        HStack(spacing: 8) {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Text(err)
+                                .font(.caption.weight(.medium))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 6)
+                            Button("去授权") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_fda_settings"))
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.mini)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.mini)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.10))
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.10))
                 } else {
                     OPLMenuBarErrorBanner(message: err, tint: .red)
                 }
@@ -222,6 +228,156 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         .onReceive(NotificationCenter.default.publisher(for: .fleetBridgeOpenTab)) { _ in
             showsPlugins = false
         }
+    }
+
+    private func shouldShowUnifiedOnboarding(_ host: FleetHostSlotPayload) -> Bool {
+        guard state.selfSlot == .bridge, !state.onboardingDismissed else { return false }
+        let needsCorePermission = !host.fdaGranted || !host.accessibilityGranted
+        let needsGeminiSetup = host.geminiInstalled && !host.geminiFullyReady
+        return needsCorePermission || needsGeminiSetup
+    }
+
+    private func unifiedOnboardingCard(_ host: FleetHostSlotPayload) -> some View {
+        let isDark = colorScheme == .dark
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 7) {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.teal)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("本机权限与免弹窗就绪引导")
+                        .font(.caption.weight(.semibold))
+                    Text("统一授予「OPL Fleet Bridge」单一应用，无需为子模块重复开启。")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Button("收起") {
+                    onSendAction(FleetBridgeActionCommand(targetSlot: .bridge, action: "dismiss_onboarding"))
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
+
+            VStack(spacing: 5) {
+                onboardingCheckRow(
+                    title: "完全磁盘访问",
+                    detail: "守护进程白名单读写与 Gemini 连接器开关自动同步",
+                    ready: host.fdaGranted,
+                    actionTitle: "去授权"
+                ) {
+                    onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_fda_settings"))
+                }
+
+                onboardingCheckRow(
+                    title: "辅助功能（AX）",
+                    detail: "无人值守自动放行确认卡与远程键鼠控制",
+                    ready: host.accessibilityGranted,
+                    actionTitle: "去授权"
+                ) {
+                    onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "prompt_accessibility"))
+                }
+
+                onboardingCheckRow(
+                    title: "屏幕录制（可选）",
+                    detail: "仅在使用 CrossDesk 远程桌面画面时需要",
+                    ready: host.screenRecordingGranted,
+                    optional: true,
+                    actionTitle: "按需开启"
+                ) {
+                    onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "prompt_screen_recording"))
+                }
+
+                if host.geminiInstalled {
+                    onboardingCheckRow(
+                        title: "Gemini App 免弹窗增强",
+                        detail: host.geminiFullyReady
+                            ? "3 路免审 MCP · zero-popup-exec 技能 · 沙盒实体直投已就绪"
+                            : "自动注入 MCP、zero-popup-exec 技能与沙盒实体直投 CLI",
+                        ready: host.geminiFullyReady,
+                        readyActionTitle: "重启 Gemini 生效",
+                        actionTitle: "一键配置"
+                    ) {
+                        onSendAction(
+                            FleetBridgeActionCommand(
+                                targetSlot: .host,
+                                action: host.geminiFullyReady ? "restart_gemini_app" : "provision_mcp"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            isDark ? Color.white.opacity(0.045) : Color(red: 0.955, green: 0.968, blue: 0.988)
+        )
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.primary.opacity(isDark ? 0.10 : 0.08))
+                .frame(height: 1 / max(1, displayScale))
+        }
+    }
+
+    private func onboardingCheckRow(
+        title: String,
+        detail: String,
+        ready: Bool,
+        optional: Bool = false,
+        readyActionTitle: String? = nil,
+        actionTitle: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let isDark = colorScheme == .dark
+        let tint: Color = ready ? .teal : (optional ? .secondary : .orange)
+        return HStack(spacing: 7) {
+            Image(systemName: ready ? "checkmark.circle.fill" : (optional ? "circle.dashed" : "exclamationmark.circle.fill"))
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(tint)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(detail)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if ready {
+                if let readyActionTitle {
+                    Button(readyActionTitle, action: action)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                } else {
+                    Text("已就绪")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.teal)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.teal.opacity(isDark ? 0.16 : 0.10), in: Capsule())
+                }
+            } else if optional {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+            } else {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.mini)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            OPLMenuBarStyle.subRowFillColor(isDark: isDark),
+            in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+        )
     }
 
     private var segmentedDomainBar: some View {
@@ -373,6 +529,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
             FleetFuelPulseTabView(
                 agent: state.agentPayload,
                 gateway: state.gatewayPayload,
+                peerOplReusable: (state.linkPayload?.oplCliAvailable == true) || (state.linkPayload?.accountSignedIn == true),
                 onSendAction: onSendAction
             )
         case .link:
@@ -841,6 +998,7 @@ public struct FleetFuelPulseTabView: View {
         @Published var showGatewayLoginForm = false
         @Published var gatewayEmail = ""
         @Published var gatewayPassword = ""
+        @Published var gatewayTotpCode = ""
         @Published var gatewayCustomBaseURL = ""
         @Published var showGatewayAdvancedURL = false
         @Published var manualCockpitURLDraft = ""
@@ -852,6 +1010,7 @@ public struct FleetFuelPulseTabView: View {
 
     public let agent: FleetAgentSlotPayload?
     public let gateway: FleetGatewaySlotPayload?
+    public let peerOplReusable: Bool
     public let preferencesBus: FleetBridgeBus
     public let onSendAction: (FleetBridgeActionCommand) -> Void
     @StateObject private var ui = ViewState()
@@ -860,11 +1019,13 @@ public struct FleetFuelPulseTabView: View {
     public init(
         agent: FleetAgentSlotPayload?,
         gateway: FleetGatewaySlotPayload?,
+        peerOplReusable: Bool = false,
         preferencesBus: FleetBridgeBus = FleetBridgeBus(),
         onSendAction: @escaping (FleetBridgeActionCommand) -> Void
     ) {
         self.agent = agent
         self.gateway = gateway
+        self.peerOplReusable = peerOplReusable
         self.preferencesBus = preferencesBus
         self.onSendAction = onSendAction
     }
@@ -1726,7 +1887,7 @@ public struct FleetFuelPulseTabView: View {
         }()
 
         return OPLMenuBarCollapsibleSection(
-            title: "网关密钥路由",
+            title: "OPL Cloud 模型网关",
             systemImage: "key.radiowaves.forward",
             summary: summary,
             statusColor: (!signedIn || hasDiff) ? .orange : swissStatusAccent,
@@ -1741,7 +1902,7 @@ public struct FleetFuelPulseTabView: View {
                         Image(systemName: "person.crop.circle.badge.checkmark")
                             .font(.caption)
                             .foregroundStyle(.indigo)
-                        if let email = gateway.accountEmailMasked {
+                        if let email = gateway.accountEmail ?? gateway.accountEmailMasked {
                             Text(email)
                                 .font(.caption.weight(.medium))
                         }
@@ -1842,9 +2003,42 @@ public struct FleetFuelPulseTabView: View {
                         }
                     }
                 }
+            } else if gateway?.pending2FA == true {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("输入双重认证（2FA）6 位验证码")
+                        .font(.caption.weight(.semibold))
+                    if let err = gateway?.lastError, !err.isEmpty {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    }
+                    TextField("6 位动态验证码", text: $ui.gatewayTotpCode)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
+                        .onSubmit { submitGatewayTwoFactor() }
+                    HStack(spacing: 8) {
+                        Button(gateway?.isBusy == true ? "验证中…" : "验证并同步密钥") {
+                            submitGatewayTwoFactor()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(
+                            ui.gatewayTotpCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || gateway?.isBusy == true
+                        )
+
+                        Button("取消") {
+                            ui.gatewayTotpCode = ""
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "cancel_sign_in"))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
             } else {
+                let canReuseLocalOpl = (gateway?.localOplReusable == true) || peerOplReusable
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("OPL Cloud 与 OPL Gateway 共用同一账号，登录后自动认领分组 API Key 并同步配额至本机 CLI。")
+                    Text("与 OPL Link 共用同一 OPL Cloud 账号，一次登录或复用本机账号即可同步分组 API Key 与远控设备绑定。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
 
@@ -1856,7 +2050,7 @@ public struct FleetFuelPulseTabView: View {
 
                     if ui.showGatewayLoginForm {
                         VStack(alignment: .leading, spacing: 6) {
-                            TextField("OPL Cloud 邮箱", text: $ui.gatewayEmail)
+                            TextField("OPL Cloud 账号邮箱", text: $ui.gatewayEmail)
                                 .textFieldStyle(.roundedBorder)
                                 .controlSize(.small)
                             SecureField("密码", text: $ui.gatewayPassword)
@@ -1872,7 +2066,7 @@ public struct FleetFuelPulseTabView: View {
                             }
 
                             HStack(spacing: 6) {
-                                Button(gateway?.isBusy == true ? "登录中…" : "登录并同步密钥") {
+                                Button(gateway?.isBusy == true ? "登录中…" : "登录并同步") {
                                     submitGatewaySignIn()
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -1900,17 +2094,36 @@ public struct FleetFuelPulseTabView: View {
                             }
                         }
                     } else {
-                        HStack(spacing: 8) {
-                            Button("账号密码登录") {
-                                ui.showGatewayLoginForm = true
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                        HStack(spacing: 6) {
+                            if canReuseLocalOpl {
+                                Button(gateway?.isBusy == true ? "同步中…" : "复用本机 OPL Cloud 账号") {
+                                    if gateway?.localOplReusable == true {
+                                        onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "reuse_opl_account"))
+                                    } else {
+                                        onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "reuse_opl_account"))
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(gateway?.isBusy == true)
 
-                            Button("打开网关面板…") {
+                                Button("账号密码登录") {
+                                    ui.showGatewayLoginForm = true
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            } else {
+                                Button("账号密码登录") {
+                                    ui.showGatewayLoginForm = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+
+                            Button("网关面板…") {
                                 onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "open_gateway_window"))
                             }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(.borderless)
                             .controlSize(.small)
                         }
                     }
@@ -1943,6 +2156,19 @@ public struct FleetFuelPulseTabView: View {
         onSendAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "sign_in", arguments: args))
         ui.gatewayPassword = ""
         ui.showGatewayLoginForm = false
+    }
+
+    private func submitGatewayTwoFactor() {
+        let code = ui.gatewayTotpCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { return }
+        onSendAction(
+            FleetBridgeActionCommand(
+                targetSlot: .gateway,
+                action: "verify_2fa",
+                arguments: ["code": code]
+            )
+        )
+        ui.gatewayTotpCode = ""
     }
 
     // 4. Card: OPL Fleet Cockpit
@@ -2456,34 +2682,30 @@ public struct FleetLinkWorkbenchTabView: View {
             }
 
             if needsScreenRec || needsAccessibility {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(needsScreenRec
-                        ? "未获「屏幕录制」授权时远控画面会黑屏，请授权「OPL Fleet Bridge」后重连或重启后台。"
-                        : "未获「辅助功能」授权时远控无法操作鼠标与键盘。")
+                HStack(spacing: 6) {
+                    Text("远程桌面依赖 OPL Fleet Bridge 的\(needsScreenRec ? "「屏幕录制」" : "")\(needsScreenRec && needsAccessibility ? "与" : "")\(needsAccessibility ? "「辅助功能」" : "")权限。")
                         .font(.caption2)
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-
-                    HStack(spacing: 6) {
-                        if needsScreenRec {
-                            Button("授予屏幕录制") {
-                                onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "prompt_screen_recording"))
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.orange)
-                            .controlSize(.mini)
+                    Spacer(minLength: 4)
+                    if needsScreenRec {
+                        Button("授权录屏") {
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "prompt_screen_recording"))
                         }
-                        if needsAccessibility {
-                            Button("授予辅助功能") {
-                                onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "prompt_accessibility"))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                    if needsAccessibility {
+                        Button("授权辅助") {
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "prompt_accessibility"))
                         }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                     }
                 }
-                .padding(8)
-                .background(Color.orange.opacity(isDark ? 0.14 : 0.09), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(isDark ? 0.12 : 0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             if let desktop {
@@ -2812,10 +3034,10 @@ public struct FleetLinkWorkbenchTabView: View {
 
     // 4. Card: OPL Cloud Account Auto-Discovery
     private func accountCollapsibleSection(_ link: FleetLinkSlotPayload) -> some View {
-        let summary = link.accountSignedIn ? (link.accountEmail ?? "已绑定") : "未绑定"
+        let summary = link.accountSignedIn ? (link.accountEmail ?? "已绑定") : "未登录"
 
         return OPLMenuBarCollapsibleSection(
-            title: "OPL Cloud 账号自动发现",
+            title: "OPL Cloud 账号（单点互通）",
             systemImage: "person.badge.key.fill",
             summary: summary,
             statusColor: link.accountSignedIn ? linkSwissAccent : .orange,
@@ -2826,7 +3048,7 @@ public struct FleetLinkWorkbenchTabView: View {
         ) {
             if link.accountSignedIn && !ui.showAccountSignInForm {
                 HStack(spacing: 8) {
-                    Text("同账号登录手机、平板或网页版 OPL Link 即可免扫码自动发现此设备。")
+                    Text("已与模型网关共享同一 OPL Cloud 登录态；同账号手机、平板或网页版 OPL Link 免扫码自动发现此设备。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -2834,7 +3056,7 @@ public struct FleetLinkWorkbenchTabView: View {
                         Button("在浏览器打开 OPL Cloud 账号中心") {
                             onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "open_gateway_portal"))
                         }
-                        Button("更换账号（退出当前授权）", role: .destructive) {
+                        Button("更换账号（退出当前远控授权）", role: .destructive) {
                             onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "sign_out_account"))
                         }
                     } label: {
@@ -2852,7 +3074,7 @@ public struct FleetLinkWorkbenchTabView: View {
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                     HStack(spacing: 8) {
-                        Button("验证并完成绑定") {
+                        Button("验证并同步登录") {
                             onSendAction(
                                 FleetBridgeActionCommand(
                                     targetSlot: .link,
@@ -2875,7 +3097,7 @@ public struct FleetLinkWorkbenchTabView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("OPL Cloud 与 OPL Gateway 共用同一账号，绑定后其他设备无需扫码即可自动发现此设备。")
+                    Text("与模型网关共用同一 OPL Cloud 账号，一次登录或复用本机账号即可同时激活 API Key 路由与设备免扫码发现。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
 
@@ -2889,7 +3111,7 @@ public struct FleetLinkWorkbenchTabView: View {
                                 .controlSize(.small)
                                 .onSubmit { submitLinkSignIn() }
                             HStack(spacing: 6) {
-                                Button("登录并绑定") {
+                                Button("登录并同步") {
                                     submitLinkSignIn()
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -2918,11 +3140,19 @@ public struct FleetLinkWorkbenchTabView: View {
                                 .controlSize(.small)
                                 .disabled(link.isMutating)
                             }
-                            Button("账号密码登录") {
-                                ui.showAccountSignInForm = true
+                            if link.oplCliAvailable {
+                                Button("账号密码登录") {
+                                    ui.showAccountSignInForm = true
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            } else {
+                                Button("账号密码登录") {
+                                    ui.showAccountSignInForm = true
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
 
                             Button("账号中心") {
                                 onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "open_gateway_portal"))
@@ -3099,6 +3329,10 @@ public struct FleetDispatchTabView: View {
             if let host {
                 clusterOverviewHero(host)
 
+                if host.geminiInstalled {
+                    geminiReadinessStrip(host)
+                }
+
                 onlineNodesCollapsible(host)
 
                 let inactiveNodes = host.sortedInactiveNodes
@@ -3123,6 +3357,74 @@ public struct FleetDispatchTabView: View {
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 10)
+    }
+
+    private func geminiReadinessStrip(_ host: FleetHostSlotPayload) -> some View {
+        let isDark = colorScheme == .dark
+        let ready = host.geminiFullyReady && host.fdaGranted
+        let tint: Color = ready ? .teal : .orange
+        let statusText: String = {
+            if ready {
+                return host.autoApprovedCount > 0
+                    ? "MCP · 技能 · 沙盒直投已就绪（AX 已放行 \(host.autoApprovedCount) 次）"
+                    : "3 路免审 MCP · zero-popup-exec 技能 · 沙盒实体直投已就绪"
+            }
+            var missing: [String] = []
+            if !host.fdaGranted { missing.append("磁盘访问") }
+            if !host.geminiMcpConfigured { missing.append("MCP") }
+            if !host.geminiSkillInstalled { missing.append("技能") }
+            if !host.geminiSandboxExecReady { missing.append("沙盒直投") }
+            return "待补齐：" + (missing.isEmpty ? "配置同步" : missing.joined(separator: " / "))
+        }()
+
+        return HStack(spacing: 8) {
+            Image(systemName: ready ? "sparkles" : "exclamationmark.triangle.fill")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 22, height: 22)
+                .background(tint.opacity(isDark ? 0.18 : 0.11), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text("Gemini App 免弹窗增强")
+                    .font(.caption.weight(.semibold))
+                Text(statusText)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if !host.geminiFullyReady {
+                Button("一键配置") {
+                    onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "provision_mcp"))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(tint)
+                .controlSize(.mini)
+            } else {
+                Menu {
+                    Button("重启 Gemini App 使最新配置生效") {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "restart_gemini_app"))
+                    }
+                    Button("重新同步 MCP 与免弹窗技能") {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "provision_mcp"))
+                    }
+                } label: {
+                    Text("已激活")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(tint.opacity(isDark ? 0.16 : 0.10), in: Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .oplMenuBarCard(tint: ready ? nil : .orange, cornerRadius: 12)
     }
 
     // Top Hero Strip: 3 Glanceable Cluster KPI Tiles

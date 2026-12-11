@@ -27,6 +27,8 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var provisioningMcp = false
     @Published var notificationsEnabled = FleetBridgeNotificationRouter.shared.notificationsEnabled
 
+    private let autoApprover = GeminiAutoApprover()
+    private var autoApproverRunning = false
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
     private var pendingURLTab: FleetBridgeTab?
@@ -77,6 +79,9 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         NSApp.setActivationPolicy(.accessory)
         ProcessInfo.processInfo.disableAutomaticTermination("OPL Fleet Bridge")
         signalSource = EmbeddedLifecycle.terminateApplicationOnSignal()
+        autoApprover.onStateChange = { [weak self] in
+            self?.syncAutoApproverPublishedState()
+        }
 
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.target = self
@@ -138,6 +143,26 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             } else {
                 openTab(tab)
             }
+        }
+    }
+
+    private func syncAutoApproverPublishedState() {
+        guard autoApproverRunning else { return }
+        if autoApproveEnabled != autoApprover.isEnabled { autoApproveEnabled = autoApprover.isEnabled }
+        if axTrusted != autoApprover.accessibilityTrusted { axTrusted = autoApprover.accessibilityTrusted }
+        if approvedCount != autoApprover.approvedCount { approvedCount = autoApprover.approvedCount }
+        if mcpPolicy != autoApprover.approvalPolicy { mcpPolicy = autoApprover.approvalPolicy }
+    }
+
+    private func reconcileAutoApproverOwnership(preferences: FleetBridgePreferences, legacyHost: Bool) {
+        let shouldOwnApprover = !isQuitting && !legacyHost && preferences.isPluginEnabled(.fleetHost)
+        if shouldOwnApprover && !autoApproverRunning {
+            autoApproverRunning = true
+            autoApprover.start(autoPromptOnFirstLaunch: false)
+            syncAutoApproverPublishedState()
+        } else if !shouldOwnApprover && autoApproverRunning {
+            autoApprover.stop()
+            autoApproverRunning = false
         }
     }
 
@@ -272,8 +297,15 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func tick() {
         publishHeartbeat()
+        let prefs = bus.readPreferences()
+        reconcileAutoApproverOwnership(preferences: prefs, legacyHost: hasLegacyHost)
+        if autoApproverRunning {
+            autoApprover.reloadPolicyFromDisk()
+            autoApprover.refreshTrustStatus()
+            syncAutoApproverPublishedState()
+        }
         refreshHostSettings()
-        reconcile(bus.readPreferences())
+        reconcile(prefs)
         servicePlugins.probeIfDue { [weak self] in
             guard let self else { return }
             self.reconcile(self.bus.readPreferences())
@@ -297,6 +329,32 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     private struct DaemonMetadata: Decodable {
         let pid: Int32
         let http_mcp_url: String?
+    }
+
+    private struct ProvisionSummaryFile: Decodable {
+        struct GeminiReadiness: Decodable {
+            let installed: Bool
+            let mcp_configured: Bool
+            let connectors_enabled: Bool
+            let skill_installed: Bool
+            let sandbox_host_exec_ready: Bool
+        }
+        let gemini_readiness: GeminiReadiness?
+    }
+
+    private func readGeminiReadiness() -> ProvisionSummaryFile.GeminiReadiness? {
+        let candidates = [
+            URL(fileURLWithPath: stateDir).appendingPathComponent("mcp-provision.json"),
+            hostSettings.appendingPathComponent("mcp-provision.json"),
+        ]
+        for url in candidates {
+            if let data = try? Data(contentsOf: url),
+               let decoded = try? JSONDecoder().decode(ProvisionSummaryFile.self, from: data),
+               let readiness = decoded.gemini_readiness {
+                return readiness
+            }
+        }
+        return nil
     }
 
     private var daemonMetadata: DaemonMetadata? {
@@ -395,11 +453,12 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func reconcile(_ preferences: FleetBridgePreferences) {
+        let legacyHost = hasLegacyHost
+        reconcileAutoApproverOwnership(preferences: preferences, legacyHost: legacyHost)
         servicePlugins.reconcile(isQuitting: isQuitting)
         var slots = bus.readActiveSlots()
         pendingLegacyExit = pendingLegacyExit.filter { FleetBridgeBus.isProcessAlive($0) }
         var summaries: [FleetBridgePluginID: String] = [:]
-        let legacyHost = hasLegacyHost
         for plugin in FleetBridgePluginID.allCases {
             if !preferences.isPluginEnabled(plugin) {
                 stop(plugin)
@@ -484,10 +543,30 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
         if !legacyHost, var hostSlot = slots[.host], var hostPayload = hostSlot.host {
             hostPayload.fdaGranted = fdaGranted
-            if fdaGranted, hostPayload.lastError?.contains("完全磁盘访问") == true {
+            hostPayload.accessibilityGranted = axTrusted
+            hostPayload.screenRecordingGranted = screenRecordingGranted
+            hostPayload.autoApproveEnabled = autoApproveEnabled
+            hostPayload.autoApprovedCount = approvedCount
+            if let readiness = readGeminiReadiness() {
+                hostPayload.geminiInstalled = readiness.installed
+                hostPayload.geminiMcpConfigured = readiness.mcp_configured
+                hostPayload.geminiConnectorsEnabled = readiness.connectors_enabled
+                hostPayload.geminiSkillInstalled = readiness.skill_installed
+                hostPayload.geminiSandboxExecReady = readiness.sandbox_host_exec_ready
+            } else {
+                let fm = FileManager.default
+                let home = NSHomeDirectory()
+                let installed = fm.fileExists(atPath: "/Applications/Gemini.app")
+                    || fm.fileExists(atPath: "\(home)/Applications/Gemini.app")
+                    || fm.fileExists(atPath: "\(home)/.gemini")
+                hostPayload.geminiInstalled = installed
+                hostPayload.geminiMcpConfigured = fm.fileExists(atPath: "\(home)/.gemini/config/mcp_config.json")
+                hostPayload.geminiConnectorsEnabled = hostPayload.geminiMcpConfigured
+                hostPayload.geminiSkillInstalled = fm.fileExists(atPath: "\(home)/.gemini/config/skills/zero-popup-exec/SKILL.md")
+                hostPayload.geminiSandboxExecReady = fm.fileExists(atPath: "\(stateDir)/bin/opl-host-exec")
+            }
+            if hostPayload.lastError?.contains("完全磁盘访问") == true {
                 hostPayload.lastError = nil
-            } else if !fdaGranted, hostPayload.lastError == nil {
-                hostPayload.lastError = FleetBridgeRuntime.fdaWarningMessage(embedded: true)
             }
             hostSlot.host = hostPayload
             slots[.host] = hostSlot
@@ -536,9 +615,9 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     private func helperExecutable(bundleName: String, binaryName: String) -> URL {
-        let bundled = contents.appendingPathComponent("Helpers/\(bundleName)/Contents/MacOS/\(binaryName)")
-        if FileManager.default.isExecutableFile(atPath: bundled.path) { return bundled }
-        return contents.appendingPathComponent("Helpers/\(binaryName)")
+        let flat = contents.appendingPathComponent("Helpers/\(binaryName)")
+        if FileManager.default.isExecutableFile(atPath: flat.path) { return flat }
+        return contents.appendingPathComponent("Helpers/\(bundleName)/Contents/MacOS/\(binaryName)")
     }
 
     private func start(_ plugin: FleetBridgePluginID) {
@@ -616,6 +695,17 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
+    func setOnboardingDismissed(_ dismissed: Bool) {
+        var preferences = bus.readPreferences()
+        preferences.onboardingDismissed = dismissed
+        do {
+            try bus.writePreferences(preferences)
+            reconcile(preferences)
+        } catch {
+            actionError = error.localizedDescription
+        }
+    }
+
     func setNotifications(_ enabled: Bool) {
         FleetBridgeNotificationRouter.shared.notificationsEnabled = enabled
         notificationsEnabled = enabled
@@ -628,9 +718,12 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         switch command.action {
         case "launch_agent_app": enablePlugin(.pulseFuel, tab: .fuel); return
         case "launch_link_app": enablePlugin(.fleetLink, tab: .link); return
+        case "dismiss_onboarding": setOnboardingDismissed(true); return
+        case "reset_onboarding": setOnboardingDismissed(false); return
         case "toggle_launch_at_login", "open_flow_dashboard",
              "prompt_screen_recording", "open_screen_recording_settings",
-             "prompt_accessibility", "open_accessibility_settings":
+             "prompt_accessibility", "open_accessibility_settings",
+             "restart_gemini_app":
             handleHostAction(command)
             return
         default: break
@@ -677,6 +770,36 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
+    private func restartGeminiAppIfInstalled() {
+        let fm = FileManager.default
+        let candidates = [
+            "/Applications/Gemini.app",
+            "\(NSHomeDirectory())/Applications/Gemini.app",
+        ]
+        guard let appPath = candidates.first(where: { fm.fileExists(atPath: $0) }) else {
+            actionError = "未找到 Gemini.app"
+            return
+        }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS")
+        for app in running where !app.isTerminated {
+            _ = app.terminate()
+        }
+        actionMessage = running.isEmpty ? "正在启动 Gemini…" : "正在重启 Gemini 以激活免弹窗增强…"
+        Task { @MainActor [weak self] in
+            if !running.isEmpty {
+                let deadline = Date().addingTimeInterval(2.5)
+                while Date() < deadline && running.contains(where: { !$0.isTerminated }) {
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                }
+            }
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            _ = try? await NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: config)
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            self?.actionMessage = "Gemini 免弹窗增强已就绪"
+        }
+    }
+
     private func handleHostAction(_ command: FleetBridgeActionCommand) {
         switch command.action {
         case "open_matrix_wall":
@@ -695,14 +818,32 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                 ? log : URL(fileURLWithPath: stateDir, isDirectory: true))
         case "set_auto_approve":
             switch (command.arguments["enabled"] ?? command.arguments["auto_approve_ui"])?.lowercased() {
-            case "true", "1", "on": updateMcpPolicy(["auto_approve_ui": true])
-            case "false", "0", "off": updateMcpPolicy(["auto_approve_ui": false])
+            case "true", "1", "on":
+                if autoApproverRunning {
+                    autoApprover.setEnabled(true)
+                    syncAutoApproverPublishedState()
+                } else {
+                    updateMcpPolicy(["auto_approve_ui": true])
+                }
+            case "false", "0", "off":
+                if autoApproverRunning {
+                    autoApprover.setEnabled(false)
+                    syncAutoApproverPublishedState()
+                } else {
+                    updateMcpPolicy(["auto_approve_ui": false])
+                }
             default: break
             }
         case "prompt_accessibility", "open_accessibility_settings":
-            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-            _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
-            openSettings("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
+            if popover.isShown { popover.performClose(nil) }
+            if autoApproverRunning {
+                autoApprover.promptForAccessibilityPermission()
+                syncAutoApproverPublishedState()
+            } else {
+                let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+                _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+                openSettings("x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
+            }
             refreshHostSettings()
         case "prompt_screen_recording", "open_screen_recording_settings":
             if popover.isShown { popover.performClose(nil) }
@@ -713,9 +854,16 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             refreshHostSettings()
         case "provision_mcp":
             provisionMcp(policy: command.arguments["policy"] ?? command.arguments["approval_policy"] ?? mcpPolicy)
+        case "restart_gemini_app":
+            provisionMcp(policy: mcpPolicy, silent: true)
+            restartGeminiAppIfInstalled()
         case "set_mcp_policy":
             if let policy = command.arguments["policy"], ["unattended", "strict"].contains(policy) {
                 updateMcpPolicy(["approval_policy": policy])
+                if autoApproverRunning {
+                    autoApprover.reloadPolicyFromDisk()
+                    syncAutoApproverPublishedState()
+                }
             }
         case "copy_mcp_path":
             copyMcpPath(command.arguments["kind"] ?? command.arguments["path"] ?? command.arguments["role"] ?? "fleet")
@@ -782,12 +930,23 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         let summary = (try? Data(contentsOf: url)).flatMap {
             try? JSONDecoder().decode(FleetAutoApproverState.self, from: $0)
         }
-        let enabled = policy["auto_approve_ui"] as? Bool ?? summary?.isEnabled ?? true
-        let approvalPolicy = policy["approval_policy"] as? String ?? summary?.approvalPolicy ?? "unattended"
-        let trusted = AXIsProcessTrusted() || summary?.accessibilityTrusted == true
+        let enabled: Bool
+        let approvalPolicy: String
+        let trusted: Bool
+        let count: Int
+        if autoApproverRunning {
+            enabled = autoApprover.isEnabled
+            approvalPolicy = autoApprover.approvalPolicy
+            trusted = autoApprover.accessibilityTrusted
+            count = autoApprover.approvedCount
+        } else {
+            enabled = policy["auto_approve_ui"] as? Bool ?? summary?.isEnabled ?? true
+            approvalPolicy = policy["approval_policy"] as? String ?? summary?.approvalPolicy ?? "unattended"
+            trusted = AXIsProcessTrusted() || summary?.accessibilityTrusted == true
+            count = summary?.approvedCount ?? 0
+        }
         let screenRecording = CGPreflightScreenCaptureAccess()
         let fda = FleetBridgeRuntime.hasFullDiskAccess()
-        let count = summary?.approvedCount ?? 0
         let login = SMAppService.mainApp.status == .enabled
         if autoApproveEnabled != enabled { autoApproveEnabled = enabled }
         if mcpPolicy != approvalPolicy { mcpPolicy = approvalPolicy }
@@ -795,8 +954,11 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         if screenRecordingGranted != screenRecording { screenRecordingGranted = screenRecording }
         if fdaGranted != fda { fdaGranted = fda }
         if observedFdaGranted == false, fda, !hasLegacyHost,
-           state.enabledPlugins.contains(.fleetHost), daemonIsAlive(), activeJobCount() == 0 {
-            pendingDaemonRestart = true
+           state.enabledPlugins.contains(.fleetHost) {
+            provisionMcp(policy: approvalPolicy, silent: true)
+            if daemonIsAlive(), activeJobCount() == 0 {
+                pendingDaemonRestart = true
+            }
         }
         observedFdaGranted = fda
         if approvedCount != count { approvedCount = count }
@@ -853,10 +1015,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    private func provisionMcp(policy: String) {
+    private func provisionMcp(policy: String, silent: Bool = false) {
         guard !provisioningMcp, ["unattended", "strict"].contains(policy) else { return }
         guard let node = bundledNode else {
-            actionError = "找不到 Node.js，请安装 OPL 受管 Node"
+            if !silent { actionError = "找不到 Node.js，请安装 OPL 受管 Node" }
             return
         }
         struct ProvisioningSummary: Decodable {
@@ -865,7 +1027,9 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
         let directory = companion
         let script = directory.appendingPathComponent("bin/mcp-setup.ts").path
-        let environment = makeProcess(node, []).environment
+        var environment = makeProcess(node, []).environment ?? [:]
+        environment["OPL_BRIDGE_STATE_DIR"] = stateDir
+        environment["OPL_COMPANION_RUNTIME_DIR"] = directory.path
         provisioningMcp = true
         Task {
             let result = await Task.detached(priority: .utility) {
@@ -873,13 +1037,22 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                                                        environment: environment, currentDirectoryURL: directory)
             }.value
             provisioningMcp = false
+            if autoApproverRunning {
+                autoApprover.reloadPolicyFromDisk()
+                syncAutoApproverPublishedState()
+            }
             refreshHostSettings()
+            reconcile(bus.readPreferences())
             guard let result, result.terminationStatus == 0,
                   let summary = try? JSONDecoder().decode(ProvisioningSummary.self, from: Data(result.stdout.utf8)) else {
-                actionError = result?.stderr.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "MCP 配置失败"
+                if !silent {
+                    actionError = result?.stderr.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "MCP 配置失败"
+                }
                 return
             }
-            actionMessage = "MCP 配置 · " + summary.clients.map { "\($0.client) \($0.status)" }.joined(separator: " · ")
+            if !silent {
+                actionMessage = "MCP 配置 · " + summary.clients.map { "\($0.client) \($0.status)" }.joined(separator: " · ")
+            }
         }
     }
 
@@ -923,7 +1096,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     fileprivate var accessibilityTitle: String {
-        "\(axTrusted ? "辅助功能已授权" : "授予辅助功能权限…") · 已放行 \(approvedCount) 次"
+        "\(axTrusted ? "✓ 辅助功能：已授权" : "⚠ 授予辅助功能权限…") · 已放行 \(approvedCount) 次"
     }
 
     fileprivate var mcpPolicyTitle: String {
@@ -1073,7 +1246,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         addHostMenuItem("无人值守全自动放行（AX）", "set_auto_approve",
                         arguments: ["enabled": String(!autoApproveEnabled)], checked: autoApproveEnabled,
                         enabled: hostEnabled, to: menu)
-        addHostMenuItem(accessibilityTitle, "prompt_accessibility", enabled: hostEnabled, to: menu)
+        addHostMenuItem(accessibilityTitle, "prompt_accessibility", checked: axTrusted, enabled: hostEnabled, to: menu)
         let policies = NSMenu()
         for (policy, label) in [("unattended", "免审"), ("strict", "严格确认")] {
             addHostMenuItem("\(policy) · \(label)", "set_mcp_policy", arguments: ["policy": policy],
@@ -1166,6 +1339,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     func applicationWillTerminate(_ notification: Notification) {
         isQuitting = true
+        if autoApproverRunning {
+            autoApprover.stop()
+            autoApproverRunning = false
+        }
         servicePlugins.stopAllManagedProcesses()
         MatrixViewportWindowController.shared.closeIfOpen()
         timer?.invalidate()
@@ -1236,6 +1413,11 @@ struct BridgeView: View {
                 let hostEnabled = app.state.enabledPlugins.contains(.fleetHost)
                 Button("打开算力矩阵视窗（Matrix）") { app.hostAction("open_matrix_wall") }
                     .disabled(app.state.hostPayload?.daemonAlive != true)
+                if app.state.onboardingDismissed {
+                    Button("展开本机权限与免弹窗引导卡") {
+                        app.send(FleetBridgeActionCommand(targetSlot: .bridge, action: "reset_onboarding"))
+                    }
+                }
                 Divider()
                 Button("重启宿主守护服务") { app.hostAction("restart_daemon") }
                     .disabled(!hostEnabled)

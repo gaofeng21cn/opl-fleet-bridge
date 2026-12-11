@@ -205,4 +205,48 @@ final class FleetBridgeRuntimeTests: XCTestCase {
             "直连本地"
         )
     }
+
+    func testUnifiedOnboardingReadinessAndDismissalProjection() {
+        let unreadyHost = FleetHostSlotPayload(
+            daemonAlive: true,
+            fdaGranted: false,
+            accessibilityGranted: true,
+            geminiInstalled: true,
+            geminiMcpConfigured: true,
+            geminiConnectorsEnabled: false,
+            geminiSkillInstalled: true,
+            geminiSandboxExecReady: false
+        )
+        XCTAssertFalse(unreadyHost.geminiFullyReady)
+
+        let readyHost = FleetHostSlotPayload(
+            daemonAlive: true,
+            fdaGranted: true,
+            accessibilityGranted: true,
+            geminiInstalled: true,
+            geminiMcpConfigured: true,
+            geminiConnectorsEnabled: true,
+            geminiSkillInstalled: true,
+            geminiSandboxExecReady: true
+        )
+        XCTAssertTrue(readyHost.geminiFullyReady)
+
+        let gatewayPayload = FleetGatewaySlotPayload(
+            signedIn: false,
+            localOplReusable: true,
+            pending2FA: true
+        )
+        let slots: [FleetBridgeSlotID: FleetBridgeSlotEnvelope] = [
+            .host: FleetBridgeSlotEnvelope(slotId: .host, appName: "Host", host: readyHost),
+            .gateway: FleetBridgeSlotEnvelope(slotId: .gateway, appName: "Gateway", gateway: gatewayPayload),
+        ]
+
+        var prefs = FleetBridgePreferences()
+        prefs.onboardingDismissed = true
+        let projected = FleetBridgeElection.evaluate(selfSlot: .bridge, preferences: prefs, slots: slots)
+        XCTAssertTrue(projected.onboardingDismissed)
+        XCTAssertEqual(projected.hostPayload?.geminiFullyReady, true)
+        XCTAssertEqual(projected.gatewayPayload?.localOplReusable, true)
+        XCTAssertEqual(projected.gatewayPayload?.pending2FA, true)
+    }
 }
