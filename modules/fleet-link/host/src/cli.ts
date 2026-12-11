@@ -23,11 +23,12 @@ import {
   configureRustDesk,
   DEFAULT_CROSSDESK_HOST,
   DEFAULT_CROSSDESK_PORT,
+  normalizeDeskOrigin,
   readCrossDeskState,
   readCrossDeskStatus,
   readDesktopInfo,
   saveCrossDeskState,
-  syncDesktopToDesk,
+  syncDesktopPersistent,
 } from "./desktop.js";
 import { CrossDeskSidecarManager, type CrossDeskSidecarMode } from "./crossdesk-sidecar.js";
 import { authorizeLinkHost, CREDENTIAL_FILE, createLinkInternet, loginGatewayForHost, relayOrigin } from "./internet.js";
@@ -63,6 +64,7 @@ const help = [
   "  desktop crossdesk-status [--include-secret] [--data-dir PATH] [--json]",
   "  desktop crossdesk-start [--mode auto|embedded|legacy] [--rotate-password] [--host HOST] [--port PORT] [--data-dir PATH] [--json]",
   "  desktop crossdesk-stop [--data-dir PATH] [--json]",
+  "  desktop sync-desk [--desk-origin URL] [--grant-token TOKEN] [--data-dir PATH] [--json]",
   "  service <install|uninstall|start|stop|restart|status> [start options]",
   "",
   "Harness IDs: " + HARNESS_IDS.join(", "),
@@ -447,11 +449,10 @@ async function start(config: Config) {
       },
     });
   }
-  let deskSyncInFlight: Promise<unknown> | undefined;
-  const triggerDeskSilentSync = (override?: { crossdeskId?: string; crossdeskPassword?: string }) => {
-    if (stopping || config.localOnly || !settings.desktopAutoConfigure) return;
-    const grant = pendingDeskGrant;
-    if (!grant || Date.now() >= grant.expiresAt) return;
+  let deskSyncInFlight: Promise<Awaited<ReturnType<typeof syncDesktopPersistent>> | undefined> | undefined;
+  const triggerDeskSilentSync = (override?: { crossdeskId?: string; crossdeskPassword?: string; deskOrigin?: string; grantToken?: string }) => {
+    if (stopping || config.localOnly || !settings.desktopAutoConfigure) return Promise.resolve(undefined);
+    const activeGrant = pendingDeskGrant && Date.now() < pendingDeskGrant.expiresAt ? pendingDeskGrant : undefined;
     if (deskSyncInFlight) return deskSyncInFlight;
     deskSyncInFlight = (async () => {
       const sidecarStatus = await crossdeskSidecar?.status().catch(() => undefined);
@@ -467,10 +468,11 @@ async function start(config: Config) {
       const targetCrossdeskId = override?.crossdeskId ?? info.crossdesk?.deviceId;
       const targetCrossdeskPwd = override?.crossdeskPassword ?? info.crossdesk?.password;
       const targetRustdeskId = info.deviceId;
-      if (!targetCrossdeskId && !targetRustdeskId) return;
-      await syncDesktopToDesk({
-        deskOrigin: grant.origin ?? settings.deskOrigin,
-        grantToken: grant.token,
+      if (!targetCrossdeskId && !targetRustdeskId) return undefined;
+      return syncDesktopPersistent({
+        dataDir: config.directory,
+        deskOrigin: override?.deskOrigin ?? activeGrant?.origin ?? settings.deskOrigin,
+        grantToken: override?.grantToken ?? activeGrant?.token,
         linkHostId: info.linkHostId,
         alias: hostName,
         hostname: hostName,
@@ -480,7 +482,7 @@ async function start(config: Config) {
         rustdeskId: targetRustdeskId,
         rustdeskPassword: info.password,
       });
-    })().catch(() => {}).finally(() => {
+    })().catch(() => undefined).finally(() => {
       deskSyncInFlight = undefined;
     });
     return deskSyncInFlight;
@@ -639,6 +641,15 @@ async function start(config: Config) {
             sidecarPassword: crossdeskSidecar?.getManagedPassword(),
           });
         });
+        case "syncDesk": {
+          const rawOrigin = request.deskOrigin === undefined ? undefined : normalizeDeskOrigin(required(request.deskOrigin, "deskOrigin", 256));
+          const grantToken = typeof request.grantToken === "string" && request.grantToken.trim() ? request.grantToken.trim() : undefined;
+          const res = await triggerDeskSilentSync({
+            ...(rawOrigin ? { deskOrigin: rawOrigin } : {}),
+            ...(grantToken ? { grantToken } : {}),
+          });
+          return res ?? { synced: false, warning: "Desk sync skipped (disabled or missing device IDs)", usedStoredSyncToken: false, issuedSyncToken: false };
+        }
         case "serviceAction": {
           const action = string(request.action) as ServiceAction;
           if (!SERVICE_ACTIONS.includes(action)) throw new LinkError("invalid_link_control", "Choose a service action");
@@ -729,8 +740,16 @@ async function start(config: Config) {
     await router.start();
     live = true;
     void triggerBackgroundDesktopSync();
+    const deskSyncTimer = setInterval(() => {
+      void triggerDeskSilentSync();
+    }, 6 * 60 * 60 * 1000);
+    deskSyncTimer.unref();
     if (!stopping) console.log("OPL Link Host is running. Owner control socket: " + control.path);
-    await finished;
+    try {
+      await finished;
+    } finally {
+      clearInterval(deskSyncTimer);
+    }
   } finally {
     stopping = true;
     uninstallGuards();
@@ -863,7 +882,7 @@ export async function main(args = process.argv.slice(2)) {
     key: { type: "string" }, password: { type: "string" }, "generate-password": { type: "boolean" },
     install: { type: "boolean" }, "rotate-password": { type: "boolean" }, "elevate-password": { type: "boolean" }, "desk-origin": { type: "string" },
     port: { type: "string" }, "device-id": { type: "string" }, "force-host": { type: "boolean" },
-    mode: { type: "string" }, "include-secret": { type: "boolean" }
+    mode: { type: "string" }, "include-secret": { type: "boolean" }, "grant-token": { type: "string" }
   } });
   const [command, argument, ...extra] = positionals;
   if (!command || command === "help" || values.help) { console.log(help); return; }
@@ -1087,7 +1106,57 @@ export async function main(args = process.argv.slice(2)) {
         else console.log("CrossDesk sidecar " + (result.running ? "running" : "stopped"));
         return;
       }
-      throw new LinkError("invalid_link_cli", "Choose desktop status, desktop configure, desktop auto-configure, desktop crossdesk-configure, desktop crossdesk-status, desktop crossdesk-start, or desktop crossdesk-stop");
+      if (argument === "sync-desk") {
+        const saved = await loadHostConfig(directory);
+        const deskOriginValue = values["desk-origin"] === undefined
+          ? saved.deskOrigin
+          : normalizeDeskOrigin(required(values["desk-origin"], "desk-origin", 256));
+        const grantToken = typeof values["grant-token"] === "string" && values["grant-token"].trim()
+          ? values["grant-token"].trim()
+          : undefined;
+        const liveSync = await invokeControl(directory, {
+          command: "syncDesk",
+          deskOrigin: deskOriginValue,
+          ...(grantToken ? { grantToken } : {}),
+        }).catch(error => {
+          if (isOffline(error)) return undefined;
+          throw error;
+        });
+        let result: Record<string, unknown>;
+        if (liveSync && typeof liveSync === "object") {
+          result = liveSync as Record<string, unknown>;
+        } else {
+          const info = await readDesktopInfo({ dataDir: directory, includeSecret: true });
+          const syncRes = await syncDesktopPersistent({
+            dataDir: directory,
+            deskOrigin: deskOriginValue,
+            grantToken,
+            linkHostId: info.linkHostId,
+            hostname: info.hostname ?? hostname(),
+            platform: info.platform ?? process.platform,
+            crossdeskId: info.crossdesk?.deviceId,
+            crossdeskPassword: info.crossdesk?.password,
+            rustdeskId: info.deviceId,
+            rustdeskPassword: info.password,
+          });
+          result = {
+            ...syncRes,
+            linkHostId: info.linkHostId ?? null,
+            crossdeskId: info.crossdesk?.deviceId ?? null,
+            rustdeskId: info.deviceId ?? null,
+          };
+        }
+        if (values.json) json(result);
+        else {
+          console.log(
+            result.synced
+              ? `Synced host credentials to OPL Desk${result.fleetNodeId ? ` (${String(result.fleetNodeId)})` : ""}`
+              : `Desk sync skipped: ${String(result.warning ?? "not configured")}`,
+          );
+        }
+        return;
+      }
+      throw new LinkError("invalid_link_cli", "Choose desktop status, desktop configure, desktop auto-configure, desktop crossdesk-configure, desktop crossdesk-status, desktop crossdesk-start, desktop crossdesk-stop, or desktop sync-desk");
     }
     case "service": {
       if (!argument || !SERVICE_ACTIONS.includes(argument)) throw new LinkError("invalid_link_cli", "Choose a service action");

@@ -9,6 +9,7 @@ import { buildRunnerTools } from './agent-runner-mcp.ts';
 import { getRegisteredBackendIds } from './backends.ts';
 import { JobManager } from './job-store.ts';
 import { startCockpitMatrixRelay, type RunningCockpitMatrixRelay } from './cockpit-matrix-relay.ts';
+import { startWolRelay, type RunningWolRelay } from './wol-relay.ts';
 import { matrixBus } from './matrix-bus.ts';
 import { provisionMcpClients, type ProvisionClientId } from './mcp-auto-config.ts';
 import {
@@ -796,6 +797,14 @@ export async function startAgentDaemon({
   } catch {
     cockpitRelay = null;
   }
+  let wolRelay: RunningWolRelay | null = null;
+  if (process.env.OPL_DISABLE_WOL_RELAY !== '1') {
+    try {
+      wolRelay = await startWolRelay();
+    } catch {
+      wolRelay = null;
+    }
+  }
   if (process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE !== '1') {
     void probeFleetNodesForBridge(paths.stateRoot).catch(() => {});
     void refreshFuelQuotaCacheOnce().catch(() => {});
@@ -863,6 +872,9 @@ export async function startAgentDaemon({
       // ignore
     }
     cockpitRelay?.stop();
+    if (wolRelay) {
+      await wolRelay.stop().catch(() => {});
+    }
     matrixBus.shutdown();
     try {
       await jobManager.shutdown();
