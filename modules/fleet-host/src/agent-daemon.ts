@@ -170,15 +170,36 @@ export function getDaemonPaths(
   };
 }
 
+function fsyncAndRename(tmpPath: string, content: string, targetPath: string): void {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmpPath, 'w', 0o600);
+    fs.writeFileSync(fd, content, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    try {
+      fs.chmodSync(tmpPath, 0o600);
+    } catch {
+      // ignore
+    }
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
+  }
+}
+
 function atomicWriteText(targetPath: string, content: string): void {
   const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmpPath, content, { mode: 0o600 });
-  try {
-    fs.chmodSync(tmpPath, 0o600);
-  } catch {
-    // ignore
-  }
-  fs.renameSync(tmpPath, targetPath);
+  fsyncAndRename(tmpPath, content, targetPath);
 }
 
 function readValidToken(filePath: string | null): string | null {
@@ -228,11 +249,92 @@ function safeTokenEqual(provided: unknown, expected: string): boolean {
 
 function atomicWriteJson(targetPath: string, data: unknown): void {
   const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data), { mode: 0o600 });
-  fs.renameSync(tmpPath, targetPath);
+  fsyncAndRename(tmpPath, JSON.stringify(data), targetPath);
 }
 
 const IPC_STALE_FILE_TTL_MS = 10 * 60 * 1000;
+const IPC_INFLIGHT_RE = /^(.+\.json)\.inflight\.(\d+)$/;
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+async function probeLiveUnixSocket(socketPath: string, timeoutMs = 250): Promise<boolean> {
+  try {
+    fs.lstatSync(socketPath);
+  } catch {
+    return false;
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (alive: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        probe.destroy();
+      } catch {
+        // ignore
+      }
+      resolve(alive);
+    };
+    const probe = net.createConnection(socketPath);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    timer.unref();
+    probe.once('connect', () => finish(true));
+    probe.once('error', () => finish(false));
+  });
+}
+
+function recoverOrphanedInflightRequests(
+  ipcReqDir: string,
+  ipcResDir: string,
+  maxAgeMs = IPC_STALE_FILE_TTL_MS,
+): void {
+  const now = Date.now();
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(ipcReqDir);
+  } catch {
+    return;
+  }
+  for (const name of entries) {
+    const match = IPC_INFLIGHT_RE.exec(name);
+    if (!match) continue;
+    const [, reqName, pidRaw] = match;
+    const ownerPid = Number(pidRaw);
+    const inflightPath = path.join(ipcReqDir, name);
+    const reqPath = path.join(ipcReqDir, reqName);
+    const resPath = path.join(ipcResDir, reqName);
+    try {
+      if (fs.existsSync(resPath)) {
+        fs.rmSync(inflightPath, { force: true });
+        continue;
+      }
+      if (ownerPid !== process.pid && isPidAlive(ownerPid)) {
+        continue;
+      }
+      const st = fs.lstatSync(inflightPath);
+      if (now - st.mtimeMs >= maxAgeMs) {
+        fs.rmSync(inflightPath, { force: true });
+        continue;
+      }
+      if (!fs.existsSync(reqPath)) {
+        fs.renameSync(inflightPath, reqPath);
+      } else {
+        fs.rmSync(inflightPath, { force: true });
+      }
+    } catch {
+      // ignore concurrent recovery/unlink
+    }
+  }
+}
 
 function assertSafeOwnedDirectory(dirPath: string): void {
   const stat = fs.lstatSync(dirPath);
@@ -253,7 +355,12 @@ function sweepStaleIpcFiles(dirPath: string, maxAgeMs = IPC_STALE_FILE_TTL_MS): 
     return;
   }
   for (const name of entries) {
-    if (!name.endsWith('.json') && !name.includes('.tmp')) continue;
+    const inflightMatch = IPC_INFLIGHT_RE.exec(name);
+    if (!name.endsWith('.json') && !name.includes('.tmp') && !inflightMatch) continue;
+    if (inflightMatch) {
+      const ownerPid = Number(inflightMatch[2]);
+      if (ownerPid === process.pid || isPidAlive(ownerPid)) continue;
+    }
     const fullPath = path.join(dirPath, name);
     try {
       const st = fs.lstatSync(fullPath);
@@ -291,6 +398,19 @@ export async function startAgentDaemon({
       // ignore
     }
     assertSafeOwnedDirectory(dirPath);
+  }
+  if (enableUnixSocket) {
+    const socketLive = await probeLiveUnixSocket(paths.socketPath);
+    if (socketLive) {
+      const conflictErr = new Error(
+        `Active opl-agent-daemon already listening on Unix socket: ${paths.socketPath}`,
+      ) as NodeJS.ErrnoException;
+      conflictErr.code = 'EADDRINUSE';
+      throw conflictErr;
+    }
+  }
+  if (enableFileIpc) {
+    recoverOrphanedInflightRequests(paths.ipcReqDir, paths.ipcResDir);
   }
   sweepStaleIpcFiles(paths.ipcReqDir);
   sweepStaleIpcFiles(paths.ipcResDir);
@@ -620,28 +740,40 @@ export async function startAgentDaemon({
     }
     for (const entry of entries) {
       if (!entry.endsWith('.json') || inflightFiles.has(entry)) continue;
-      inflightFiles.add(entry);
       const reqPath = path.join(paths.ipcReqDir, entry);
+      const inflightPath = `${reqPath}.inflight.${process.pid}`;
       const resPath = path.join(paths.ipcResDir, entry);
+      try {
+        fs.renameSync(reqPath, inflightPath);
+      } catch {
+        continue;
+      }
+      inflightFiles.add(entry);
       void (async () => {
         try {
-          const raw = fs.readFileSync(reqPath, 'utf8');
-          try {
-            fs.rmSync(reqPath, { force: true });
-          } catch {
-            // ignore
-          }
+          const raw = fs.readFileSync(inflightPath, 'utf8');
           let req: DaemonRpcRequest;
           try {
             req = JSON.parse(raw) as DaemonRpcRequest;
           } catch {
             atomicWriteJson(resPath, { id: null, ok: false, error: 'Invalid JSON' });
+            fs.rmSync(inflightPath, { force: true });
             return;
           }
-          const resp = await handleRpc(req);
+          let resp: DaemonRpcResponse;
+          try {
+            resp = await handleRpc(req);
+          } catch (err) {
+            resp = {
+              id: req?.id ?? null,
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            };
+          }
           atomicWriteJson(resPath, resp);
+          fs.rmSync(inflightPath, { force: true });
         } catch {
-          // ignore race if file was already removed
+          // Keep inflightPath intact if resPath write failed so recovery replays safely.
         } finally {
           inflightFiles.delete(entry);
         }
@@ -664,6 +796,7 @@ export async function startAgentDaemon({
       ipcTimer.unref();
     }
     ipcGcTimer = setInterval(() => {
+      recoverOrphanedInflightRequests(paths.ipcReqDir, paths.ipcResDir);
       sweepStaleIpcFiles(paths.ipcReqDir);
       sweepStaleIpcFiles(paths.ipcResDir);
     }, 120_000);

@@ -1892,3 +1892,73 @@ rl.on('line', (line) => {
   }
 });
 
+test('Regression (SM-041): startAgentDaemon refuses to hijack live Unix socket and recovers orphaned .inflight file-IPC requests across crash', async (t) => {
+  const stateDir = `/tmp/opl-bridge-test-${process.pid}-sm041`;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+
+  // 1) Simulate orphaned .inflight.<deadPid> request left behind by a crashed daemon before resPath was written
+  fs.mkdirSync(path.join(stateDir, 'ipc', 'req'), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(stateDir, 'ipc', 'res'), { recursive: true, mode: 0o700 });
+  const preToken = 'f'.repeat(64);
+  fs.writeFileSync(path.join(stateDir, 'daemon.token'), `${preToken}\n`, { mode: 0o600 });
+  const orphanId = 'orphan-ping-1';
+  const orphanInflightPath = path.join(stateDir, 'ipc', 'req', `${orphanId}.json.inflight.999999`);
+  fs.writeFileSync(
+    orphanInflightPath,
+    JSON.stringify({ id: orphanId, token: preToken, action: 'ping' }),
+    { mode: 0o600 },
+  );
+
+  const daemon1 = await startAgentDaemon({
+    stateRoot: stateDir,
+    persistentStateDir: 'off',
+    enableUnixSocket: true,
+    enableFileIpc: true,
+    enableHttpMcp: false,
+    autoProvisionMcp: false,
+    stateKeepaliveMs: 0,
+  });
+
+  try {
+    // Wait briefly for recovered orphan request to be processed into ipc/res/<id>.json
+    const orphanResPath = path.join(stateDir, 'ipc', 'res', `${orphanId}.json`);
+    for (let i = 0; i < 40; i++) {
+      if (fs.existsSync(orphanResPath)) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(fs.existsSync(orphanResPath), true, 'Expected orphaned .inflight request to be recovered and answered');
+    assert.equal(fs.existsSync(orphanInflightPath), false, 'Expected .inflight file to be removed after response persisted');
+    const orphanResp = JSON.parse(fs.readFileSync(orphanResPath, 'utf8'));
+    assert.equal(orphanResp.ok, true);
+    assert.equal(orphanResp.result.pong, true);
+
+    // 2) If Unix socket was bound (not EPERM-sandboxed), a competing startAgentDaemon MUST reject with EADDRINUSE without unlinking daemon1's socket!
+    if (daemon1.meta.socket_path) {
+      await assert.rejects(
+        () =>
+          startAgentDaemon({
+            stateRoot: stateDir,
+            persistentStateDir: 'off',
+            enableUnixSocket: true,
+            enableFileIpc: true,
+            enableHttpMcp: false,
+            autoProvisionMcp: false,
+            stateKeepaliveMs: 0,
+          }),
+        (err: NodeJS.ErrnoException) => err.code === 'EADDRINUSE',
+      );
+      assert.equal(fs.existsSync(daemon1.paths.socketPath), true, 'Live daemon Unix socket must remain intact');
+      const livePing = await requestDaemon(
+        { action: 'ping' },
+        { stateRoot: stateDir, forceTransport: 'unix_socket', timeoutMs: 1500 },
+      );
+      assert.ok(livePing && !livePing.unavailable && livePing.response.ok);
+    } else {
+      t.diagnostic('Unix socket bind skipped in sandbox; verified file-IPC .inflight crash recovery.');
+    }
+  } finally {
+    await daemon1.stop();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
