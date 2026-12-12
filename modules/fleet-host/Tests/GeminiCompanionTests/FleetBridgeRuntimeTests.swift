@@ -6,6 +6,33 @@ import XCTest
 
 final class FleetBridgeRuntimeTests: XCTestCase {
     @MainActor
+    func testActionHandlerHoldsClaimAcrossSuspensionAndSuppressesRedelivery() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let owner = FleetBridgeBus(baseDirectoryURL: directory)
+        let competing = FleetBridgeBus(baseDirectoryURL: directory)
+        let original = FleetBridgeActionCommand(targetSlot: .link, action: "create_pairing")
+        try owner.enqueueAction(original)
+        var attempts = 0
+        let result = try await owner.processActions(for: .link) { action in
+            attempts += 1
+            XCTAssertEqual(action.id, original.id)
+            try competing.enqueueAction(original)
+            await Task.yield()
+            let rival = competing.consumeActions(for: .link, pidChecker: { _ in false }) { _ in
+                XCTFail("A second owner took an active command")
+            }
+            XCTAssertTrue(rival.isEmpty)
+        }
+        XCTAssertEqual(result, 1)
+        XCTAssertEqual(attempts, 1)
+        try owner.enqueueAction(original)
+        let replay = await competing.processActions(for: .link) { _ in XCTFail("Late duplicate executed") }
+        XCTAssertEqual(replay, 0)
+        XCTAssertFalse(owner.hasPendingActions(for: .link))
+    }
+
+    @MainActor
     func testHostProjectsFlowAttentionAndBridgeRespectsPluginPreference() throws {
         let host = OPLGeminiCompanionMenuDelegate()
         for (needsAction, blocked) in [(2, 0), (0, 3), (0, 0)] {

@@ -628,16 +628,12 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         case "restart_daemon":
             restartDaemon()
         case "wake_node":
-            if let nodeId = command.arguments["node_id"], !nodeId.isEmpty {
-                let safe = nodeId.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "", options: .regularExpression)
-                runShell("\"\(NSHomeDirectory())/.local/bin/opl-fleet\" power wake \"\(safe)\" --wait 0 --json >/dev/null 2>&1 &")
-                scheduleImmediateBridgeProbe(delays: [3.0, 8.0, 16.0])
+            if let nodeID = command.arguments["node_id"], FleetBridgeNodeItem.isValidNodeId(nodeID) {
+                runPowerCommand(nodeID: nodeID, wake: true)
             }
         case "sleep_node":
-            if let nodeId = command.arguments["node_id"], !nodeId.isEmpty {
-                let safe = nodeId.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "", options: .regularExpression)
-                runShell("\"\(NSHomeDirectory())/.local/bin/opl-fleet\" power sleep \"\(safe)\" --json >/dev/null 2>&1 &")
-                scheduleImmediateBridgeProbe(delays: [2.5, 6.5])
+            if let nodeID = command.arguments["node_id"], FleetBridgeNodeItem.isValidNodeId(nodeID) {
+                runPowerCommand(nodeID: nodeID, wake: false)
             }
         case "update_node_identity":
             updateNodeIdentityAsync(arguments: command.arguments)
@@ -685,7 +681,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let stateDir = self.stateDir
         let configHome = NSHomeDirectory()
 
-        Task { [weak self] in
+        hostWork = Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
                 guard let node = Self.resolveNodeBinary() else { return "未找到兼容的 Node.js" }
                 var environment = ProcessInfo.processInfo.environment
@@ -740,7 +736,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let stateDir = self.stateDir
         let home = NSHomeDirectory()
 
-        Task { [weak self] in
+        hostWork = Task { [weak self] in
             let outcome: (missingNode: Bool, ok: Bool, errText: String) = await Task.detached(priority: .userInitiated) {
                 guard let nodeResolved = Self.resolveNodeBinary() else {
                     return (true, false, "")
@@ -786,6 +782,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
             }.value
 
             guard let self else { return }
+            self.bridgeRequestFailed = !outcome.ok
             if outcome.missingNode {
                 self.lastStartError = "未找到兼容的 Node.js，无法保存节点修改"
                 self.refreshStatusAsync(checkFdaPrompt: false)
@@ -1411,9 +1408,29 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         }
     }
 
+    private var bridgeDelivery: Task<Void, Never>?
+    private var hostWork: Task<Void, Never>?
+    private var bridgeRequestFailed = false
+
     private func drainBridgeActions() {
-        for action in bridgeBus.drainActions(for: .host) {
-            handleBridgeCommand(action)
+        guard bridgeDelivery == nil, bridgeBus.hasPendingActions(for: .host) else { return }
+        bridgeDelivery = Task { [weak self] in
+            guard let self else { return }
+            defer { self.bridgeDelivery = nil }
+            _ = try? await self.bridgeBus.processActions(for: .host) { action in
+                if action.action == "provision_mcp" && self.viewModel.isProvisioningMcp { throw CancellationError() }
+                if action.action == "restart_daemon" && self.isRestarting { throw CancellationError() }
+                if action.action == "restart_daemon" {
+                    await self.restartForBridge()
+                    try Task.checkCancellation()
+                    return
+                }
+                self.bridgeRequestFailed = false
+                self.handleBridgeCommand(action)
+                await self.hostWork?.value
+                try Task.checkCancellation()
+                if self.bridgeRequestFailed { throw FleetBridgeBus.DeliveryError.rejected }
+            }
         }
     }
 
@@ -1593,15 +1610,21 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         }
     }
 
-    private func runShell(_ command: String) {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", command]
-        try? task.run()
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-            self?.refreshStatusAsync(checkFdaPrompt: false)
+    private func runPowerCommand(nodeID: String, wake: Bool) {
+        let cli = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/bin/opl-fleet")
+        let arguments = ["power", wake ? "wake" : "sleep", nodeID] + (wake ? ["--wait", "0"] : []) + ["--json"]
+        hostWork = Task { [weak self] in
+            let result = await Task.detached(priority: .utility) {
+                EmbeddedLifecycle.captureProcessOutput(cli, arguments: arguments)
+            }.value
+            guard let self else { return }
+            if result?.terminationStatus != 0 {
+                self.lastStartError = "舰队电源操作失败"
+                self.bridgeRequestFailed = true
+            }
+            self.refreshStatusAsync(checkFdaPrompt: false)
         }
+        scheduleImmediateBridgeProbe(delays: wake ? [3, 8, 16] : [2.5, 6.5])
     }
 
     private func scheduleImmediateBridgeProbe(delays: [Double]) {
@@ -1772,12 +1795,23 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         NSPasteboard.general.setString(url, forType: .string)
     }
 
+    private func restartForBridge() async {
+        await withCheckedContinuation { completion in
+            restartDaemonThen { completion.resume() }
+        }
+    }
+
     @objc private func restartDaemon() {
-        guard !isRestarting else { return }
+        restartDaemonThen {}
+    }
+
+    private func restartDaemonThen(_ completion: @escaping () -> Void) {
+        guard !isRestarting else { completion(); return }
         isRestarting = true
         consecutiveCrashCount = 0
         lastStartError = nil
         stopHostedDaemon { [weak self] in
+            defer { completion() }
             guard let self else { return }
             self.isRestarting = false
             self.startHostedDaemon()

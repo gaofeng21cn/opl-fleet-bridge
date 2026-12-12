@@ -79,11 +79,8 @@ public final class MenuBarStore: ObservableObject {
             if status != nil { syncFleetBridgeSlotAndElection() }
             bridgeWatcher = FleetBridgeDirectoryWatcher(bus: fleetBridgeBus) { [weak self] in
                 guard let self else { return }
-                if self.drainFleetBridgeActions() {
-                    self.syncFleetBridgeSlotAndElection()
-                } else {
-                    self.updateFleetBridgeElection()
-                }
+                self.drainFleetBridgeActions()
+                self.updateFleetBridgeElection()
             }
         }
         pollTask = Task { [weak self] in
@@ -241,14 +238,28 @@ public final class MenuBarStore: ObservableObject {
         await bootDaemon(checkForUpdate: false)
     }
 
-    @discardableResult
-    private func drainFleetBridgeActions() -> Bool {
-        let cmds = fleetBridgeBus.drainActions(for: .link)
-        guard !cmds.isEmpty else { return false }
-        for cmd in cmds {
-            applySingleBridgeAction(cmd)
+    private var pendingMutation: Task<Void, Error>?
+    private var bridgeDelivery: Task<Void, Never>?
+
+    private func drainFleetBridgeActions() {
+        guard !isMutating, bridgeDelivery == nil, fleetBridgeBus.hasPendingActions(for: .link) else { return }
+        bridgeDelivery = Task { [weak self] in
+            guard let self else { return }
+            defer { self.bridgeDelivery = nil }
+            let count = try? await self.fleetBridgeBus.processActions(for: .link) { cmd in
+                guard !self.isMutating else { throw CancellationError() }
+                if cmd.action == "refresh" {
+                    await self.refreshOnce()
+                    if self.consecutiveRefreshFailures > 0 { throw FleetBridgeBus.DeliveryError.rejected }
+                } else {
+                    self.errorMessage = nil
+                    self.applySingleBridgeAction(cmd)
+                    try await self.pendingMutation?.value
+                    if self.errorMessage != nil { throw FleetBridgeBus.DeliveryError.rejected }
+                }
+            }
+            if let count, count > 0 { self.syncFleetBridgeSlotAndElection() }
         }
-        return true
     }
 
     private func applySingleBridgeAction(_ cmd: FleetBridgeActionCommand) {
@@ -817,14 +828,20 @@ public final class MenuBarStore: ObservableObject {
         guard !isMutating else { return }
         isMutating = true
         errorMessage = nil
-        Task {
-            defer { self.isMutating = false }
+        pendingMutation = Task {
+            defer {
+                self.isMutating = false
+                self.pendingMutation = nil
+                self.drainFleetBridgeActions()
+            }
             do {
                 try await work()
                 await self.refreshOnce(sendHeartbeat: true)
             } catch {
-                self.errorMessage = error.localizedDescription
                 await self.refreshOnce(sendHeartbeat: false)
+                self.errorMessage = error.localizedDescription
+                if error is CancellationError { throw error }
+                throw FleetBridgeBus.DeliveryError.rejected
             }
         }
     }

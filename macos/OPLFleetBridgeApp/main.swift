@@ -43,7 +43,11 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     private var checkedLegacyLinkService = false
     private var retiringLegacyLinkService = false
     private var gatewayWindow: Process?
-    private var identityWrite: Process?
+    private var identityWriteInProgress = false
+    private var bridgeDelivery: Task<Void, Never>?
+    private var hostWork: Task<Void, Never>?
+    private var provisioningWork: Task<Void, Never>?
+    private var restartWork: Task<Void, Never>?
     private var isQuitting = false
     private var pendingDaemonRestart = false
     private var restartingDaemonPIDs: (daemon: pid_t?, host: pid_t?)?
@@ -348,9 +352,26 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             self.reconcile(self.bus.readPreferences())
         }
         deliverPendingHostNotifications()
-        for command in bus.drainActions(for: .bridge) { send(command) }
-        if !hasLegacyHost, state.enabledPlugins.contains(.fleetHost) {
-            for command in bus.drainActions(for: .host) { send(command) }
+        guard bridgeDelivery == nil else { return }
+        let slots: [FleetBridgeSlotID] = !hasLegacyHost && state.enabledPlugins.contains(.fleetHost) ? [.bridge, .host] : [.bridge]
+        guard slots.contains(where: { bus.hasPendingActions(for: $0) }) else { return }
+        bridgeDelivery = Task { [weak self] in
+            guard let self else { return }
+            defer { self.bridgeDelivery = nil }
+            for slot in slots {
+                _ = try? await self.bus.processActions(for: slot) { command in
+                    if command.action == "update_node_identity" && self.identityWriteInProgress { throw CancellationError() }
+                    if command.action == "provision_mcp" && self.provisioningMcp { throw CancellationError() }
+                    if slot == .host && (self.hasLegacyHost || !self.state.enabledPlugins.contains(.fleetHost)) {
+                        throw CancellationError()
+                    }
+                    self.send(command)
+                    let work = [self.hostWork, self.provisioningWork, self.restartWork]
+                    for task in work { await task?.value }
+                    try Task.checkCancellation()
+                    if self.actionError != nil { throw FleetBridgeBus.DeliveryError.rejected }
+                }
+            }
         }
     }
 
@@ -791,6 +812,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
         if command.targetSlot == .link && !state.enabledPlugins.contains(.fleetLink) { return }
         if command.targetSlot == .agent && !state.enabledPlugins.contains(.pulseFuel) { return }
+        guard command.targetSlot != .bridge else { return }
         do { try bus.enqueueAction(command) }
         catch { actionError = error.localizedDescription }
     }
@@ -822,7 +844,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             _ = app.terminate()
         }
         actionMessage = running.isEmpty ? "正在启动 Gemini…" : "正在重启 Gemini 以激活免弹窗增强…"
-        Task { @MainActor [weak self] in
+        restartWork = Task { @MainActor [weak self] in
             if !running.isEmpty {
                 let deadline = Date().addingTimeInterval(2.5)
                 while Date() < deadline && running.contains(where: { !$0.isTerminated }) {
@@ -935,7 +957,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             runHostCommand(cli, args)
             scheduleImmediateBridgeProbe(delays: wake ? [3.0, 8.0, 16.0] : [2.5, 6.5])
         case "update_node_identity":
-            guard identityWrite?.isRunning != true else {
+            guard !identityWriteInProgress else {
                 actionError = "正在保存另一项节点修改"
                 return
             }
@@ -947,9 +969,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                 actionError = "找不到 Node.js，请安装 OPL 受管 Node"
                 return
             }
-            identityWrite = runHostCommand(node, [
+            identityWriteInProgress = true
+            runHostCommand(node, [
                 companion.appendingPathComponent("bin/bridge-node-identity.ts").path, old, new, name, stateDir,
-            ])
+            ], isIdentityWrite: true)
         default:
             break
         }
@@ -1078,7 +1101,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         environment["OPL_BRIDGE_STATE_DIR"] = stateDir
         environment["OPL_COMPANION_RUNTIME_DIR"] = directory.path
         provisioningMcp = true
-        Task {
+        provisioningWork = Task {
             let result = await Task.detached(priority: .utility) {
                 EmbeddedLifecycle.captureProcessOutput(node, arguments: [script, "--policy", policy, "--json"],
                                                        environment: environment, currentDirectoryURL: directory)
@@ -1189,27 +1212,19 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    @discardableResult
-    private func runHostCommand(_ executable: URL, _ arguments: [String]) -> Process? {
-        let process = makeProcess(executable, arguments)
-        let errorPipe = Pipe()
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = errorPipe
-        process.terminationHandler = { [weak self] child in
-            let status = child.terminationStatus
-            let data = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            Task { @MainActor [weak self] in
-                guard status != 0 else { return }
-                self?.actionError = String(data: data, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "舰队操作失败（\(status)）"
+    private func runHostCommand(_ executable: URL, _ arguments: [String], isIdentityWrite: Bool = false) {
+        let environment = makeProcess(executable, arguments).environment ?? [:]
+        hostWork = Task { [weak self] in
+            let result = await Task.detached(priority: .utility) {
+                EmbeddedLifecycle.captureProcessOutput(executable, arguments: arguments, environment: environment)
+            }.value
+            guard let self else { return }
+            if isIdentityWrite { self.identityWriteInProgress = false }
+            guard let result else { self.actionError = "无法启动舰队操作"; return }
+            if result.terminationStatus != 0 {
+                self.actionError = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+                    ?? "舰队操作失败（\(result.terminationStatus)）"
             }
-        }
-        do {
-            try process.run()
-            return process
-        } catch {
-            actionError = error.localizedDescription
-            return nil
         }
     }
 

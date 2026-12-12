@@ -89,7 +89,7 @@ public struct FleetBridgeBus: Sendable {
         return "\(name.prefix(2))***@\(domain)"
     }
 
-    fileprivate func ensurePrivateDirectory(_ dir: URL) throws {
+    func ensurePrivateDirectory(_ dir: URL) throws {
         let fm = FileManager.default
         if !fm.fileExists(atPath: dir.path) {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -511,53 +511,6 @@ public struct FleetBridgeBus: Sendable {
         )
     }
 
-    // MARK: - Cross-Slot Action Queue
-
-    public func enqueueAction(_ command: FleetBridgeActionCommand) throws {
-        try ensurePrivateDirectory(baseDirectoryURL)
-        try ensurePrivateDirectory(actionsDirectoryURL)
-        let filename = "\(command.targetSlot.rawValue)-\(Int(command.createdAt.timeIntervalSince1970 * 1000))-\(command.id).json"
-        let targetURL = actionsDirectoryURL.appendingPathComponent(filename)
-        let tempURL = actionsDirectoryURL.appendingPathComponent(".\(filename).tmp")
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(command)
-        try data.write(to: tempURL)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
-        try FileManager.default.moveItem(at: tempURL, to: targetURL)
-    }
-
-    public func hasPendingActions(for slotId: FleetBridgeSlotID) -> Bool {
-        let names = try? FileManager.default.contentsOfDirectory(atPath: actionsDirectoryURL.path)
-        return names?.contains { $0.hasPrefix("\(slotId.rawValue)-") && $0.hasSuffix(".json") } == true
-    }
-
-    public func drainActions(for slotId: FleetBridgeSlotID, maxAgeSeconds: TimeInterval = 60) -> [FleetBridgeActionCommand] {
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(at: actionsDirectoryURL, includingPropertiesForKeys: nil) else {
-            return []
-        }
-        let prefix = "\(slotId.rawValue)-"
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let now = Date()
-        var commands: [FleetBridgeActionCommand] = []
-
-        for url in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let name = url.lastPathComponent
-            if name.hasPrefix(".") { continue }
-            guard name.hasPrefix(prefix), name.hasSuffix(".json") else { continue }
-            let data = try? Data(contentsOf: url)
-            // Only the reader that removes the queue entry can execute it.
-            guard (try? fm.removeItem(at: url)) != nil else { continue }
-            if let data,
-               let cmd = try? decoder.decode(FleetBridgeActionCommand.self, from: data),
-               now.timeIntervalSince(cmd.createdAt) <= maxAgeSeconds {
-                commands.append(cmd)
-            }
-        }
-        return commands
-    }
 }
 
 // MARK: - Deterministic Single-Icon Election & Strip Summary

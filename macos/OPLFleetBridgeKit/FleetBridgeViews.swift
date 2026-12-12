@@ -2,6 +2,7 @@
 import AppKit
 import CoreImage.CIFilterBuiltins
 import OPLMacMenuBarKit
+import OPLFleetBridgeKit
 import SwiftUI
 
 public extension Notification.Name {
@@ -33,36 +34,7 @@ private extension FleetBridgeTab {
     }
 }
 
-public struct FleetBridgeStripLabel: View {
-    public let symbolName: String
-    public let stripText: String
-    public let hasUpdate: Bool
-    public let hasWarning: Bool
-
-    public init(
-        symbolName: String,
-        stripText: String,
-        hasUpdate: Bool = false,
-        hasWarning: Bool = false
-    ) {
-        self.symbolName = symbolName
-        self.stripText = stripText
-        self.hasUpdate = hasUpdate
-        self.hasWarning = hasWarning
-    }
-
-    public var body: some View {
-        OPLMenuBarBadgedLabel(hasUpdate: hasUpdate) {
-            HStack(spacing: 4) {
-                Image(systemName: hasWarning ? "exclamationmark.triangle.fill" : symbolName)
-                if !stripText.isEmpty {
-                    Text(stripText)
-                        .font(.caption.monospacedDigit())
-                }
-            }
-        }
-    }
-}
+public typealias FleetBridgeStripLabel = OPLFleetBridgeKit.FleetBridgeStripLabel
 
 public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
     @MainActor

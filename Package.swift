@@ -27,7 +27,9 @@ let package = Package(
         .package(url: "https://github.com/LebJe/TOMLKit.git", from: "0.6.0"),
     ],
     targets: [
-        .target(name: "BridgePanels", dependencies: [menuBar, sparkle], path: "macos/OPLFleetBridgeKit"),
+        .target(name: "BridgePanels", dependencies: [
+            menuBar, sparkle, .product(name: "OPLFleetBridgeKit", package: "opl-menubar-kit"),
+        ], path: "macos/OPLFleetBridgeKit"),
         .executableTarget(name: "OPLFleetBridge", dependencies: ui, path: "macos/OPLFleetBridgeApp", linkerSettings: rpath),
         .target(name: "OPLFleetAgentCore", path: "modules/pulse-fuel/Sources/OPLFleetAgentCore", swiftSettings: [.swiftLanguageMode(.v6)]),
         .executableTarget(name: "OPLFleetAgent", dependencies: ui + ["OPLFleetAgentCore"], path: "modules/pulse-fuel/Sources/OPLFleetAgent", linkerSettings: rpath),

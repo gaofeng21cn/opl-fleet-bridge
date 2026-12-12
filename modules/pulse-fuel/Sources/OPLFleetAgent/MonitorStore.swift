@@ -7,6 +7,7 @@ import SwiftUI
 
 @MainActor
 final class MonitorStore: ObservableObject {
+  private var bridgeDelivery: Task<Void, Never>?
   @Published private(set) var snapshot: UsageSnapshot
   @Published private(set) var sourceBreakdowns: [UsageSourceBreakdown]
   @Published private(set) var codexEnabled: Bool
@@ -476,13 +477,16 @@ final class MonitorStore: ObservableObject {
     if prefs.cooperationEnabled != bridgeCooperationEnabled {
       bridgeCooperationEnabled = prefs.cooperationEnabled
     }
-    let actions = fleetBridgeBus.drainActions(for: .agent)
-    for cmd in actions {
-      applyBridgeAction(cmd)
-    }
-    if !actions.isEmpty {
-      updateBridgeAgentPayload(now: now)
-      return
+    if bridgeDelivery == nil && fleetBridgeBus.hasPendingActions(for: .agent) {
+      bridgeDelivery = Task { [weak self] in
+        guard let self else { return }
+        defer { self.bridgeDelivery = nil }
+        let count = await self.fleetBridgeBus.processActions(for: .agent) { cmd in
+          if cmd.action == "refresh_fuel" { await self.refresh() }
+          else { self.applyBridgeAction(cmd) }
+        }
+        if count > 0 { self.updateBridgeAgentPayload(now: Date()) }
+      }
     }
 
     if publishHeartbeat && now.timeIntervalSince(lastBridgePublishAt) >= 3 {

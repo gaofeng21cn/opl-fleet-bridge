@@ -102,12 +102,24 @@ final class GatewayCompanionStore: ObservableObject {
         guard bridgeActionTask == nil, let bus = fleetBridgeBus, bus.hasPendingActions(for: .gateway) else { return }
         bridgeActionTask = Task { [weak self] in
             while !Task.isCancelled, let self {
-                let commands = bus.drainActions(for: .gateway)
-                guard !commands.isEmpty else { break }
-                for command in commands { await self.executeBridgeAction(command) }
+                let count = try? await bus.processActions(for: .gateway) { command in
+                    try await self.receiveBridgeAction(command)
+                }
+                guard let count, count > 0 else { break }
             }
             self?.bridgeActionTask = nil
         }
+    }
+
+    private func receiveBridgeAction(_ command: FleetBridgeActionCommand) async throws {
+        guard !isSigningIn, !isRefreshingGateway, !isProbingModels, !isApplyingAllAgents,
+              !isCheckingAllAgents, !isSyncingModelChanges, activeAgentOperations.isEmpty else {
+            throw CancellationError()
+        }
+        errorMessage = nil
+        await executeBridgeAction(command)
+        try Task.checkCancellation()
+        if errorMessage != nil { throw FleetBridgeBus.DeliveryError.rejected }
     }
 
     func executeBridgeAction(_ cmd: FleetBridgeActionCommand) async {
@@ -195,9 +207,8 @@ final class GatewayCompanionStore: ObservableObject {
             includePlanDiffs: false
         )
         guard let bus = store.fleetBridgeBus else { return }
-        let commands = bus.drainActions(for: .gateway)
-        for cmd in commands {
-            await store.executeBridgeAction(cmd)
+        _ = try? await bus.processActions(for: .gateway) { cmd in
+            try await store.receiveBridgeAction(cmd)
         }
         store.publishFleetGatewaySlot()
     }
@@ -211,10 +222,8 @@ final class GatewayCompanionStore: ObservableObject {
         )
         guard let bus = store.fleetBridgeBus else { return }
         while !Task.isCancelled {
-            if bus.hasPendingActions(for: .gateway) {
-                for command in bus.drainActions(for: .gateway) {
-                    await store.executeBridgeAction(command)
-                }
+            _ = try? await bus.processActions(for: .gateway) { command in
+                try await store.receiveBridgeAction(command)
             }
             store.state = store.metadataStore.load()
             store.isSignedIn = store.secretStore.hasSession()
