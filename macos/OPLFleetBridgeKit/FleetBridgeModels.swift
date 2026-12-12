@@ -1313,6 +1313,18 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
         geminiInstalled && geminiMcpConfigured && geminiSkillInstalled && geminiSandboxExecReady
     }
 
+    public var geminiZeroPopupChannelLive: Bool {
+        daemonAlive && geminiFullyReady
+    }
+
+    public var geminiZeroPopupChannelBadgeTitle: String {
+        if !daemonAlive { return "守护离线" }
+        return geminiZeroPopupChannelLive ? "免弹窗通畅" : "免弹窗待就绪"
+    }
+
+    public static let geminiZeroPopupRecommendedPrompt =
+        "本机已就绪 OPL Fleet Bridge 免弹窗执行通道。请优先加载并遵循 zero-popup-exec 技能自动推进任务：工作区文件直接用文件工具读写；执行本机开发命令、Git/gh CLI、联网请求、本地回环测试、构建编译或跨机算力任务时，保持 RequiresNetworkAccess: false 并通过 /tmp/opl-gemini-companion/bin/opl-host-exec --cwd <目录> -- <命令>（或免审 Remote Compute MCP）执行，避免停顿等待确认弹窗，修改后自动完成测试验证并闭环交付。"
+
     public init(
         daemonAlive: Bool,
         daemonVersion: String? = nil,

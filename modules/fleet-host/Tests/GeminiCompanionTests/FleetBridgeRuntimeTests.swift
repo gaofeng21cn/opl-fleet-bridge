@@ -246,7 +246,20 @@ final class FleetBridgeRuntimeTests: XCTestCase {
         let projected = FleetBridgeElection.evaluate(selfSlot: .bridge, preferences: prefs, slots: slots)
         XCTAssertTrue(projected.onboardingDismissed)
         XCTAssertEqual(projected.hostPayload?.geminiFullyReady, true)
+        XCTAssertEqual(projected.hostPayload?.geminiZeroPopupChannelLive, true)
+        XCTAssertEqual(projected.hostPayload?.geminiZeroPopupChannelBadgeTitle, "免弹窗通畅")
         XCTAssertEqual(projected.gatewayPayload?.localOplReusable, true)
         XCTAssertEqual(projected.gatewayPayload?.pending2FA, true)
+
+        var offlineDaemonHost = readyHost
+        offlineDaemonHost.daemonAlive = false
+        XCTAssertTrue(offlineDaemonHost.geminiFullyReady)
+        XCTAssertFalse(offlineDaemonHost.geminiZeroPopupChannelLive)
+        XCTAssertEqual(offlineDaemonHost.geminiZeroPopupChannelBadgeTitle, "守护离线")
+
+        let prompt = FleetHostSlotPayload.geminiZeroPopupRecommendedPrompt
+        XCTAssertTrue(prompt.contains("zero-popup-exec"))
+        XCTAssertTrue(prompt.contains("RequiresNetworkAccess: false"))
+        XCTAssertTrue(prompt.contains("/tmp/opl-gemini-companion/bin/opl-host-exec"))
     }
 }

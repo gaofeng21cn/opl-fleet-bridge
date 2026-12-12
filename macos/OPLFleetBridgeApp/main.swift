@@ -723,7 +723,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         case "toggle_launch_at_login", "open_flow_dashboard",
              "prompt_screen_recording", "open_screen_recording_settings",
              "prompt_accessibility", "open_accessibility_settings",
-             "restart_gemini_app":
+             "restart_gemini_app", "copy_gemini_zero_popup_prompt":
             handleHostAction(command)
             return
         default: break
@@ -857,6 +857,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         case "restart_gemini_app":
             provisionMcp(policy: mcpPolicy, silent: true)
             restartGeminiAppIfInstalled()
+        case "copy_gemini_zero_popup_prompt":
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(FleetHostSlotPayload.geminiZeroPopupRecommendedPrompt, forType: .string)
+            actionMessage = "已复制 Gemini 免弹窗建议提示词，可直接粘贴到 Gemini App"
         case "set_mcp_policy":
             if let policy = command.arguments["policy"], ["unattended", "strict"].contains(policy) {
                 updateMcpPolicy(["approval_policy": policy])
@@ -1238,6 +1242,16 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                         enabled: hostEnabled && daemonIsAlive(), to: menu)
         addHostMenuItem("打开 OPL Flow 看板", "open_flow_dashboard", to: menu)
         addMenuItem("插件管理中心…", action: #selector(openPluginCenterFromMenu), to: menu)
+        if state.hostPayload?.geminiInstalled == true {
+            let channelLive = state.hostPayload?.geminiZeroPopupChannelLive == true
+            addHostMenuItem(
+                channelLive ? "Gemini 免弹窗渠道：通畅 · 复制建议提示词" : "⚠ Gemini 免弹窗渠道：待就绪 · 复制建议提示词",
+                "copy_gemini_zero_popup_prompt",
+                checked: channelLive,
+                enabled: hostEnabled,
+                to: menu
+            )
+        }
         menu.addItem(.separator())
         addHostMenuItem(fdaGranted ? "完全磁盘访问：已授权" : "⚠ 授予完全磁盘访问权限…", "open_fda_settings",
                         checked: fdaGranted, enabled: hostEnabled, to: menu)
@@ -1413,6 +1427,13 @@ struct BridgeView: View {
                 let hostEnabled = app.state.enabledPlugins.contains(.fleetHost)
                 Button("打开算力矩阵视窗（Matrix）") { app.hostAction("open_matrix_wall") }
                     .disabled(app.state.hostPayload?.daemonAlive != true)
+                if app.state.hostPayload?.geminiInstalled == true {
+                    let channelLive = app.state.hostPayload?.geminiZeroPopupChannelLive == true
+                    Button(channelLive ? "● Gemini 免弹窗渠道通畅 · 复制建议提示词" : "⚠ Gemini 免弹窗渠道待就绪 · 复制建议提示词") {
+                        app.hostAction("copy_gemini_zero_popup_prompt")
+                    }
+                    .disabled(!hostEnabled)
+                }
                 if app.state.onboardingDismissed {
                     Button("展开本机权限与免弹窗引导卡") {
                         app.send(FleetBridgeActionCommand(targetSlot: .bridge, action: "reset_onboarding"))

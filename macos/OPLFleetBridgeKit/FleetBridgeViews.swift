@@ -90,6 +90,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
     public let pluginStatus: [FleetBridgePluginID: String]
     private let preferencesBus: FleetBridgeBus
     @State private var showsPlugins = false
+    @State private var copiedGeminiPrompt = false
     @State private var preferencesError: String?
     public let onQuit: () -> Void
     private let extraDiagnostics: ExtraDiagnostics
@@ -291,12 +292,16 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
 
                 if host.geminiInstalled {
                     onboardingCheckRow(
-                        title: "Gemini App 免弹窗增强",
-                        detail: host.geminiFullyReady
-                            ? "3 路免审 MCP · zero-popup-exec 技能 · 沙盒实体直投已就绪"
-                            : "自动注入 MCP、zero-popup-exec 技能与沙盒实体直投 CLI",
+                        title: host.geminiZeroPopupChannelLive ? "Gemini App · 免弹窗渠道通畅" : "Gemini App 免弹窗增强",
+                        detail: host.geminiZeroPopupChannelLive
+                            ? "文件队列 IPC 在线 · 3 路免审 MCP · 沙盒实体直投已连通"
+                            : (host.geminiFullyReady
+                                ? "3 路免审 MCP · zero-popup-exec 技能 · 沙盒实体直投已就绪"
+                                : "自动注入 MCP、zero-popup-exec 技能与沙盒实体直投 CLI"),
                         ready: host.geminiFullyReady,
-                        readyActionTitle: "重启 Gemini 生效",
+                        secondaryReadyTitle: copiedGeminiPrompt ? "✓ 已复制" : "复制提示词",
+                        secondaryReadyAction: { copyGeminiRecommendedPrompt() },
+                        readyActionTitle: "重启生效",
                         actionTitle: "一键配置"
                     ) {
                         onSendAction(
@@ -321,11 +326,24 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         }
     }
 
+    private func copyGeminiRecommendedPrompt() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(FleetHostSlotPayload.geminiZeroPopupRecommendedPrompt, forType: .string)
+        copiedGeminiPrompt = true
+        onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "copy_gemini_zero_popup_prompt"))
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            copiedGeminiPrompt = false
+        }
+    }
+
     private func onboardingCheckRow(
         title: String,
         detail: String,
         ready: Bool,
         optional: Bool = false,
+        secondaryReadyTitle: String? = nil,
+        secondaryReadyAction: (() -> Void)? = nil,
         readyActionTitle: String? = nil,
         actionTitle: String,
         action: @escaping () -> Void
@@ -349,11 +367,17 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
             Spacer(minLength: 4)
 
             if ready {
+                if let secondaryReadyTitle, let secondaryReadyAction {
+                    Button(secondaryReadyTitle, action: secondaryReadyAction)
+                        .buttonStyle(.borderedProminent)
+                        .tint(.teal)
+                        .controlSize(.mini)
+                }
                 if let readyActionTitle {
                     Button(readyActionTitle, action: action)
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
-                } else {
+                } else if secondaryReadyTitle == nil {
                     Text("已就绪")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.teal)
@@ -612,6 +636,35 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
                             .background(Color.red.opacity(0.14), in: Capsule())
+                    } else if let host = state.hostPayload, host.geminiInstalled {
+                        let channelLive = host.geminiZeroPopupChannelLive
+                        let pillTint: Color = channelLive ? .teal : .orange
+                        Button {
+                            if channelLive {
+                                copyGeminiRecommendedPrompt()
+                            } else if state.availableTabs.contains(.fleet) {
+                                withAnimation(.snappy(duration: 0.16)) { selectedTab = .fleet }
+                            } else {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "provision_mcp"))
+                            }
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Circle()
+                                    .fill(pillTint)
+                                    .frame(width: 5.5, height: 5.5)
+                                Text(copiedGeminiPrompt ? "✓ 已复制提示词" : (channelLive ? "免弹窗通畅" : "免弹窗待就绪"))
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(pillTint)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 1.5)
+                            .background(pillTint.opacity(isDark ? 0.18 : 0.11), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(channelLive
+                            ? "Gemini App 免弹窗通道畅通 · 点击一键复制免弹窗自动推进提示词"
+                            : "Gemini App 免弹窗通道尚未完全就绪 · 点击查看或配置")
                     }
                 }
 
@@ -3303,6 +3356,7 @@ public struct FleetDispatchTabView: View {
         @Published var editingNodeID: String?
         @Published var displayName = ""
         @Published var nodeID = ""
+        @Published var copiedGeminiPrompt = false
         @Published var pendingPowerTransition: [String: String] = [:]
         @Published var hoveredNodeId: String?
         @Published var hoveredActionHint: [String: String] = [:]
@@ -3359,17 +3413,39 @@ public struct FleetDispatchTabView: View {
         .padding(.bottom, 10)
     }
 
+    private func copyGeminiPromptInFleetTab() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(FleetHostSlotPayload.geminiZeroPopupRecommendedPrompt, forType: .string)
+        ui.copiedGeminiPrompt = true
+        onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "copy_gemini_zero_popup_prompt"))
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            ui.copiedGeminiPrompt = false
+        }
+    }
+
     private func geminiReadinessStrip(_ host: FleetHostSlotPayload) -> some View {
         let isDark = colorScheme == .dark
-        let ready = host.geminiFullyReady && host.fdaGranted
-        let tint: Color = ready ? .teal : .orange
+        let channelLive = host.geminiZeroPopupChannelLive
+        let fullyAuthorized = channelLive && host.fdaGranted
+        let tint: Color = channelLive ? .teal : .orange
+        let statusBadgeText: String = {
+            if !host.daemonAlive { return "守护离线" }
+            if fullyAuthorized { return "渠道通畅" }
+            if channelLive { return "基础通畅" }
+            return "待配置"
+        }()
         let statusText: String = {
-            if ready {
+            if fullyAuthorized {
                 return host.autoApprovedCount > 0
-                    ? "MCP · 技能 · 沙盒直投已就绪（AX 已放行 \(host.autoApprovedCount) 次）"
-                    : "3 路免审 MCP · zero-popup-exec 技能 · 沙盒实体直投已就绪"
+                    ? "文件队列 IPC · 免审 MCP · 沙盒直投畅通（AX 已放行 \(host.autoApprovedCount) 次）"
+                    : "文件队列 IPC 在线 · 3 路免审 MCP · 沙盒实体直投已连通"
+            }
+            if channelLive && !host.fdaGranted {
+                return "沙盒直投已连通 · 建议授予完全磁盘访问以同步连接器"
             }
             var missing: [String] = []
+            if !host.daemonAlive { missing.append("守护进程") }
             if !host.fdaGranted { missing.append("磁盘访问") }
             if !host.geminiMcpConfigured { missing.append("MCP") }
             if !host.geminiSkillInstalled { missing.append("技能") }
@@ -3378,15 +3454,28 @@ public struct FleetDispatchTabView: View {
         }()
 
         return HStack(spacing: 8) {
-            Image(systemName: ready ? "sparkles" : "exclamationmark.triangle.fill")
+            Image(systemName: channelLive ? "sparkles" : "exclamationmark.triangle.fill")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(tint)
                 .frame(width: 22, height: 22)
                 .background(tint.opacity(isDark ? 0.18 : 0.11), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
 
             VStack(alignment: .leading, spacing: 1.5) {
-                Text("Gemini App 免弹窗增强")
-                    .font(.caption.weight(.semibold))
+                HStack(spacing: 5) {
+                    Text("Gemini 免弹窗渠道")
+                        .font(.caption.weight(.semibold))
+                    HStack(spacing: 3) {
+                        Circle()
+                            .fill(tint)
+                            .frame(width: 5, height: 5)
+                        Text(statusBadgeText)
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundStyle(tint)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1)
+                    .background(tint.opacity(isDark ? 0.18 : 0.11), in: Capsule())
+                }
                 Text(statusText)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
@@ -3403,7 +3492,22 @@ public struct FleetDispatchTabView: View {
                 .tint(tint)
                 .controlSize(.mini)
             } else {
+                Button {
+                    copyGeminiPromptInFleetTab()
+                } label: {
+                    Label(ui.copiedGeminiPrompt ? "已复制" : "复制提示词", systemImage: ui.copiedGeminiPrompt ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(.teal)
+                .controlSize(.mini)
+                .help("一键复制建议提示词，粘贴到 Gemini App 提醒其走免弹窗通道自动推进")
+
                 Menu {
+                    Button("复制免弹窗自动推进提示词") {
+                        copyGeminiPromptInFleetTab()
+                    }
+                    Divider()
                     Button("重启 Gemini App 使最新配置生效") {
                         onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "restart_gemini_app"))
                     }
@@ -3411,12 +3515,9 @@ public struct FleetDispatchTabView: View {
                         onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "provision_mcp"))
                     }
                 } label: {
-                    Text("已激活")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(tint)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(tint.opacity(isDark ? 0.16 : 0.10), in: Capsule())
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
@@ -3424,7 +3525,7 @@ public struct FleetDispatchTabView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .oplMenuBarCard(tint: ready ? nil : .orange, cornerRadius: 12)
+        .oplMenuBarCard(tint: channelLive ? nil : .orange, cornerRadius: 12)
     }
 
     // Top Hero Strip: 3 Glanceable Cluster KPI Tiles
