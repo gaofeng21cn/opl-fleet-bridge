@@ -20,9 +20,13 @@ if [[ -n "${OPL_NOTARY_PROFILE:-}" ]]; then
 elif [[ -n "${OPL_NOTARY_KEY:-}" && -n "${OPL_NOTARY_KEY_ID:-}" && -n "${OPL_NOTARY_ISSUER:-}" ]]; then
     notary_args=(--key "$OPL_NOTARY_KEY" --key-id "$OPL_NOTARY_KEY_ID" --issuer "$OPL_NOTARY_ISSUER")
 fi
-if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 && ${#notary_args[@]} -eq 0 ]]; then
-    echo "Set OPL_NOTARY_PROFILE or OPL_NOTARY_KEY/OPL_NOTARY_KEY_ID/OPL_NOTARY_ISSUER for a formal release" >&2
+if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 && ( ${#notary_args[@]} -eq 0 || "$identity" == "-" ) ]]; then
+    echo "Set a valid Developer ID OPL_CODESIGN_IDENTITY and OPL_NOTARY_PROFILE (or OPL_NOTARY_KEY/*) for a formal release" >&2
     exit 1
+fi
+codesign_timestamp_arg="--timestamp"
+if [[ "$identity" == "-" ]]; then
+    codesign_timestamp_arg="--timestamp=none"
 fi
 read -r -a build_archs <<< "${OPL_BRIDGE_MACOS_ARCHS:-arm64 x86_64}"
 if [[ ${#build_archs[@]} -eq 0 ]]; then
@@ -39,11 +43,42 @@ for build_arch in "${build_archs[@]}"; do
     esac
 done
 node_version="${OPL_BRIDGE_NODE_VERSION:-26.13.1}"
+runtime_cache="${OPL_BRIDGE_RUNTIME_CACHE_DIR:-$root/.cache/opl-bridge-runtime}"
+mkdir -p "$runtime_cache"
 link="$root/modules/fleet-link/host"
 dist="${OPL_BRIDGE_DIST_DIR:-$root/dist}"
 mkdir -p "$dist"
 staging="$(mktemp -d "$dist/.staging.XXXXXX")"
-trap 'python3 -c '\''import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)'\'' "$staging"' EXIT
+
+bg_pids=()
+cleanup_staging() {
+    local pid
+    if [[ ${#bg_pids[@]} -gt 0 ]]; then
+        for pid in "${bg_pids[@]}"; do
+            if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+                kill "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+            fi
+        done
+    fi
+    python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$staging"
+}
+trap cleanup_staging EXIT
+
+# Overlap LLM release-notes generation with Swift compilation and Apple notarization.
+release_notes_pid=""
+release_notes_log="$staging/release-notes.build.log"
+if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
+    (
+        bash "$root/scripts/generate-release-notes.sh" \
+            "v$version" \
+            "$staging/release-notes.md" \
+            "$staging/sparkle-release-notes.md" \
+            "$staging/release-notes-receipt.json"
+    ) >"$release_notes_log" 2>&1 &
+    release_notes_pid="$!"
+    bg_pids+=("$release_notes_pid")
+fi
 
 swift_build_args=(-c release)
 if /usr/bin/swift build --help 2>&1 | grep -q -- '--build-system'; then
@@ -89,6 +124,7 @@ sparkle="$(find "$root/.build/artifacts" -path '*/macos-arm64_x86_64/Sparkle.fra
 test -d "$sparkle"
 sparkle_tools="$root/.build/artifacts/sparkle/Sparkle/bin"
 sparkle_signer="${OPL_SPARKLE_SIGN_UPDATE:-$sparkle_tools/sign_update}"
+chmod +x "$sparkle_signer" "$sparkle_tools/generate_appcast" "$sparkle_tools/generate_keys" 2>/dev/null || true
 sparkle_account="${OPL_BRIDGE_SPARKLE_ACCOUNT:-opl-fleet-bridge}"
 sparkle_key_file=""
 if [[ -n "${OPL_SPARKLE_KEY_FILE:-}" ]]; then
@@ -104,7 +140,7 @@ else
     sparkle_auth_args=(--account "$sparkle_account")
 fi
 
-npm ci --prefix "$link"
+npm ci --no-audit --no-fund --prefix "$link"
 npm run build --prefix "$link"
 npm prune --omit=dev --prefix "$link"
 
@@ -113,7 +149,7 @@ contents="$app/Contents"
 resources="$contents/Resources"
 helpers="$contents/Helpers"
 gateway="$helpers/OPL Gateway Companion.app"
-sign() { /usr/bin/codesign --force --timestamp --options runtime ${codesign_keychain_args[@]+"${codesign_keychain_args[@]}"} --sign "$identity" "$@"; }
+sign() { /usr/bin/codesign --force "$codesign_timestamp_arg" --options runtime ${codesign_keychain_args[@]+"${codesign_keychain_args[@]}"} --sign "$identity" "$@"; }
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$helpers" "$resources/link-host" "$resources/companion" \
     "$gateway/Contents/MacOS" "$gateway/Contents/Resources"
 install_icon() {
@@ -144,17 +180,39 @@ cp macos/Resources/AppIcon.icns "$resources/AppIcon.icns"
 install -m 755 scripts/install-from-opl-app.sh "$resources/install-from-opl-app.sh"
 cp -R modules/fleet-host/{src,bin,profiles,package.json} "$resources/companion/"
 cp -R modules/pulse-fuel/plugins "$resources/"
+
 fetch_file() {
     local url="$1" dest="$2"
     /usr/bin/curl -fLSs --proto '=https' --retry 3 --retry-delay 2 --retry-all-errors "$url" -o "$dest"
+}
+cache_store_atomic() {
+    local src="$1" dest="$2" tmp_dest
+    tmp_dest="${dest}.tmp.$$"
+    /bin/cp "$src" "$tmp_dest"
+    /bin/mv -f "$tmp_dest" "$dest"
+}
+verify_sri_file() {
+    local file_path="$1" expected_sri="$2"
+    node -e '
+        const crypto = require("node:crypto");
+        const fs = require("node:fs");
+        const [filePath, expected] = process.argv.slice(1);
+        const [algo, digest] = expected.split("-", 2);
+        if (!algo || !digest) throw new Error(`Unsupported integrity format: ${expected}`);
+        const actual = crypto.createHash(algo).update(fs.readFileSync(filePath)).digest("base64");
+        if (actual !== digest) {
+            console.error(`Integrity mismatch for ${filePath}: expected ${expected} got ${algo}-${actual}`);
+            process.exit(1);
+        }
+    ' "$file_path" "$expected_sri"
 }
 
 cp -R "$link"/{dist,vendor,node_modules,package.json,package-lock.json} "$resources/link-host/"
 node -e 'console.log(JSON.stringify({appVersion:process.argv[1],appBuild:process.argv[2]}))' "$version" "$build" > "$resources/link-host/build-info.json"
 
-# Ensure native @roamhq/wrtc-darwin-* prebuilds match every bundled architecture.
+# Ensure native @roamhq/wrtc-darwin-* prebuilds match every bundled architecture (with verified cache reuse).
 stage_wrtc_arch() {
-    local mac_arch="$1" npm_arch="$1" pkg_dir url integrity tgz_path
+    local mac_arch="$1" npm_arch="$1" pkg_dir url integrity cache_slug cached_tgz tgz_path
     [[ "$mac_arch" != x86_64 ]] || npm_arch=x64
     pkg_dir="$resources/link-host/node_modules/@roamhq/wrtc-darwin-$npm_arch"
     if [[ ! -f "$pkg_dir/wrtc.node" ]]; then
@@ -168,20 +226,16 @@ stage_wrtc_arch() {
             }
             console.log(`${entry.resolved} ${entry.integrity}`);
         ' "$link/package-lock.json" "$npm_arch")"
+        cache_slug="$(printf '%s' "$integrity" | tr -cd 'A-Za-z0-9' | head -c 32)"
+        cached_tgz="$runtime_cache/wrtc-darwin-${npm_arch}-${cache_slug}.tgz"
         tgz_path="$staging/wrtc-darwin-${npm_arch}.tgz"
-        fetch_file "$url" "$tgz_path"
-        node -e '
-            const crypto = require("node:crypto");
-            const fs = require("node:fs");
-            const [filePath, expected] = process.argv.slice(1);
-            const [algo, digest] = expected.split("-", 2);
-            if (!algo || !digest) throw new Error(`Unsupported integrity format: ${expected}`);
-            const actual = crypto.createHash(algo).update(fs.readFileSync(filePath)).digest("base64");
-            if (actual !== digest) {
-                console.error(`Integrity mismatch for ${filePath}: expected ${expected} got ${algo}-${actual}`);
-                process.exit(1);
-            }
-        ' "$tgz_path" "$integrity"
+        if [[ -f "$cached_tgz" ]] && verify_sri_file "$cached_tgz" "$integrity" 2>/dev/null; then
+            tgz_path="$cached_tgz"
+        else
+            fetch_file "$url" "$tgz_path"
+            verify_sri_file "$tgz_path" "$integrity"
+            cache_store_atomic "$tgz_path" "$cached_tgz"
+        fi
         mkdir -p "$pkg_dir"
         tar -xzf "$tgz_path" -C "$pkg_dir" --strip-components=1 package/
     fi
@@ -192,6 +246,12 @@ for build_arch in "${build_archs[@]}"; do
     stage_wrtc_arch "$build_arch"
 done
 
+# Prune non-runtime test/doc/sourcemap/type files once before signing so both standalone and embedded stay lean.
+link_modules="$resources/link-host/node_modules"
+find "$link_modules" -type d \
+    \( -name test -o -name tests -o -name docs \) -prune -exec /bin/rm -r {} +
+find "$link_modules" -type f \( -name '*.map' -o -name '*.d.ts' \) -delete
+
 if [[ -n "${OPL_BRIDGE_NODE_BINARY:-}" ]]; then
     test -x "$OPL_BRIDGE_NODE_BINARY"
     /usr/bin/codesign --verify --strict "$OPL_BRIDGE_NODE_BINARY"
@@ -199,15 +259,40 @@ if [[ -n "${OPL_BRIDGE_NODE_BINARY:-}" ]]; then
     install -m 755 "$OPL_BRIDGE_NODE_BINARY" "$helpers/node"
 else
     base="https://nodejs.org/dist/v$node_version"
-    fetch_file "$base/SHASUMS256.txt" "$staging/SHASUMS256.txt"
+    cached_shasums="$runtime_cache/node-v${node_version}-SHASUMS256.txt"
+    shasums_file="$staging/SHASUMS256.txt"
+    if [[ -s "$cached_shasums" ]]; then
+        /bin/cp "$cached_shasums" "$shasums_file"
+    else
+        fetch_file "$base/SHASUMS256.txt" "$shasums_file"
+        cache_store_atomic "$shasums_file" "$cached_shasums"
+    fi
     node_inputs=()
     for build_arch in "${build_archs[@]}"; do
         node_arch="$build_arch"
         [[ "$build_arch" != x86_64 ]] || node_arch=x64
         archive="node-v$node_version-darwin-$node_arch.tar.gz"
-        fetch_file "$base/$archive" "$staging/$archive"
-        (cd "$staging" && awk -v name="$archive" '$2 == name' SHASUMS256.txt | shasum -a 256 -c -)
-        tar -xzf "$staging/$archive" -C "$staging" "${archive%.tar.gz}/bin/node"
+        expected_node_sha="$(awk -v name="$archive" '$2 == name { print $1; exit }' "$shasums_file")"
+        if [[ -z "$expected_node_sha" ]]; then
+            fetch_file "$base/SHASUMS256.txt" "$shasums_file"
+            cache_store_atomic "$shasums_file" "$cached_shasums"
+            expected_node_sha="$(awk -v name="$archive" '$2 == name { print $1; exit }' "$shasums_file")"
+        fi
+        test -n "$expected_node_sha"
+        cached_node_archive="$runtime_cache/$archive"
+        node_archive_path="$staging/$archive"
+        if [[ -f "$cached_node_archive" ]] && [[ "$(shasum -a 256 "$cached_node_archive" | awk '{print $1}')" == "$expected_node_sha" ]]; then
+            node_archive_path="$cached_node_archive"
+        else
+            fetch_file "$base/$archive" "$node_archive_path"
+            actual_node_sha="$(shasum -a 256 "$node_archive_path" | awk '{print $1}')"
+            if [[ "$actual_node_sha" != "$expected_node_sha" ]]; then
+                echo "SHA-256 mismatch for $archive: expected $expected_node_sha got $actual_node_sha" >&2
+                exit 1
+            fi
+            cache_store_atomic "$node_archive_path" "$cached_node_archive"
+        fi
+        tar -xzf "$node_archive_path" -C "$staging" "${archive%.tar.gz}/bin/node"
         node_inputs+=("$staging/${archive%.tar.gz}/bin/node")
     done
     if [[ ${#node_inputs[@]} -eq 1 ]]; then
@@ -239,12 +324,18 @@ if [[ "${OPL_BRIDGE_SKIP_CROSSDESK_HOST:-0}" != 1 ]]; then
                 console.log([item.url || "", item.sha256 || "", item.binary || "opl-crossdesk-host"].join(" "));
             ' "$crossdesk_manifest" "$crossdesk_arch_key")"
             if [[ -n "$cd_url" && -n "$cd_sha256" ]]; then
+                cached_cd_archive="$runtime_cache/opl-crossdesk-host-${crossdesk_arch_key}-${cd_sha256:0:16}.tar.gz"
                 cd_archive="$staging/opl-crossdesk-host-$crossdesk_arch_key.tar.gz"
-                fetch_file "$cd_url" "$cd_archive"
-                actual_sha256="$(shasum -a 256 "$cd_archive" | awk '{print $1}')"
-                if [[ "$actual_sha256" != "$cd_sha256" ]]; then
-                    echo "SHA-256 mismatch for $cd_archive: expected $cd_sha256 got $actual_sha256" >&2
-                    exit 1
+                if [[ -f "$cached_cd_archive" ]] && [[ "$(shasum -a 256 "$cached_cd_archive" | awk '{print $1}')" == "$cd_sha256" ]]; then
+                    cd_archive="$cached_cd_archive"
+                else
+                    fetch_file "$cd_url" "$cd_archive"
+                    actual_sha256="$(shasum -a 256 "$cd_archive" | awk '{print $1}')"
+                    if [[ "$actual_sha256" != "$cd_sha256" ]]; then
+                        echo "SHA-256 mismatch for $cd_archive: expected $cd_sha256 got $actual_sha256" >&2
+                        exit 1
+                    fi
+                    cache_store_atomic "$cd_archive" "$cached_cd_archive"
                 fi
                 cd_extract="$staging/crossdesk-host-$crossdesk_arch_key"
                 mkdir -p "$cd_extract"
@@ -307,7 +398,52 @@ sign_app() {
     /usr/bin/codesign --verify --deep --strict --verbose=2 "$bundle"
 }
 
+verify_app_bundle() {
+    local bundle="$1" variant="$2"
+    local check_bin req_arch wrtc_arch
+    test "$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$bundle/Contents/Info.plist")" = "$version"
+    test "$(/usr/bin/plutil -extract CFBundleVersion raw "$bundle/Contents/Info.plist")" = "$build"
+    python3 - "$bundle/Contents/Info.plist" <<'PY'
+import plistlib
+from pathlib import Path
+import sys
+
+info = plistlib.loads(Path(sys.argv[1]).read_bytes())
+assert info.get("CFBundleAllowMixedLocalizations") is True
+assert str(info.get("CFBundleDevelopmentRegion") or "").strip()
+assert str(info.get("NSScreenCaptureUsageDescription") or "").strip()
+locs = info.get("CFBundleLocalizations") or []
+assert {"zh-Hans", "zh_CN", "en"}.issubset(locs), locs
+PY
+    /usr/bin/codesign --verify --deep --strict "$bundle"
+    for check_bin in \
+        "$bundle/Contents/MacOS/OPLFleetBridge" \
+        "$bundle/Contents/Helpers/OPLPulseFuelPlugin" \
+        "$bundle/Contents/Helpers/OPLFleetLinkPlugin" \
+        "$bundle/Contents/Helpers/OPLFleetHostPlugin" \
+        "$bundle/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager" \
+        "$bundle/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync"; do
+        verify_arches "$check_bin" "${build_archs[@]}"
+    done
+    if [[ -f "$bundle/Contents/Helpers/opl-crossdesk-host" ]]; then
+        verify_arches "$bundle/Contents/Helpers/opl-crossdesk-host" "${build_archs[@]}"
+        "$bundle/Contents/Helpers/opl-crossdesk-host" --version | grep -q 'v'
+    fi
+    if [[ "$variant" == "standalone" ]]; then
+        test -x "$bundle/Contents/Helpers/node"
+        verify_arches "$bundle/Contents/Helpers/node" "${build_archs[@]}"
+    else
+        test ! -e "$bundle/Contents/Helpers/node"
+    fi
+    for req_arch in "${build_archs[@]}"; do
+        wrtc_arch="$req_arch"
+        [[ "$req_arch" != x86_64 ]] || wrtc_arch=x64
+        verify_arches "$bundle/Contents/Resources/link-host/node_modules/@roamhq/wrtc-darwin-$wrtc_arch/wrtc.node" "$req_arch"
+    done
+}
+
 sign_app "$app"
+verify_app_bundle "$app" standalone
 
 embedded_dir="$staging/embedded"
 embedded_app="$embedded_dir/OPL Fleet Bridge.app"
@@ -316,28 +452,41 @@ embedded_manifest="OPL-Fleet-Bridge-Embedded.manifest.json"
 mkdir "$embedded_dir"
 /usr/bin/ditto "$app" "$embedded_app"
 unlink "$embedded_app/Contents/Helpers/node"
-embedded_modules="$embedded_app/Contents/Resources/link-host/node_modules"
-find "$embedded_modules" -type d \
-    \( -name test -o -name tests -o -name docs \) -prune -exec /bin/rm -r {} +
-find "$embedded_modules" -type f \( -name '*.map' -o -name '*.d.ts' \) -delete
-sign_app "$embedded_app"
-notarize() {
-    local submission="$1" staple_target="$2"
-    xcrun notarytool submit "$submission" "${notary_args[@]}" --wait --output-format json |
+# Nested frameworks, addons, and helpers inside $embedded_app retain their valid Developer ID signatures;
+# resealing the outer bundle avoids ~18 redundant remote RFC-3161 timestamp round-trips.
+sign "$embedded_app"
+verify_app_bundle "$embedded_app" embedded
+
+# Build and sign the DMG from the immutable signed $app so notarizing the DMG also notarizes $app's exact CDHash.
+stage_dmg="$staging/dmg"
+mkdir "$stage_dmg"
+/usr/bin/ditto "$app" "$stage_dmg/OPL Fleet Bridge.app"
+ln -s /Applications "$stage_dmg/Applications"
+hdiutil create -quiet -format UDZO -volname "OPL Fleet Bridge" -srcfolder "$stage_dmg" "$staging/OPL-Fleet-Bridge.dmg"
+/usr/bin/codesign --force "$codesign_timestamp_arg" ${codesign_keychain_args[@]+"${codesign_keychain_args[@]}"} --sign "$identity" "$staging/OPL-Fleet-Bridge.dmg"
+/usr/bin/codesign --verify --strict "$staging/OPL-Fleet-Bridge.dmg"
+
+submit_notary() {
+    local submission="$1"
+    xcrun notarytool submit "$submission" ${notary_args[@]+"${notary_args[@]}"} --wait --output-format json |
         node -e 'const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
           console.log(JSON.stringify(result));
           if (result.status !== "Accepted") process.exit(1);'
-    xcrun stapler staple "$staple_target"
-    xcrun stapler validate "$staple_target"
 }
-
-if [[ ${#notary_args[@]} -gt 0 ]]; then
-    /usr/bin/ditto -c -k --keepParent "$embedded_app" "$staging/embedded.zip"
-    notarize "$staging/embedded.zip" "$embedded_app"
-    /usr/sbin/spctl -a -vvv --type execute "$embedded_app"
-fi
-tar -cf - -C "$embedded_dir" "OPL Fleet Bridge.app" | zstd -q -T0 -19 -o "$staging/$embedded_archive"
-node --input-type=module - "$staging/$embedded_archive" "$embedded_archive" "$version" "$build" > "$staging/$embedded_manifest" <<'JS'
+staple_with_retry() {
+    local target="$1" attempt
+    for attempt in 1 2 3 4; do
+        if xcrun stapler staple "$target"; then
+            xcrun stapler validate "$target"
+            return 0
+        fi
+        sleep $((attempt * 2))
+    done
+    return 1
+}
+pack_embedded_archive() {
+    tar -cf - -C "$embedded_dir" "OPL Fleet Bridge.app" | zstd -q -T0 -19 -o "$staging/$embedded_archive"
+    node --input-type=module - "$staging/$embedded_archive" "$embedded_archive" "$version" "$build" > "$staging/$embedded_manifest" <<'JS'
 import { createHash } from "node:crypto";
 import { createReadStream, statSync } from "node:fs";
 
@@ -353,29 +502,58 @@ console.log(JSON.stringify({
   size_bytes: statSync(archivePath).size,
 }, null, 2));
 JS
+}
 
-/usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge.zip"
 if [[ ${#notary_args[@]} -gt 0 ]]; then
-    notarize "$staging/bridge.zip" "$app"
-    /usr/sbin/spctl -a -vvv --type execute "$app"
-    python3 -c 'from pathlib import Path; Path(__import__("sys").argv[1]).unlink(missing_ok=True)' "$staging/bridge.zip"
-    /usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge.zip"
+    notary_embedded_log="$staging/notary-embedded.log"
+    notary_dmg_log="$staging/notary-dmg.log"
+
+    (
+        /usr/bin/ditto -c -k --keepParent "$embedded_app" "$staging/embedded.zip"
+        submit_notary "$staging/embedded.zip"
+        staple_with_retry "$embedded_app"
+        /usr/sbin/spctl -a -vvv --type execute "$embedded_app"
+        pack_embedded_archive
+    ) >"$notary_embedded_log" 2>&1 &
+    notary_embedded_pid="$!"
+    bg_pids+=("$notary_embedded_pid")
+
+    (
+        submit_notary "$staging/OPL-Fleet-Bridge.dmg"
+        staple_with_retry "$staging/OPL-Fleet-Bridge.dmg"
+        /usr/sbin/spctl -a -vvv --type open --context context:primary-signature "$staging/OPL-Fleet-Bridge.dmg"
+        # Reuse the notarization ticket published for $app's identical CDHash inside OPL-Fleet-Bridge.dmg,
+        # falling back to an explicit zip submission only if CloudKit ticket propagation misses.
+        if ! staple_with_retry "$app"; then
+            echo "Note: CDHash ticket reuse for standalone app did not propagate in time; falling back to zip submission." >&2
+            /usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge-fallback.zip"
+            submit_notary "$staging/bridge-fallback.zip"
+            staple_with_retry "$app"
+        fi
+        /usr/sbin/spctl -a -vvv --type execute "$app"
+    ) >"$notary_dmg_log" 2>&1 &
+    notary_dmg_pid="$!"
+    bg_pids+=("$notary_dmg_pid")
+
+    notary_failed=0
+    if ! wait "$notary_embedded_pid"; then
+        notary_failed=1
+    fi
+    cat "$notary_embedded_log"
+    if ! wait "$notary_dmg_pid"; then
+        notary_failed=1
+    fi
+    cat "$notary_dmg_log"
+    if [[ "$notary_failed" -ne 0 ]]; then
+        exit 1
+    fi
+else
+    pack_embedded_archive
 fi
 
-stage_dmg="$staging/dmg"
-mkdir "$stage_dmg"
-/usr/bin/ditto "$app" "$stage_dmg/OPL Fleet Bridge.app"
-ln -s /Applications "$stage_dmg/Applications"
-hdiutil create -quiet -format UDZO -volname "OPL Fleet Bridge" -srcfolder "$stage_dmg" "$staging/OPL-Fleet-Bridge.dmg"
-/usr/bin/codesign --force --timestamp ${codesign_keychain_args[@]+"${codesign_keychain_args[@]}"} --sign "$identity" "$staging/OPL-Fleet-Bridge.dmg"
-/usr/bin/codesign --verify --strict "$staging/OPL-Fleet-Bridge.dmg"
-if [[ ${#notary_args[@]} -gt 0 ]]; then
-    notarize "$staging/OPL-Fleet-Bridge.dmg" "$staging/OPL-Fleet-Bridge.dmg"
-    /usr/sbin/spctl -a -vvv --type open --context context:primary-signature "$staging/OPL-Fleet-Bridge.dmg"
-fi
 zip="OPL-Fleet-Bridge-v$version.zip"
-mv "$staging/bridge.zip" "$staging/$zip"
-if "$sparkle_signer" "${sparkle_auth_args[@]}" -p "$staging/$zip" > "$staging/$zip.signature"; then
+/usr/bin/ditto -c -k --keepParent "$app" "$staging/$zip"
+if [[ "$identity" != "-" || -n "$sparkle_key_file" ]] && "$sparkle_signer" "${sparkle_auth_args[@]}" -p "$staging/$zip" > "$staging/$zip.signature"; then
     mv "$staging/$zip.signature" "$staging/zip.signature"
 fi
 
@@ -407,7 +585,13 @@ if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
             exit 1
         fi
     fi
-    bash "$root/scripts/generate-release-notes.sh" "v$version" "$staging/release-notes.md" "$staging/sparkle-release-notes.md" "$staging/release-notes-receipt.json"
+    if [[ -n "$release_notes_pid" ]]; then
+        if ! wait "$release_notes_pid"; then
+            cat "$release_notes_log" >&2 || true
+            exit 1
+        fi
+        cat "$release_notes_log"
+    fi
     feed_dir="$staging/feed"
     mkdir "$feed_dir"
     ln "$staging/OPL-Fleet-Bridge.dmg" "$feed_dir/OPL-Fleet-Bridge.dmg"

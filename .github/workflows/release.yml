@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag or git ref to build (e.g. v1.0.19); empty uses current branch and v<product-version.json>
+        description: Release tag or git ref to build (e.g. v1.2.0); empty uses current branch and v<product-version.json>
         required: false
         type: string
       publish_release:
@@ -114,7 +114,7 @@ jobs:
     name: Build, notarize & verify macOS release
     needs: preflight
     if: ${{ needs.preflight.outputs.run_macos == 'true' }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 45
     environment: release
     steps:
@@ -136,6 +136,25 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: modules/fleet-link/host/package-lock.json
+
+      - name: Cache bundled Node, CrossDesk, and WebRTC prebuilds
+        uses: actions/cache@v4
+        with:
+          path: .cache/opl-bridge-runtime
+          key: opl-bridge-runtime-${{ runner.os }}-node26.13.1-${{ hashFiles('scripts/crossdesk-host-manifest.json', 'modules/fleet-link/host/package-lock.json') }}
+          restore-keys: |
+            opl-bridge-runtime-${{ runner.os }}-node26.13.1-
+
+      - name: Cache SwiftPM packages and universal release build
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: opl-bridge-swift-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-${{ hashFiles('macos/**/*.swift', 'modules/**/*.swift') }}
+          restore-keys: |
+            opl-bridge-swift-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-
+            opl-bridge-swift-release-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Ensure zstd is installed
         shell: bash
@@ -251,48 +270,43 @@ jobs:
           xcrun stapler validate "$dmg"
           /usr/sbin/spctl -a -vvv --type open --context context:primary-signature "$dmg"
 
-          check_dir="$(mktemp -d)"
-          trap 'rm -rf "$check_dir"' EXIT
-          /usr/bin/ditto -x -k "$zip" "$check_dir/standalone"
-          mkdir "$check_dir/embedded"
-          tar -xf "$archive" -C "$check_dir/embedded"
-          for variant in standalone embedded; do
-            app="$check_dir/$variant/OPL Fleet Bridge.app"
-            test "$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
-            test "$(/usr/bin/plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" = "$build"
-            python3 - "$app/Contents/Info.plist" <<'PY'
-          import plistlib
-          from pathlib import Path
+          # build-macos-app.sh already verified Info.plist, codesign --deep, stapler, and universal lipo
+          # in-place on both standalone and embedded bundles prior to archiving; validate the unpacked
+          # standalone bundle plus streaming archive CRCs and standalone/embedded file layouts directly.
+          /usr/bin/codesign --verify --deep --strict "OPL Fleet Bridge.app"
+          xcrun stapler validate "OPL Fleet Bridge.app"
+          /usr/bin/unzip -tq "$zip" >/dev/null
+          python3 - "$zip" "$archive" <<'PY'
+          import subprocess
           import sys
+          import zipfile
 
-          info = plistlib.loads(Path(sys.argv[1]).read_bytes())
-          assert info.get("CFBundleAllowMixedLocalizations") is True
-          assert str(info.get("CFBundleDevelopmentRegion") or "").strip()
-          assert str(info.get("NSScreenCaptureUsageDescription") or "").strip()
-          locs = info.get("CFBundleLocalizations") or []
-          assert {"zh-Hans", "zh_CN", "en"}.issubset(locs), locs
+          zip_path, tar_zst_path = sys.argv[1:]
+          required_common = {
+              "OPL Fleet Bridge.app/Contents/MacOS/OPLFleetBridge",
+              "OPL Fleet Bridge.app/Contents/Helpers/OPLPulseFuelPlugin",
+              "OPL Fleet Bridge.app/Contents/Helpers/OPLFleetLinkPlugin",
+              "OPL Fleet Bridge.app/Contents/Helpers/OPLFleetHostPlugin",
+              "OPL Fleet Bridge.app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager",
+              "OPL Fleet Bridge.app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync",
+              "OPL Fleet Bridge.app/Contents/Helpers/opl-crossdesk-host",
+          }
+          node_entry = "OPL Fleet Bridge.app/Contents/Helpers/node"
+
+          with zipfile.ZipFile(zip_path) as zf:
+              zip_entries = set(zf.namelist())
+          missing_zip = (required_common | {node_entry}) - zip_entries
+          assert not missing_zip, f"Standalone zip missing entries: {sorted(missing_zip)}"
+
+          tar_list = subprocess.check_output(
+              ["bash", "-c", 'zstd -dc "$1" | /usr/bin/tar -tf -', "_", tar_zst_path],
+              text=True,
+          )
+          embedded_entries = {line.strip().lstrip("./") for line in tar_list.splitlines() if line.strip()}
+          missing_embedded = required_common - embedded_entries
+          assert not missing_embedded, f"Embedded archive missing entries: {sorted(missing_embedded)}"
+          assert node_entry not in embedded_entries, "Embedded archive must omit bundled node binary"
           PY
-            /usr/bin/codesign --verify --deep --strict "$app"
-            xcrun stapler validate "$app"
-            "$app/Contents/Helpers/opl-crossdesk-host" --version | grep -q 'v'
-            for universal_bin in \
-              "$app/Contents/MacOS/OPLFleetBridge" \
-              "$app/Contents/Helpers/OPLPulseFuelPlugin" \
-              "$app/Contents/Helpers/OPLFleetLinkPlugin" \
-              "$app/Contents/Helpers/OPLFleetHostPlugin" \
-              "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager" \
-              "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync" \
-              "$app/Contents/Helpers/opl-crossdesk-host"; do
-              /usr/bin/lipo "$universal_bin" -verify_arch arm64
-              /usr/bin/lipo "$universal_bin" -verify_arch x86_64
-            done
-            if [[ "$variant" == "standalone" ]]; then
-              /usr/bin/lipo "$app/Contents/Helpers/node" -verify_arch arm64
-              /usr/bin/lipo "$app/Contents/Helpers/node" -verify_arch x86_64
-            fi
-            /usr/bin/lipo "$app/Contents/Resources/link-host/node_modules/@roamhq/wrtc-darwin-arm64/wrtc.node" -verify_arch arm64
-            /usr/bin/lipo "$app/Contents/Resources/link-host/node_modules/@roamhq/wrtc-darwin-x64/wrtc.node" -verify_arch x86_64
-          done
 
       - name: Upload macOS release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -331,8 +345,38 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check whether Windows Embedded assets already exist on Release
+        id: existing
+        if: ${{ github.event_name == 'release' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          already="false"
+          if assets_json="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets 2>/dev/null)"; then
+            if python3 - "$assets_json" <<'PY'
+          import json, sys
+          names = {a["name"] for a in json.loads(sys.argv[1]).get("assets", [])}
+          expected = {
+              "OPL-Fleet-Bridge-Windows-Embedded.zip",
+              "OPL-Fleet-Bridge-Windows-Embedded.zip.sha256",
+              "OPL-Fleet-Bridge-Windows-Embedded.manifest.json",
+              "OPL-Fleet-Bridge-Windows-Embedded.manifest.json.sha256",
+          }
+          sys.exit(0 if expected.issubset(names) else 1)
+          PY
+            then
+              already="true"
+              echo "Windows Embedded assets already present on $RELEASE_TAG; skipping duplicate rebuild."
+            fi
+          fi
+          echo "already_uploaded=$already" >> "$GITHUB_OUTPUT"
+
       - name: Resolve target ref
         id: target
+        if: ${{ steps.existing.outputs.already_uploaded != 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -340,19 +384,34 @@ jobs:
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.existing.outputs.already_uploaded != 'true' }}
         with:
           ref: ${{ steps.target.outputs.ref }}
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: ${{ steps.existing.outputs.already_uploaded != 'true' }}
         with:
           node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: modules/fleet-link/host/package-lock.json
 
       - uses: actions/setup-dotnet@v4
+        if: ${{ steps.existing.outputs.already_uploaded != 'true' }}
         with:
           dotnet-version: '8.0.x'
 
+      - name: Cache NuGet packages
+        if: ${{ steps.existing.outputs.already_uploaded != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: opl-bridge-nuget-${{ runner.os }}-${{ hashFiles('windows/**/*.csproj') }}
+          restore-keys: |
+            opl-bridge-nuget-${{ runner.os }}-
+
       - name: Build & verify Windows Embedded payload
         id: package
+        if: ${{ steps.existing.outputs.already_uploaded != 'true' }}
         env:
           PREFLIGHT_RELEASE_TAG: ${{ needs.preflight.outputs.release_tag }}
         shell: pwsh
@@ -387,6 +446,7 @@ jobs:
           "release_tag=$releaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload Windows Embedded workflow artifact
+        if: ${{ steps.existing.outputs.already_uploaded != 'true' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: OPL-Fleet-Bridge-Windows-Embedded-${{ steps.package.outputs.release_tag }}
@@ -395,7 +455,7 @@ jobs:
           retention-days: 14
 
       - name: Upload Windows Embedded assets to existing GitHub Release
-        if: ${{ (github.event_name == 'release' && !github.event.release.prerelease) || (needs.preflight.outputs.should_publish == 'true' && needs.preflight.outputs.run_macos != 'true') }}
+        if: ${{ steps.existing.outputs.already_uploaded != 'true' && ((github.event_name == 'release' && !github.event.release.prerelease) || (needs.preflight.outputs.should_publish == 'true' && needs.preflight.outputs.run_macos != 'true')) }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -411,7 +471,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Notify Edge Download Mirror Prewarm
-        if: ${{ success() && ((github.event_name == 'release' && !github.event.release.prerelease) || (needs.preflight.outputs.should_publish == 'true' && needs.preflight.outputs.run_macos != 'true')) }}
+        if: ${{ success() && steps.existing.outputs.already_uploaded != 'true' && ((github.event_name == 'release' && !github.event.release.prerelease) || (needs.preflight.outputs.should_publish == 'true' && needs.preflight.outputs.run_macos != 'true')) }}
         continue-on-error: true
         uses: gaofeng21cn/opl-release/.github/actions/notify-dl-prewarm@v1
         with:
@@ -568,7 +628,7 @@ jobs:
 
   verify:
     if: ${{ github.event_name == 'release' && !github.event.release.prerelease }}
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
