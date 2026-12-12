@@ -1,6 +1,6 @@
 {
   "name": "opl-fleet-host",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
   "license": "Apache-2.0",
   "description": "Local MCP servers, macOS menu bar companion, and host daemon for Gemini for Mac desktop control and multi-CLI agent execution (Codex, Claude Code, Antigravity, and custom CLIs).",

@@ -277,9 +277,9 @@ jobs:
             "$app/Contents/Helpers/opl-crossdesk-host" --version | grep -q 'v'
             for universal_bin in \
               "$app/Contents/MacOS/OPLFleetBridge" \
-              "$app/Contents/Helpers/OPL Pulse Fuel.app/Contents/MacOS/OPLPulseFuelPlugin" \
-              "$app/Contents/Helpers/OPL Fleet Link.app/Contents/MacOS/OPLFleetLinkPlugin" \
-              "$app/Contents/Helpers/OPL Fleet Host.app/Contents/MacOS/OPLFleetHostPlugin" \
+              "$app/Contents/Helpers/OPLPulseFuelPlugin" \
+              "$app/Contents/Helpers/OPLFleetLinkPlugin" \
+              "$app/Contents/Helpers/OPLFleetHostPlugin" \
               "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager" \
               "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync" \
               "$app/Contents/Helpers/opl-crossdesk-host"; do
@@ -645,9 +645,9 @@ jobs:
             xcrun stapler validate "$app"
             for universal_bin in \
               "$app/Contents/MacOS/OPLFleetBridge" \
-              "$app/Contents/Helpers/OPL Pulse Fuel.app/Contents/MacOS/OPLPulseFuelPlugin" \
-              "$app/Contents/Helpers/OPL Fleet Link.app/Contents/MacOS/OPLFleetLinkPlugin" \
-              "$app/Contents/Helpers/OPL Fleet Host.app/Contents/MacOS/OPLFleetHostPlugin" \
+              "$app/Contents/Helpers/OPLPulseFuelPlugin" \
+              "$app/Contents/Helpers/OPLFleetLinkPlugin" \
+              "$app/Contents/Helpers/OPLFleetHostPlugin" \
               "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager" \
               "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync" \
               "$app/Contents/Helpers/opl-crossdesk-host"; do

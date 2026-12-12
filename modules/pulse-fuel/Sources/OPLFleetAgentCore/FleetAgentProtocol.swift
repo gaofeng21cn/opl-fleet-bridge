@@ -10,7 +10,7 @@ public enum OPLFleetAgentProtocol {
   public static let productName = "OPL Fleet Agent"
   public static let gatewayProductName = "OPL Fleet Gateway"
   public static let gatewayShortName = "Fleet Gateway"
-  public static let defaultAgentVersion = "1.1.0"
+  public static let defaultAgentVersion = "1.2.0"
   public static let agentVersion = resolveAgentVersion()
   public static let modes = ["local", "direct", "fleet"]
   public static let capabilities = [
