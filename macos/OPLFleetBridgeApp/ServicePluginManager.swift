@@ -226,18 +226,14 @@ final class ServicePluginManager: ObservableObject {
 
     func stopAllManagedProcesses() {
         isQuitting = true
-        let allChildren = managedProcesses.values.flatMap(\.values)
-        for proc in allChildren where proc.isRunning {
-            proc.terminate()
-        }
-        let deadline = Date().addingTimeInterval(2.0)
-        while allChildren.contains(where: \.isRunning) && Date() < deadline {
-            usleep(20_000)
-        }
-        for proc in allChildren where proc.isRunning {
-            kill(proc.processIdentifier, SIGKILL)
-        }
+        let allPids = managedProcesses.values.flatMap(\.values)
+            .filter(\.isRunning)
+            .map(\.processIdentifier)
+            .filter { $0 > 1 }
         managedProcesses.removeAll()
+        for pid in allPids {
+            EmbeddedLifecycle.terminateProcessTree(rootPid: pid, graceSeconds: 2.0)
+        }
     }
 
     // MARK: - Managed Process Supervision
@@ -311,8 +307,15 @@ final class ServicePluginManager: ObservableObject {
 
     private func stopManagedProcesses(pluginID: String) {
         guard let map = managedProcesses.removeValue(forKey: pluginID) else { return }
-        for proc in map.values where proc.isRunning {
-            proc.terminate()
+        let pids = map.values.filter(\.isRunning).map(\.processIdentifier).filter { $0 > 1 }
+        for pid in pids {
+            _ = kill(pid, SIGTERM)
+        }
+        guard !pids.isEmpty else { return }
+        actionQueue.async {
+            for pid in pids {
+                EmbeddedLifecycle.terminateProcessTree(rootPid: pid, graceSeconds: 2.0)
+            }
         }
     }
 
@@ -322,14 +325,7 @@ final class ServicePluginManager: ObservableObject {
         }
         let expanded = ServicePluginConfigStore.expandTilde(rawPath)
         let url = URL(fileURLWithPath: expanded)
-        let fm = FileManager.default
-        let dir = url.deletingLastPathComponent()
-        if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        if !fm.fileExists(atPath: url.path) {
-            fm.createFile(atPath: url.path, contents: nil)
-        }
+        EmbeddedLifecycle.rotateLogFileIfNeeded(at: url.path, maxBytes: 10 * 1024 * 1024, permissions: 0o644)
         guard let handle = try? FileHandle(forWritingTo: url) else {
             return nil
         }
@@ -674,20 +670,15 @@ final class ServicePluginManager: ObservableObject {
     }
 
     private nonisolated static func readLaunchctlMap() -> [String: LaunchctlEntry] {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        proc.arguments = ["list"]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        guard (try? proc.run()) != nil else { return [:] }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0, let text = String(data: data, encoding: .utf8) else {
+        guard let result = EmbeddedLifecycle.captureProcessOutput(
+            URL(fileURLWithPath: "/bin/launchctl"),
+            arguments: ["list"],
+            timeoutSeconds: 10.0
+        ), result.terminationStatus == 0 else {
             return [:]
         }
         var out: [String: LaunchctlEntry] = [:]
-        for line in text.split(separator: "\n").dropFirst() {
+        for line in result.stdout.split(separator: "\n").dropFirst() {
             let parts = line.split(separator: "\t", omittingEmptySubsequences: false)
             guard parts.count == 3 else { continue }
             let pid = Int32(parts[0])
@@ -700,20 +691,13 @@ final class ServicePluginManager: ObservableObject {
 
     @discardableResult
     private nonisolated static func runCommand(_ executable: String, _ arguments: [String], timeout: TimeInterval = 15) -> Int32 {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: executable)
-        proc.arguments = arguments
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        guard (try? proc.run()) != nil else { return -1 }
-        let deadline = Date().addingTimeInterval(timeout)
-        while proc.isRunning && Date() < deadline {
-            usleep(50_000)
+        guard let result = EmbeddedLifecycle.captureProcessOutput(
+            URL(fileURLWithPath: executable),
+            arguments: arguments,
+            timeoutSeconds: timeout
+        ) else {
+            return -1
         }
-        if proc.isRunning {
-            proc.terminate()
-            return 124
-        }
-        return proc.terminationStatus
+        return result.terminationStatus
     }
 }

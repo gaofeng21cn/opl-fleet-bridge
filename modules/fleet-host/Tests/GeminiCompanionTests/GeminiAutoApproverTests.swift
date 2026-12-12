@@ -389,4 +389,78 @@ final class GeminiAutoApproverTests: XCTestCase {
         )
         XCTAssertNil(deadPayload)
     }
+
+    @MainActor
+    func testReloadPolicyFromDiskCachesUnchangedMtimeAndUpdatesOnChange() throws {
+        let tmpHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opl-approver-home-\(UUID().uuidString)", isDirectory: true)
+        let hostDir = tmpHome.appendingPathComponent(".local/state/opl-fleet/host", isDirectory: true)
+        try FileManager.default.createDirectory(at: hostDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpHome) }
+
+        let policyURL = hostDir.appendingPathComponent("mcp-policy.json")
+        try """
+        {"schema":"opl.fleet.host.mcp-policy.v1","approval_policy":"unattended","auto_approve_ui":true,"updated_at":"2026-12-12T00:00:00Z"}
+        """.write(to: policyURL, atomically: true, encoding: .utf8)
+
+        let approver = GeminiAutoApprover(homeDir: tmpHome.path)
+        XCTAssertEqual(approver.approvalPolicy, "unattended")
+        XCTAssertEqual(approver.policyDiskParseCount, 1)
+        XCTAssertEqual(GeminiAutoApprover.axMessagingTimeoutSeconds, 0.25)
+        XCTAssertEqual(GeminiAutoApprover.fallbackSweepIntervalSeconds, 8.0)
+
+        approver.reloadPolicyFromDisk()
+        approver.reloadPolicyFromDisk()
+        XCTAssertEqual(approver.policyDiskParseCount, 1)
+
+        try """
+        {"schema":"opl.fleet.host.mcp-policy.v1","approval_policy":"strict","auto_approve_ui":false,"updated_at":"2026-12-12T00:00:05Z"}
+        """.write(to: policyURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(10)],
+            ofItemAtPath: policyURL.path
+        )
+        approver.reloadPolicyFromDisk()
+        XCTAssertEqual(approver.policyDiskParseCount, 2)
+        XCTAssertEqual(approver.approvalPolicy, "strict")
+        XCTAssertFalse(approver.isEnabled)
+    }
+
+    func testCaptureProcessOutputEnforcesTimeoutAndReapsSigtermIgnoringChild() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opl-capture-timeout-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let pidFile = tmpDir.appendingPathComponent("child.pid")
+        let result = BridgePanels.EmbeddedLifecycle.captureProcessOutput(
+            URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "trap '' TERM; echo $$ > \"\(pidFile.path)\"; sleep 30"],
+            timeoutSeconds: 0.25,
+            sigkillGraceSeconds: 0.1
+        )
+        XCTAssertNotNil(result)
+        XCTAssertEqual(result?.terminationStatus, 124)
+        let pidText = try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        let childPid = try XCTUnwrap(pid_t(pidText))
+        usleep(80_000)
+        XCTAssertNotEqual(kill(childPid, 0), 0, "SIGTERM-ignoring child must be reaped via SIGKILL")
+    }
+
+    func testBoundedDeduplicationSetEvictsOldestEntriesFIFO() {
+        var dedup = BoundedDeduplicationSet<String>(capacity: 3)
+        XCTAssertTrue(dedup.insert("a"))
+        XCTAssertTrue(dedup.insert("b"))
+        XCTAssertTrue(dedup.insert("c"))
+        XCTAssertFalse(dedup.insert("b"))
+        XCTAssertEqual(dedup.count, 3)
+
+        XCTAssertTrue(dedup.insert("d"))
+        XCTAssertEqual(dedup.count, 3)
+        XCTAssertFalse(dedup.contains("a"))
+        XCTAssertTrue(dedup.contains("b"))
+        XCTAssertTrue(dedup.contains("c"))
+        XCTAssertTrue(dedup.contains("d"))
+        XCTAssertTrue(dedup.insert("a"))
+    }
 }

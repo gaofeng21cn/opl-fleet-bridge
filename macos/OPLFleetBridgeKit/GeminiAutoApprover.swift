@@ -393,9 +393,30 @@ private struct PersistedMcpPolicyFile: Codable, Sendable {
     var updated_at: String
 }
 
+private final class AXScanInFlightGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inFlight = false
+
+    func tryAcquire() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !inFlight else { return false }
+        inFlight = true
+        return true
+    }
+
+    func release() {
+        lock.lock()
+        inFlight = false
+        lock.unlock()
+    }
+}
+
 @MainActor
 public final class GeminiAutoApprover {
     nonisolated public static let geminiBundleId = "com.google.GeminiMacOS"
+    nonisolated public static let axMessagingTimeoutSeconds: Float = 0.25
+    nonisolated public static let fallbackSweepIntervalSeconds: TimeInterval = 8.0
     nonisolated public static let retiredHelperBundleIds = [
         "io.github.gaofeng21cn.opl-fleet-bridge.host",
         "io.github.gaofeng21cn.opl-fleet-bridge.fleet-link",
@@ -408,6 +429,7 @@ public final class GeminiAutoApprover {
     public private(set) var accessibilityTrusted: Bool
     public private(set) var approvedCount: Int = 0
     public private(set) var lastApprovedSummary: String? = nil
+    public private(set) var policyDiskParseCount: Int = 0
 
     public var onStateChange: (() -> Void)?
 
@@ -421,7 +443,13 @@ public final class GeminiAutoApprover {
     private var cleanedRetiredHelperTcc = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private let policyFilePath: String
+    private var lastPolicyMtime: Date? = nil
     private var publishedState: FleetAutoApproverState?
+    private let axScanQueue = DispatchQueue(
+        label: "io.github.gaofeng21cn.opl-fleet-bridge.ax-scanner",
+        qos: .utility
+    )
+    private let scanGuard = AXScanInFlightGuard()
 
     nonisolated public static let accessibilitySettingsURL =
         URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
@@ -439,7 +467,11 @@ public final class GeminiAutoApprover {
 
     public init(homeDir: String = NSHomeDirectory()) {
         self.policyFilePath = "\(homeDir)/.local/state/opl-fleet/host/mcp-policy.json"
+        self.lastPolicyMtime = Self.fileModificationDate(at: self.policyFilePath)
         let persisted = Self.readPolicyFile(at: self.policyFilePath)
+        if persisted != nil {
+            self.policyDiskParseCount = 1
+        }
         if let fileFlag = persisted?.auto_approve_ui {
             self.isEnabled = fileFlag
         } else if UserDefaults.standard.object(forKey: Self.defaultsEnabledKey) != nil {
@@ -462,7 +494,10 @@ public final class GeminiAutoApprover {
             requestAccessibilityPermissionIfNeeded(interactive: false)
         }
         if sweepTimer == nil {
-            sweepTimer = Timer.scheduledTimer(withTimeInterval: 1.25, repeats: true) { [weak self] _ in
+            sweepTimer = Timer.scheduledTimer(
+                withTimeInterval: Self.fallbackSweepIntervalSeconds,
+                repeats: true
+            ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.reloadPolicyFromDisk()
                     self?.refreshTrustStatus()
@@ -509,13 +544,11 @@ public final class GeminiAutoApprover {
 
     nonisolated private static func resetAccessibilityEntry(bundleId: String) {
         guard !bundleId.isEmpty else { return }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-        proc.arguments = ["reset", "Accessibility", bundleId]
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try? proc.run()
-        proc.waitUntilExit()
+        _ = EmbeddedLifecycle.captureProcessOutput(
+            URL(fileURLWithPath: "/usr/bin/tccutil"),
+            arguments: ["reset", "Accessibility", bundleId],
+            timeoutSeconds: 10.0
+        )
     }
 
     nonisolated private static func resetUngrantedAccessibilityEntry(bundleId: String) {
@@ -607,9 +640,15 @@ public final class GeminiAutoApprover {
         onStateChange?()
     }
 
-    public func reloadPolicyFromDisk() {
+    public func reloadPolicyFromDisk(force: Bool = false) {
         defer { publishState() }
-        guard let loaded = Self.readPolicyFile(at: policyFilePath) else { return }
+        let currentMtime = Self.fileModificationDate(at: policyFilePath)
+        if !force && currentMtime == lastPolicyMtime {
+            return
+        }
+        lastPolicyMtime = currentMtime
+        guard currentMtime != nil, let loaded = Self.readPolicyFile(at: policyFilePath) else { return }
+        policyDiskParseCount += 1
         var changed = false
         if let autoUi = loaded.auto_approve_ui, autoUi != isEnabled {
             isEnabled = autoUi
@@ -662,7 +701,15 @@ public final class GeminiAutoApprover {
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         let tmpPath = "\(policyFilePath).tmp.\(UUID().uuidString)"
         guard fm.createFile(atPath: tmpPath, contents: data, attributes: [.posixPermissions: 0o600]) else { return }
-        if rename(tmpPath, policyFilePath) != 0 { try? fm.removeItem(atPath: tmpPath) }
+        if rename(tmpPath, policyFilePath) != 0 {
+            try? fm.removeItem(atPath: tmpPath)
+        } else {
+            lastPolicyMtime = Self.fileModificationDate(at: policyFilePath)
+        }
+    }
+
+    nonisolated private static func fileModificationDate(at path: String) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
     }
 
     nonisolated private static func readPolicyFile(at path: String) -> PersistedMcpPolicyFile? {
@@ -734,6 +781,7 @@ public final class GeminiAutoApprover {
         }
 
         let appElement = AXUIElementCreateApplication(pid)
+        _ = AXUIElementSetMessagingTimeout(appElement, Self.axMessagingTimeoutSeconds)
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let notifications: [CFString] = [
             kAXCreatedNotification as CFString,
@@ -782,17 +830,51 @@ public final class GeminiAutoApprover {
 
         let now = Date()
         recentSignatures = recentSignatures.filter { now.timeIntervalSince($0.value) < 15.0 }
+        guard scanGuard.tryAcquire() else { return }
 
+        let evaluatorCopy = evaluator
+        let signaturesSnapshot = recentSignatures
+        let guardRef = scanGuard
+
+        axScanQueue.async { [weak self] in
+            defer { guardRef.release() }
+            guard let hit = Self.performBackgroundAXScan(
+                pid: pid,
+                evaluator: evaluatorCopy,
+                now: now,
+                recentSignatures: signaturesSnapshot
+            ) else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.isEnabled else { return }
+                self.recentSignatures[hit.signature] = now
+                self.approvedCount += 1
+                self.lastApprovedSummary = "\(hit.buttonTitle)（\(hit.matchedRule)）"
+                self.publishState()
+                self.onStateChange?()
+            }
+        }
+    }
+
+    nonisolated private static func performBackgroundAXScan(
+        pid: pid_t,
+        evaluator: ApprovalCardEvaluator,
+        now: Date,
+        recentSignatures: [String: Date]
+    ) -> (buttonTitle: String, matchedRule: String, signature: String)? {
         let appElement = AXUIElementCreateApplication(pid)
-        guard let windows = Self.copyAXElements(appElement, attribute: kAXWindowsAttribute as CFString),
+        _ = AXUIElementSetMessagingTimeout(appElement, axMessagingTimeoutSeconds)
+        guard let windows = copyAXElements(appElement, attribute: kAXWindowsAttribute as CFString),
               !windows.isEmpty else {
-            return
+            return nil
         }
 
         for window in windows {
+            _ = AXUIElementSetMessagingTimeout(window, axMessagingTimeoutSeconds)
             var buttonRefs: [AXUIElement] = []
             var remainingBudget = 650
-            guard let snapshot = Self.snapshotAXTree(
+            guard let snapshot = snapshotAXTree(
                 element: window,
                 depth: 0,
                 maxDepth: 14,
@@ -811,20 +893,17 @@ public final class GeminiAutoApprover {
                buttonRefIndex >= 0,
                buttonRefIndex < buttonRefs.count {
                 let targetButton = buttonRefs[buttonRefIndex]
+                _ = AXUIElementSetMessagingTimeout(targetButton, axMessagingTimeoutSeconds)
                 let err = AXUIElementPerformAction(targetButton, kAXPressAction as CFString)
                 if err == .success {
-                    recentSignatures[signature] = now
-                    approvedCount += 1
-                    lastApprovedSummary = "\(buttonTitle)（\(matchedRule)）"
-                    publishState()
-                    onStateChange?()
-                    return
+                    return (buttonTitle, matchedRule, signature)
                 }
             }
         }
+        return nil
     }
 
-    private static func copyAXString(_ element: AXUIElement, attribute: CFString) -> String? {
+    nonisolated private static func copyAXString(_ element: AXUIElement, attribute: CFString) -> String? {
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute, &raw) == .success,
               let value = raw else {
@@ -836,7 +915,7 @@ public final class GeminiAutoApprover {
         return nil
     }
 
-    private static func copyAXElements(_ element: AXUIElement, attribute: CFString) -> [AXUIElement]? {
+    nonisolated private static func copyAXElements(_ element: AXUIElement, attribute: CFString) -> [AXUIElement]? {
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute, &raw) == .success,
               let arr = raw as? [AXUIElement] else {
@@ -845,7 +924,7 @@ public final class GeminiAutoApprover {
         return arr
     }
 
-    private static func copyAXActions(_ element: AXUIElement) -> [String] {
+    nonisolated private static func copyAXActions(_ element: AXUIElement) -> [String] {
         var rawNames: CFArray?
         guard AXUIElementCopyActionNames(element, &rawNames) == .success,
               let names = rawNames as? [String] else {
@@ -854,7 +933,7 @@ public final class GeminiAutoApprover {
         return names
     }
 
-    private static func snapshotAXTree(
+    nonisolated private static func snapshotAXTree(
         element: AXUIElement,
         depth: Int,
         maxDepth: Int,

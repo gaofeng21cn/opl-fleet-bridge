@@ -203,6 +203,45 @@ final class ServicePluginTests: XCTestCase {
         XCTAssertEqual(manifests.first(where: { $0.id == "shared" })?.title, "From Primary")
         XCTAssertEqual(store.preferredPluginsDirectoryURL().standardizedFileURL.path, primaryDir.standardizedFileURL.path)
     }
+
+    func testRotateLogFileAndTerminateProcessTreeReapsGrandchild() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opl-plugin-tree-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let logFile = tmpDir.appendingPathComponent("worker.log")
+        try Data(repeating: 0x41, count: 2048).write(to: logFile)
+        EmbeddedLifecycle.rotateLogFileIfNeeded(at: logFile.path, maxBytes: 1024, permissions: 0o644)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: "\(logFile.path).1"))
+        let freshSize = (try FileManager.default.attributesOfItem(atPath: logFile.path)[.size] as? UInt64) ?? 999
+        XCTAssertEqual(freshSize, 0)
+
+        let grandPidFile = tmpDir.appendingPathComponent("grandchild.pid")
+        let parent = Process()
+        parent.executableURL = URL(fileURLWithPath: "/bin/sh")
+        parent.arguments = [
+            "-c",
+            "trap '' TERM; (/bin/sh -c 'trap \"\" TERM; echo $$ > \"\(grandPidFile.path)\"; sleep 30') & wait",
+        ]
+        parent.standardOutput = FileHandle.nullDevice
+        parent.standardError = FileHandle.nullDevice
+        try parent.run()
+
+        let waitDeadline = Date().addingTimeInterval(2.0)
+        while !FileManager.default.fileExists(atPath: grandPidFile.path) && Date() < waitDeadline {
+            usleep(20_000)
+        }
+        let grandPidText = try String(contentsOf: grandPidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let grandPid = try XCTUnwrap(pid_t(grandPidText))
+        XCTAssertEqual(kill(grandPid, 0), 0)
+
+        EmbeddedLifecycle.terminateProcessTree(rootPid: parent.processIdentifier, graceSeconds: 0.15)
+        parent.waitUntilExit()
+        usleep(80_000)
+        XCTAssertNotEqual(kill(grandPid, 0), 0, "Grandchild process must be reaped by terminateProcessTree")
+    }
 }
 
 private extension JSONDecoder {

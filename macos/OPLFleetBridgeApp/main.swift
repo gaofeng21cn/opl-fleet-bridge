@@ -41,6 +41,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     private var helperErrors: [FleetBridgePluginID: String] = [:]
     private var pendingLegacyExit: Set<pid_t> = []
     private var checkedLegacyLinkService = false
+    private var retiringLegacyLinkService = false
     private var gatewayWindow: Process?
     private var identityWrite: Process?
     private var isQuitting = false
@@ -49,7 +50,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     private var stoppingHelpers: [FleetBridgePluginID: pid_t] = [:]
     private var observedFdaGranted: Bool?
     private var initialNotificationSeedDone = false
-    private var seenNotificationIds: Set<String> = []
+    private var seenNotificationIds = BoundedDeduplicationSet<String>(capacity: 256)
+    private var lastHeartbeatPublishedAt: Date = .distantPast
+    private var lastHostSettingsProbedAt: Date = .distantPast
+    private var lastNotificationFileMtime: Date? = nil
     private var retiredDormantLegacyBundles = false
     private let stateDir = ProcessInfo.processInfo.environment["OPL_BRIDGE_STATE_DIR"] ?? "/tmp/opl-gemini-companion"
     private let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
@@ -206,8 +210,12 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    private func retireLegacyLinkService() -> Bool {
-        guard Bundle.main.bundleURL.path == "/Applications/OPL Fleet Bridge.app" else { return true }
+    private func retireLegacyLinkServiceAsyncIfNeeded() {
+        guard Bundle.main.bundleURL.path == "/Applications/OPL Fleet Bridge.app" else {
+            checkedLegacyLinkService = true
+            return
+        }
+        guard !checkedLegacyLinkService, !retiringLegacyLinkService else { return }
         let label = "com.onepersonlab.link-host"
         let plist = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/\(label).plist")
@@ -215,22 +223,45 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
               let config = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
               let args = config["ProgramArguments"] as? [String],
               args.prefix(2).contains(where: { $0.hasPrefix("/Applications/OPL Fleet Link.app/Contents/") })
-        else { return true }
-        let process = makeProcess(URL(fileURLWithPath: "/bin/launchctl"), ["bootout", "gui/\(getuid())", plist.path], embedded: false)
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            let backup = plist.deletingPathExtension().appendingPathExtension("plist.opl-fleet-bridge-disabled")
-            if !FileManager.default.fileExists(atPath: backup.path) {
-                try FileManager.default.moveItem(at: plist, to: backup)
+        else {
+            checkedLegacyLinkService = true
+            return
+        }
+        retiringLegacyLinkService = true
+        let uid = getuid()
+        let env = makeProcess(URL(fileURLWithPath: "/bin/launchctl"), [], embedded: false).environment
+        Task.detached(priority: .utility) { [weak self] in
+            let result = EmbeddedLifecycle.captureProcessOutput(
+                URL(fileURLWithPath: "/bin/launchctl"),
+                arguments: ["bootout", "gui/\(uid)", plist.path],
+                environment: env,
+                timeoutSeconds: 10.0
+            )
+            var moveError: Error?
+            if result != nil {
+                let backup = plist.deletingPathExtension().appendingPathExtension("plist.opl-fleet-bridge-disabled")
+                if !FileManager.default.fileExists(atPath: backup.path) {
+                    do {
+                        try FileManager.default.moveItem(at: plist, to: backup)
+                    } catch {
+                        moveError = error
+                    }
+                }
             }
-            return true
-        } catch {
-            helperErrors[.fleetLink] = "旧版远控服务切换失败 · \(error.localizedDescription)"
-            retryAfter[.fleetLink] = Date().addingTimeInterval(10)
-            return false
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.retiringLegacyLinkService = false
+                if let moveError {
+                    self.helperErrors[.fleetLink] = "旧版远控服务切换失败 · \(moveError.localizedDescription)"
+                    self.retryAfter[.fleetLink] = Date().addingTimeInterval(10)
+                } else if result == nil {
+                    self.helperErrors[.fleetLink] = "旧版远控服务切换超时或失败"
+                    self.retryAfter[.fleetLink] = Date().addingTimeInterval(10)
+                } else {
+                    self.checkedLegacyLinkService = true
+                    self.reconcile(self.bus.readPreferences())
+                }
+            }
         }
     }
 
@@ -287,9 +318,12 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    private func publishHeartbeat() {
+    private func publishHeartbeat(force: Bool = false) {
+        let now = Date()
+        guard force || now.timeIntervalSince(lastHeartbeatPublishedAt) >= 5.0 else { return }
         do {
             try bus.publishSlot(FleetBridgeSlotEnvelope(slotId: .bridge, appName: "OPL Fleet Bridge"))
+            lastHeartbeatPublishedAt = now
         } catch {
             NSLog("Fleet Bridge slot: %@", error.localizedDescription)
         }
@@ -304,7 +338,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             autoApprover.refreshTrustStatus()
             syncAutoApproverPublishedState()
         }
-        refreshHostSettings()
+        let now = Date()
+        if now.timeIntervalSince(lastHostSettingsProbedAt) >= 5.0 {
+            refreshHostSettings()
+        }
         reconcile(prefs)
         servicePlugins.probeIfDue { [weak self] in
             guard let self else { return }
@@ -526,7 +563,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             }
             if helpers[plugin] == nil, (retryAfter[plugin] ?? .distantPast) <= Date() {
                 if plugin == .fleetLink && !checkedLegacyLinkService {
-                    checkedLegacyLinkService = retireLegacyLinkService()
+                    retireLegacyLinkServiceAsyncIfNeeded()
                 }
                 if plugin != .fleetLink || checkedLegacyLinkService { start(plugin) }
             }
@@ -929,6 +966,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     fileprivate func refreshHostSettings() {
+        lastHostSettingsProbedAt = Date()
         let policy = readMcpPolicy()
         let url = hostSettings.appendingPathComponent("auto-approver-state.json")
         let summary = (try? Data(contentsOf: url)).flatMap {
@@ -982,15 +1020,20 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             let notifications: [NotificationEntry]?
         }
         let url = URL(fileURLWithPath: stateDir).appendingPathComponent("fleet-bridge-host.json")
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        if initialNotificationSeedDone, mtime == lastNotificationFileMtime {
+            return
+        }
+        lastNotificationFileMtime = mtime
         guard let data = try? Data(contentsOf: url),
               let parsed = try? JSONDecoder().decode(HostNotificationFile.self, from: data) else { return }
         let items = parsed.notifications ?? []
         if !initialNotificationSeedDone {
             initialNotificationSeedDone = true
-            for item in items { seenNotificationIds.insert(item.id) }
+            for item in items { _ = seenNotificationIds.insert(item.id) }
             return
         }
-        for item in items.reversed() where seenNotificationIds.insert(item.id).inserted {
+        for item in items.reversed() where seenNotificationIds.insert(item.id) {
             let cat = FleetNotificationCategory(rawValue: item.category) ?? .dispatchFinished
             FleetBridgeNotificationRouter.shared.post(
                 dedupKey: item.id,

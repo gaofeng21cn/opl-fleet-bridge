@@ -300,7 +300,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
     private var lastStartError: String?
     private var latestSnapshot: StatusSnapshot = .empty
     private var initialNotificationSeedDone = false
-    private var seenNotificationIds: Set<String> = []
+    private var seenNotificationIds = BoundedDeduplicationSet<String>(capacity: 256)
 
     private let updater: AppUpdater
     private let stateDir: String
@@ -567,14 +567,14 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         isDrainingGateway = true
         Task { [weak self] in
             let drainedOk = await Task.detached(priority: .userInitiated) {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: binPath)
-                proc.arguments = ["--drain-bridge-once"]
-                proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = FileHandle.nullDevice
-                let didLaunch = (try? proc.run()) != nil
-                if didLaunch { proc.waitUntilExit() }
-                return didLaunch && proc.terminationStatus == 0
+                guard let result = EmbeddedLifecycle.captureProcessOutput(
+                    URL(fileURLWithPath: binPath),
+                    arguments: ["--drain-bridge-once"],
+                    timeoutSeconds: 15.0
+                ) else {
+                    return false
+                }
+                return result.terminationStatus == 0
             }.value
             guard let self else { return }
             self.isDrainingGateway = false
@@ -688,26 +688,29 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         Task { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
                 guard let node = Self.resolveNodeBinary() else { return "未找到兼容的 Node.js" }
-                let process = Process()
-                let output = Pipe()
-                process.executableURL = URL(fileURLWithPath: node.path)
-                process.arguments = node.tsFlags + ["\(runtimeDir)/bin/mcp-setup.ts", "--policy", policy, "--json"]
-                process.currentDirectoryURL = URL(fileURLWithPath: runtimeDir)
                 var environment = ProcessInfo.processInfo.environment
                 environment["HOME"] = configHome
                 environment["OPL_USER_HOME"] = configHome
                 environment["OPL_BRIDGE_STATE_DIR"] = stateDir
                 environment["OPL_COMPANION_RUNTIME_DIR"] = runtimeDir
-                process.environment = environment
-                process.standardOutput = output
+                guard let outcome = EmbeddedLifecycle.captureProcessOutput(
+                    URL(fileURLWithPath: node.path),
+                    arguments: node.tsFlags + ["\(runtimeDir)/bin/mcp-setup.ts", "--policy", policy, "--json"],
+                    environment: environment,
+                    currentDirectoryURL: URL(fileURLWithPath: runtimeDir),
+                    timeoutSeconds: 30.0
+                ) else {
+                    return "MCP 自动配置失败：无法启动配置子进程"
+                }
+                if outcome.terminationStatus == 124 {
+                    return "MCP 自动配置超时（超过 30 秒）"
+                }
                 do {
-                    try process.run()
-                    let data = output.fileHandleForReading.readDataToEndOfFile()
-                    process.waitUntilExit()
-                    guard process.terminationStatus == 0,
+                    let data = Data(outcome.stdout.utf8)
+                    guard outcome.terminationStatus == 0,
                           let summary = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                           let clients = summary["clients"] as? [[String: Any]] else {
-                        return "MCP 自动配置失败（退出码 \(process.terminationStatus)）"
+                        return "MCP 自动配置失败（退出码 \(outcome.terminationStatus)）"
                     }
                     let failed = clients.filter { ($0["status"] as? String) == "error" }
                         .compactMap { $0["client"] as? String }
@@ -909,13 +912,11 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
 
     nonisolated private static func bootoutLegacyLaunchAgentSync(launchAgentLabel: String) {
         let uid = getuid()
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        task.arguments = ["bootout", "gui/\(uid)/\(launchAgentLabel)"]
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
-        try? task.run()
-        task.waitUntilExit()
+        _ = EmbeddedLifecycle.captureProcessOutput(
+            URL(fileURLWithPath: "/bin/launchctl"),
+            arguments: ["bootout", "gui/\(uid)/\(launchAgentLabel)"],
+            timeoutSeconds: 10.0
+        )
     }
 
     private func ensureHostedDaemonRunning() {
@@ -1336,12 +1337,11 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         if !initialNotificationSeedDone {
             initialNotificationSeedDone = true
             for n in items {
-                seenNotificationIds.insert(n.id)
+                _ = seenNotificationIds.insert(n.id)
             }
             return
         }
-        for n in items.reversed() where !seenNotificationIds.contains(n.id) {
-            seenNotificationIds.insert(n.id)
+        for n in items.reversed() where seenNotificationIds.insert(n.id) {
             let cat = FleetNotificationCategory(rawValue: n.category) ?? .dispatchFinished
             FleetBridgeNotificationRouter.shared.post(
                 dedupKey: n.id,
@@ -1616,24 +1616,22 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
                 try? await Task.sleep(nanoseconds: UInt64(delta * 1_000_000_000))
                 await Task.detached(priority: .utility) {
                     guard let nodeResolved = Self.resolveNodeBinary() else { return }
-                    let proc = Process()
-                    proc.executableURL = URL(fileURLWithPath: nodeResolved.path)
-                    proc.arguments = nodeResolved.tsFlags + [
-                        "--input-type=module",
-                        "-e",
-                        "import { probeFleetNodesForBridge } from './src/remote-compute.ts'; await probeFleetNodesForBridge(process.env.OPL_BRIDGE_STATE_DIR);",
-                    ]
-                    proc.currentDirectoryURL = URL(fileURLWithPath: runtimeDir)
                     var env = ProcessInfo.processInfo.environment
                     env["HOME"] = home
                     env["OPL_USER_HOME"] = home
                     env["OPL_BRIDGE_STATE_DIR"] = stateDir
                     env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
-                    proc.environment = env
-                    proc.standardOutput = FileHandle.nullDevice
-                    proc.standardError = FileHandle.nullDevice
-                    try? proc.run()
-                    proc.waitUntilExit()
+                    _ = EmbeddedLifecycle.captureProcessOutput(
+                        URL(fileURLWithPath: nodeResolved.path),
+                        arguments: nodeResolved.tsFlags + [
+                            "--input-type=module",
+                            "-e",
+                            "import { probeFleetNodesForBridge } from './src/remote-compute.ts'; await probeFleetNodesForBridge(process.env.OPL_BRIDGE_STATE_DIR);",
+                        ],
+                        environment: env,
+                        currentDirectoryURL: URL(fileURLWithPath: runtimeDir),
+                        timeoutSeconds: 15.0
+                    )
                 }.value
                 self?.refreshStatusAsync(checkFdaPrompt: false)
             }
