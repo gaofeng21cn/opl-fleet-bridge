@@ -30,9 +30,9 @@ macOS 由舰桥持有唯一菜单栏图标，显示 `product-version.json` 中�
 
 ## 内置插件
 
-macOS 的 Stats 风格插件管理中心可按需开关插件、查看运行健康状态和权限指引。弹窗按启用能力显示标签页，只有一页时收起标签栏。关闭插件后，由舰桥停止它管理的对应辅助进程。Windows 和 Linux 使用共用的模块监督程序，并在 JSON 配置中使用相同的插件 ID。[Windows 配置示例](windows/modules.json) · [模块监督程序](scripts/supervise-modules.mjs)
+macOS 的 Stats 风格插件管理中心可按需开关插件、查看运行健康状态和权限指引。内置辅助组件采用扁平可执行程序与单一主应用签名身份（`OPL Fleet Bridge.app`），系统隐私设置中的「完全磁盘访问」「辅助功能」与可选远程桌面「屏幕录制」均收敛在同一个应用条目下，弹窗顶部提供可折叠的首装权限与免弹窗就绪引导卡。弹窗按启用能力显示标签页，只有一页时收起标签栏。关闭插件后，由舰桥停止它管理的对应辅助进程。Windows 和 Linux 使用共用的模块监督程序，并在 JSON 配置中使用相同的插件 ID。[Windows 配置示例](windows/modules.json) · [模块监督程序](scripts/supervise-modules.mjs)
 
-首次启动且尚无保存设置时，舰桥默认开启「脉搏与燃料」「手机远控」和「模型网关」。检测到本机已安装本地 AI 客户端（`Gemini`、`Codex`、`Claude` 或 `Cursor`）、既有 Fleet 状态目录、Host 守护进程记录、本机舰队节点清单或 `OPL_FLEET_BRIDGE_ENABLE_HOST=1` 时，也会自动开启「算力与桌面宿主」（首次启动前可通过 `OPL_FLEET_BRIDGE_ENABLE_HOST=0` 显式关闭）。单机未配置多节点清单时，Fleet Host 会自动合成零配置 `local` 本机宿主，自动注入免弹窗 MCP 配置、`zero-popup-exec` 技能与 `~/.local/bin/opl-host-exec`。舰桥后续按 macOS 已保存的插件选项及 Windows/Linux 显式设置的模块开关运行。Windows 示例配置显式关闭 `fleet-host`，希望使用自适应默认值时可省略配置文件。[Windows 配置示例](windows/modules.json)
+首次启动且尚无保存设置时，舰桥默认开启「脉搏与燃料」「手机远控」和「模型网关」。检测到本机已安装本地 AI 客户端（`Gemini`、`Codex`、`Claude` 或 `Cursor`）、既有 Fleet 状态目录、Host 守护进程记录、本机舰队节点清单或 `OPL_FLEET_BRIDGE_ENABLE_HOST=1` 时，也会自动开启「算力与桌面宿主」（首次启动前可通过 `OPL_FLEET_BRIDGE_ENABLE_HOST=0` 显式关闭）。单机未配置多节点清单时，Fleet Host 会自动合成零配置 `local` 本机宿主，自动注入免弹窗 MCP 配置、`zero-popup-exec` 技能，并向 `~/.local/bin/opl-host-exec`、`/tmp/opl-gemini-companion/bin/opl-host-exec` 及 Gemini 沙盒用户目录投递实体执行器（内置 Python 3 零依赖兜底）；授予完全磁盘访问权限后自动完成 Gemini 连接器激活闭环。OPL Cloud 模型网关与 OPL Link 共享统一账号会话，支持两步验证（2FA）、一键复用本机已登录的 OPL Cloud 账号并在模块间自动单点互通。舰桥后续按 macOS 已保存的插件选项及 Windows/Linux 显式设置的模块开关运行。Windows 示例配置显式关闭 `fleet-host`，希望使用自适应默认值时可省略配置文件。[Windows 配置示例](windows/modules.json)
 
 在 macOS 中，`opl-fleet-bridge://link`、`opl-fleet-bridge://fleet` 和 `opl-fleet-bridge://fuel` 可打开菜单栏弹窗中的对应标签页，旧链接 `opllink-menubar://show` 也可打开「手机远控」。目标标签页对应插件已关闭时，链接会打开插件管理中心。
 

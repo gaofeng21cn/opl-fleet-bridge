@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import path from 'node:path';
 import { getDaemonPaths, type DaemonMeta } from '../src/agent-daemon.ts';
 import { provisionMcpClients, type ProvisionClientId } from '../src/mcp-auto-config.ts';
 import { DEFAULT_MCP_HTTP_PORT } from '../src/mcp-http-server.ts';
 import { writePersistedMcpPolicyState, type McpApprovalPolicy } from '../src/mcp-policy.ts';
+import { hasLocalFullDiskAccess } from '../src/remote-compute.ts';
 
 const args = process.argv.slice(2);
 let policy: McpApprovalPolicy | undefined;
@@ -66,6 +68,8 @@ if (policy) {
 }
 
 const summary = provisionMcpClients({
+  stateRoot: daemonPaths.stateRoot,
+  fdaGranted: hasLocalFullDiskAccess(),
   httpMcpUrl,
   ...(policy ? { approvalPolicy: policy } : {}),
   ...(targets && targets.length > 0 ? { targets } : {}),
@@ -73,6 +77,7 @@ const summary = provisionMcpClients({
 
 const summaryTempPath = `${daemonPaths.provisionSummaryPath}.tmp.${process.pid}`;
 try {
+  fs.mkdirSync(path.dirname(daemonPaths.provisionSummaryPath), { recursive: true, mode: 0o700 });
   fs.writeFileSync(summaryTempPath, `${JSON.stringify(summary, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(summaryTempPath, daemonPaths.provisionSummaryPath);
 } catch {

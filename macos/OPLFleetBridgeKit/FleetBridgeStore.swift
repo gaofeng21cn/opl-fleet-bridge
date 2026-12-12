@@ -498,6 +498,7 @@ public struct FleetBridgeBus: Sendable {
 
         return FleetGatewaySlotPayload(
             signedIn: signedIn,
+            accountEmail: email,
             accountEmailMasked: Self.maskEmail(email),
             balanceAmount: balance,
             balanceCurrency: currency,
@@ -631,6 +632,7 @@ public struct FleetBridgeState: Equatable, Sendable {
     public let stripText: String
     public let statusSymbolName: String
     public let hasAttentionWarning: Bool
+    public let onboardingDismissed: Bool
 }
 
 public enum FleetBridgeElection {
@@ -678,7 +680,7 @@ public enum FleetBridgeElection {
     ) -> FleetBridgeState {
         evaluate(selfSlot: selfSlot, cooperationEnabled: preferences.cooperationEnabled,
                  stripMode: preferences.stripMode, slots: slots, enabledPlugins: preferences.enabledPlugins,
-                 servicePlugins: servicePlugins)
+                 servicePlugins: servicePlugins, onboardingDismissed: preferences.onboardingDismissed)
     }
 
     public static func evaluate(
@@ -687,7 +689,8 @@ public enum FleetBridgeElection {
         stripMode: FleetBridgeStripMode = .throughput,
         slots: [FleetBridgeSlotID: FleetBridgeSlotEnvelope],
         enabledPlugins: Set<FleetBridgePluginID> = Set(FleetBridgePluginID.allCases),
-        servicePlugins: [ServicePluginRuntimeStatus] = []
+        servicePlugins: [ServicePluginRuntimeStatus] = [],
+        onboardingDismissed: Bool = false
     ) -> FleetBridgeState {
         let leadCandidates = slots.values
             .filter { $0.canLead }
@@ -781,7 +784,8 @@ public enum FleetBridgeElection {
             servicePlugins: isBridge ? servicePlugins : [],
             stripText: strip,
             statusSymbolName: symbol,
-            hasAttentionWarning: hasWarning
+            hasAttentionWarning: hasWarning,
+            onboardingDismissed: onboardingDismissed
         )
     }
 

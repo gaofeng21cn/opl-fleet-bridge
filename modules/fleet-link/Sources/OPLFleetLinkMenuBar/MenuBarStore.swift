@@ -297,7 +297,17 @@ public final class MenuBarStore: ObservableObject {
                 toggleHarnesses(ids, enabled: enabled)
             }
         case "reuse_opl_account":
-            reuseOplAccount()
+            reuseOplAccount(
+                accessToken: cmd.arguments["access_token"],
+                propagateToGateway: cmd.arguments["from_peer"] != "true"
+            )
+        case "sync_from_gateway_vault":
+            if status?.account.signedIn != true {
+                reuseOplAccount(
+                    accessToken: cmd.arguments["access_token"],
+                    propagateToGateway: false
+                )
+            }
         case "sign_in_account":
             emailInput = cmd.arguments["email"] ?? ""
             passwordInput = cmd.arguments["password"] ?? ""
@@ -404,6 +414,10 @@ public final class MenuBarStore: ObservableObject {
             )
         }
 
+        let peerGatewayReusable = fleetBridgeBus.readActiveSlots()[.gateway]?.gateway.map {
+            $0.signedIn || $0.localOplReusable
+        } ?? false
+
         let linkPayload = FleetLinkSlotPayload(
             remoteEnabled: optimisticRemoteEnabled ?? status?.remoteEnabled ?? false,
             relayStatus: status?.relay.status ?? (isStartingHost ? "connecting" : "stopped"),
@@ -411,7 +425,7 @@ public final class MenuBarStore: ObservableObject {
             computerName: computerName,
             accountSignedIn: status?.account.signedIn ?? false,
             accountEmail: status?.account.email,
-            oplCliAvailable: status?.account.oplCliAvailable ?? false,
+            oplCliAvailable: (status?.account.oplCliAvailable ?? false) || peerGatewayReusable,
             pending2FA: pending2FAToken != nil,
             isMutating: isMutating || isStartingHost,
             lastError: errorMessage,
@@ -641,10 +655,57 @@ public final class MenuBarStore: ObservableObject {
         }
     }
 
-    public func reuseOplAccount() {
+    private func propagateSSOToGatewayIfNeeded(accessToken: String? = nil, refreshToken: String? = nil) {
+        let gatewaySignedIn = fleetBridgeBus.readActiveSlots()[.gateway]?.gateway?.signedIn ?? false
+        guard !gatewaySignedIn else { return }
+        if let refresh = refreshToken, !refresh.isEmpty {
+            try? fleetBridgeBus.enqueueAction(
+                FleetBridgeActionCommand(
+                    targetSlot: .gateway,
+                    action: "import_session",
+                    arguments: [
+                        "access_token": accessToken ?? "",
+                        "refresh_token": refresh,
+                        "from_peer": "true",
+                    ]
+                )
+            )
+        } else {
+            try? fleetBridgeBus.enqueueAction(
+                FleetBridgeActionCommand(
+                    targetSlot: .gateway,
+                    action: "reuse_opl_account",
+                    arguments: ["from_peer": "true"]
+                )
+            )
+        }
+    }
+
+    public func reuseOplAccount(accessToken: String? = nil, propagateToGateway: Bool = true) {
+        let trimmedToken = accessToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (trimmedToken == nil || trimmedToken?.isEmpty == true),
+           status?.account.oplCliAvailable != true,
+           let gw = fleetBridgeBus.readActiveSlots()[.gateway]?.gateway,
+           (gw.signedIn || gw.localOplReusable)
+        {
+            errorMessage = nil
+            resetSignInForm()
+            try? fleetBridgeBus.enqueueAction(
+                FleetBridgeActionCommand(
+                    targetSlot: .gateway,
+                    action: "provide_sso_token",
+                    arguments: ["from_peer": "true"]
+                )
+            )
+            return
+        }
+
         mutate {
-            try await self.client.reuseOplAccount()
+            try await self.client.reuseOplAccount(accessToken: trimmedToken)
             self.resetSignInForm()
+            if propagateToGateway {
+                self.propagateSSOToGatewayIfNeeded()
+            }
         }
     }
 
@@ -658,13 +719,17 @@ public final class MenuBarStore: ObservableObject {
                 return
             }
             mutate {
-                _ = try await self.client.verifyGateway2FA(tempToken: pendingToken, code: code)
+                let result = try await self.client.verifyGateway2FA(tempToken: pendingToken, code: code)
                 self.resetSignInForm()
+                self.propagateSSOToGatewayIfNeeded(
+                    accessToken: result.gatewayAccessToken,
+                    refreshToken: result.gatewayRefreshToken
+                )
             }
             return
         }
         guard !email.isEmpty, !password.isEmpty else {
-            errorMessage = "请输入 OPL 账号邮箱与密码。"
+            errorMessage = "请输入 OPL Cloud 账号邮箱与密码。"
             return
         }
         mutate {
@@ -676,6 +741,10 @@ public final class MenuBarStore: ObservableObject {
                 self.errorMessage = nil
             } else {
                 self.resetSignInForm()
+                self.propagateSSOToGatewayIfNeeded(
+                    accessToken: result.gatewayAccessToken,
+                    refreshToken: result.gatewayRefreshToken
+                )
             }
         }
     }

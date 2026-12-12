@@ -31,10 +31,17 @@ import {
   syncDesktopPersistent,
 } from "./desktop.js";
 import { CrossDeskSidecarManager, type CrossDeskSidecarMode } from "./crossdesk-sidecar.js";
-import { authorizeLinkHost, CREDENTIAL_FILE, createLinkInternet, loginGatewayForHost, relayOrigin } from "./internet.js";
+import {
+  CREDENTIAL_FILE,
+  createLinkInternet,
+  hasReusableLocalOplAuth,
+  loginGatewayForHost,
+  relayOrigin,
+  reuseLocalGatewayOrOplForHost,
+} from "./internet.js";
 import type { LinkHandler } from "./loopback.js";
 import { MultiHarnessRouter } from "./router.js";
-import { errorCode, findOplBinary } from "./runtime.js";
+import { errorCode } from "./runtime.js";
 import { manageService, normalizeServicePath, stableNodeExecutable, type ServiceAction, type ServiceOptions } from "./service-manager.js";
 import { fields, LinkError, required, string, type Fields } from "./types.js";
 import { resolveMacProxyEnv } from "./shellenv.js";
@@ -252,7 +259,7 @@ async function serviceSummary(options: ServiceOptions) {
 async function offlineAccountStatus(directory: string) {
   const credential = await lstat(join(directory, CREDENTIAL_FILE)).catch(() => undefined);
   return { signedIn: false, credentialFilePresent: credential?.isFile() === true,
-    oplCliAvailable: Boolean(await findOplBinary()) };
+    oplCliAvailable: await hasReusableLocalOplAuth() };
 }
 
 async function readBuildInfo() {
@@ -404,15 +411,37 @@ async function start(config: Config) {
     const descriptor = internet.identityDescriptor();
     const identity = { deviceId: descriptor.deviceId, name: descriptor.name, publicKey: descriptor.identityKey };
     if (request.mode === "reuse_opl") {
-      await internet.installEnrollment(await authorizeLinkHost(identity));
-      await updateSettings({ remoteEnabled: true, accountEmail: undefined });
+      const reused = await reuseLocalGatewayOrOplForHost({
+        identity,
+        accessToken: typeof request.accessToken === "string" ? request.accessToken : undefined,
+        relayOrigin: settings.relayOrigin,
+        includeDeskGrant: true,
+      });
+      await internet.installEnrollment(reused.credentials);
+      await updateSettings({
+        remoteEnabled: true,
+        ...(reused.email ? { accountEmail: reused.email } : {}),
+      });
       await internet.enable();
-      return { status: "signed_in", account: await accountStatus(), relay: relayStatus(), remoteEnabled: remoteEnabled() };
+      if (reused.deskGrantToken) {
+        pendingDeskGrant = {
+          token: reused.deskGrantToken,
+          expiresAt: Date.now() + 110_000,
+          ...(reused.deskGrantOrigin ? { origin: reused.deskGrantOrigin } : {}),
+        };
+      }
+      return {
+        status: "signed_in",
+        ...(reused.email ? { email: reused.email } : {}),
+        account: await accountStatus(),
+        relay: relayStatus(),
+        remoteEnabled: remoteEnabled(),
+      };
     }
     if (request.mode !== "gateway_login" && request.mode !== "gateway_2fa") {
       throw new LinkError("invalid_link_control", "Choose an account authorization mode");
     }
-    const login = await loginGatewayForHost({ identity, relayOrigin: settings.relayOrigin, includeDeskGrant: true,
+    const login = await loginGatewayForHost({ identity, relayOrigin: settings.relayOrigin, includeDeskGrant: true, includeGatewaySession: true,
       ...(request.mode === "gateway_login" ? { email: string(request.email), password: string(request.password) } :
         { tempToken: string(request.tempToken), totpCode: string(request.totpCode) }) });
     if (login.status === "verification_required") return login;
@@ -426,7 +455,12 @@ async function start(config: Config) {
         ...(login.deskGrantOrigin ? { origin: login.deskGrantOrigin } : {}),
       };
     }
-    return { status: "signed_in", email: login.email };
+    return {
+      status: "signed_in",
+      email: login.email,
+      ...("gatewayAccessToken" in login && login.gatewayAccessToken ? { gatewayAccessToken: login.gatewayAccessToken } : {}),
+      ...("gatewayRefreshToken" in login && login.gatewayRefreshToken ? { gatewayRefreshToken: login.gatewayRefreshToken } : {}),
+    };
   }
   let pendingDeskGrant: { token: string; expiresAt: number; origin?: string } | undefined;
   let crossdeskSidecar: CrossDeskSidecarManager | undefined;

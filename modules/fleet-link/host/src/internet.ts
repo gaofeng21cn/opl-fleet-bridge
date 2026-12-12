@@ -161,9 +161,19 @@ export async function requestDeskServiceGrant({
   }
 }
 
-export async function loginGatewayForHost(options: {
-  email?: string; password?: string; tempToken?: string; totpCode?: string; identity: RemoteIdentity;
-  relayOrigin?: string; fetchImplementation?: typeof fetch; includeDeskGrant?: boolean;
+export async function hasReusableLocalOplAuth(
+  env: NodeJS.ProcessEnv = process.env,
+  home?: string,
+): Promise<boolean> {
+  return Boolean(await findOplBinary(env, home));
+}
+
+export async function enrollLinkHostWithGatewayToken(options: {
+  accessToken: string;
+  identity: RemoteIdentity;
+  relayOrigin?: string;
+  fetchImplementation?: typeof fetch;
+  includeDeskGrant?: boolean;
 }) {
   const origin = relayOrigin(options.relayOrigin ?? LINK_SERVICE_ORIGIN);
   const transport = options.fetchImplementation ?? fetch;
@@ -186,19 +196,9 @@ export async function loginGatewayForHost(options: {
       return { response, data: fields(await response.json().catch(() => undefined)) };
     } catch { throw failure(); }
   }
-  const tempToken = options.tempToken;
-  const email = options.email?.trim();
-  if (tempToken !== undefined ? !bearer(tempToken) || !options.totpCode?.trim() : !email || !options.password) throw requiredAccount();
-  const login = await call(gateway + (tempToken ? "login/2fa" : "login"), invalidAuth,
-    tempToken ? { temp_token: tempToken, totp_code: options.totpCode!.trim() } : { email, password: options.password });
-  if (!login.response.ok || login.data.code !== 0) throw invalidAuth();
-  const session = fields(login.data.data);
-  if (!tempToken && session.requires_2fa === true) {
-    if (!bearer(session.temp_token)) throw invalidAuth();
-    return { status: "verification_required" as const, tempToken: session.temp_token };
-  }
-  if (!bearer(session.access_token)) throw invalidAuth();
-  const accessToken = session.access_token;
+
+  const accessToken = options.accessToken;
+  if (!bearer(accessToken)) throw invalidAuth();
   const me = await call(gateway + "me", requiredAccount, undefined, accessToken);
   const profile = fields(me.data.data);
   const id = typeof profile.id === "number" && Number.isSafeInteger(profile.id) && profile.id > 0
@@ -214,7 +214,6 @@ export async function loginGatewayForHost(options: {
   }
   let grantToken: string;
   if (!grant || grant.response.status === 404 || grant.response.status >= 500) {
-    // A Gateway bearer is only valid for the trusted legacy Relay during Cloud transition or outage.
     if (!allowLegacyFallback) throw notEntitled();
     grantToken = accessToken;
   } else {
@@ -245,6 +244,87 @@ export async function loginGatewayForHost(options: {
       ...(deskGrant ? { deskGrantToken: deskGrant.grantToken, ...(deskGrant.origin ? { deskGrantOrigin: deskGrant.origin } : {}) } : {}),
     };
   } catch { throw invalidAuth(); }
+}
+
+export async function reuseLocalGatewayOrOplForHost(options: {
+  identity: RemoteIdentity;
+  accessToken?: string;
+  relayOrigin?: string;
+  env?: NodeJS.ProcessEnv;
+  fetchImplementation?: typeof fetch;
+  includeDeskGrant?: boolean;
+}): Promise<{
+  status: "signed_in";
+  email?: string;
+  credentials: unknown;
+  deskGrantToken?: string;
+  deskGrantOrigin?: string;
+}> {
+  if (bearer(options.accessToken)) {
+    return await enrollLinkHostWithGatewayToken({
+      accessToken: options.accessToken,
+      identity: options.identity,
+      relayOrigin: options.relayOrigin,
+      fetchImplementation: options.fetchImplementation,
+      includeDeskGrant: options.includeDeskGrant,
+    });
+  }
+  const credentials = await authorizeLinkHost(options.identity, options.env ?? process.env);
+  return { status: "signed_in", credentials };
+}
+
+export async function loginGatewayForHost(options: {
+  email?: string; password?: string; tempToken?: string; totpCode?: string; identity: RemoteIdentity;
+  relayOrigin?: string; fetchImplementation?: typeof fetch; includeDeskGrant?: boolean; includeGatewaySession?: boolean;
+}) {
+  const transport = options.fetchImplementation ?? fetch;
+  const gateway = "https://gateway.medopl.com/api/v1/auth/";
+  const requiredAccount = () => new LinkError("link_account_required", "Sign in to an active OPL Gateway account", 401);
+  const invalidAuth = () => new LinkError("link_auth_invalid", "OPL Gateway could not verify the sign-in or enrollment", 401);
+
+  async function call(url: string, failure: () => LinkError, body?: Fields) {
+    try {
+      const response = await transport(url, { method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(8_000),
+        headers: { accept: "application/json", ...(body ? { "content-type": "application/json" } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}) });
+      if (response.redirected || (response.status >= 300 && response.status < 400) || (response.url && response.url !== url)) {
+        await response.body?.cancel().catch(() => {});
+        throw failure();
+      }
+      return { response, data: fields(await response.json().catch(() => undefined)) };
+    } catch { throw failure(); }
+  }
+  const tempToken = options.tempToken;
+  const email = options.email?.trim();
+  if (tempToken !== undefined ? !bearer(tempToken) || !options.totpCode?.trim() : !email || !options.password) throw requiredAccount();
+  const login = await call(gateway + (tempToken ? "login/2fa" : "login"), invalidAuth,
+    tempToken ? { temp_token: tempToken, totp_code: options.totpCode!.trim() } : { email, password: options.password });
+  if (!login.response.ok || login.data.code !== 0) throw invalidAuth();
+  const session = fields(login.data.data);
+  if (!tempToken && session.requires_2fa === true) {
+    if (!bearer(session.temp_token)) throw invalidAuth();
+    return { status: "verification_required" as const, tempToken: session.temp_token };
+  }
+  if (!bearer(session.access_token)) throw invalidAuth();
+  const accessToken = session.access_token;
+  const refreshToken = bearer(session.refresh_token)
+    ? session.refresh_token
+    : (bearer(session.refreshToken) ? session.refreshToken : undefined);
+  const enrolled = await enrollLinkHostWithGatewayToken({
+    accessToken,
+    identity: options.identity,
+    relayOrigin: options.relayOrigin,
+    fetchImplementation: options.fetchImplementation,
+    includeDeskGrant: options.includeDeskGrant,
+  });
+  if (!options.includeGatewaySession) {
+    return enrolled;
+  }
+  return {
+    ...enrolled,
+    gatewayAccessToken: accessToken,
+    ...(refreshToken ? { gatewayRefreshToken: refreshToken } : {}),
+  };
 }
 
 export async function createLinkInternet({ dataDir, handle, origin = LINK_SERVICE_ORIGIN, env = process.env,

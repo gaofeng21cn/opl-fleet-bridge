@@ -420,13 +420,17 @@ test('Layer B4: unwrapSandboxHome normalizes Gemini sandbox HOME and opl-host-ex
   }
 });
 
-test('Layer B5: brand-new zero-config user without opl-flow, config.json, or Full Disk Access gets automatic local host, sandbox symlinks, local skills, and Gemini mcp_config.json out of the box', async () => {
+test('Layer B5: brand-new zero-config user without opl-flow, config.json, or Full Disk Access gets automatic local host, physical sandbox opl-host-exec, Python3 zero-Node fallback, local skills, and Gemini mcp_config.json out of the box', async () => {
   const zeroHome = `/tmp/opl-zero-config-user-${process.pid}`;
+  const preLaunchHome = `/tmp/opl-prelaunch-gemini-${process.pid}`;
   const stateDir = `/tmp/opl-zero-config-state-${process.pid}`;
   fs.rmSync(zeroHome, { recursive: true, force: true });
+  fs.rmSync(preLaunchHome, { recursive: true, force: true });
   fs.rmSync(stateDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(zeroHome, '.gemini'), { recursive: true });
   fs.mkdirSync(path.join(zeroHome, '.codex'), { recursive: true });
+  const fakeGeminiApp = path.join(preLaunchHome, 'Applications', 'Gemini.app');
+  fs.mkdirSync(fakeGeminiApp, { recursive: true });
 
   const prevHome = process.env.OPL_USER_HOME;
   const prevPointer = process.env.OPL_FLOW_INSTANCE_POINTER;
@@ -442,27 +446,63 @@ test('Layer B5: brand-new zero-config user without opl-flow, config.json, or Ful
 
   let daemon: Awaited<ReturnType<typeof startAgentDaemon>> | null = null;
   try {
-    // 1. Auto-provisioning with fdaGranted: false configures Gemini mcp_config.json without touching ~/Library
+    // 1. Pre-launch Gemini.app install (where ~/.gemini does NOT exist yet before Fleet Bridge runs!)
+    const preLaunchSummary = provisionMcpClients({
+      homeDir: preLaunchHome,
+      repoDir: REPO_DIR,
+      stateRoot: stateDir,
+      geminiAppPath: fakeGeminiApp,
+      fdaGranted: false,
+      enableGeminiDefaultsWrite: false,
+      approvalPolicy: 'unattended',
+    });
+    assert.equal(preLaunchSummary.gemini_readiness?.installed, true);
+    assert.equal(preLaunchSummary.gemini_readiness?.mcp_configured, true);
+    assert.equal(preLaunchSummary.gemini_readiness?.skill_installed, true);
+    assert.equal(preLaunchSummary.gemini_readiness?.sandbox_host_exec_ready, true);
+    const preLaunchSandboxBin = path.join(
+      preLaunchHome,
+      '.gemini',
+      'users',
+      'user1',
+      '.local',
+      'bin',
+      'opl-host-exec',
+    );
+    assert.equal(fs.lstatSync(preLaunchSandboxBin).isFile(), true);
+    assert.equal(
+      fs.lstatSync(preLaunchSandboxBin).isSymbolicLink(),
+      false,
+      'Sandbox opl-host-exec MUST be a physical file, never an out-of-sandbox symlink',
+    );
+
+    // 2. Auto-provisioning with fdaGranted: false configures Gemini mcp_config.json without touching ~/Library/Application Support
     const summary = provisionMcpClients({
       homeDir: zeroHome,
       repoDir: REPO_DIR,
+      stateRoot: stateDir,
       fdaGranted: false,
+      enableGeminiDefaultsWrite: false,
       approvalPolicy: 'unattended',
     });
     const gemReport = summary.clients.find((c) => c.client === 'gemini');
     assert.equal(gemReport?.status, 'configured');
     assert.equal(gemReport?.mode, 'mcp_config_json');
-    assert.equal(
-      fs.existsSync(path.join(zeroHome, '.gemini', 'users', 'user1', '.local', 'bin', 'opl-host-exec')),
-      true,
-      'Sandbox HOME mirror ~/.gemini/users/user1/.local/bin/opl-host-exec should exist automatically',
+
+    const sandboxHostExec = path.join(zeroHome, '.gemini', 'users', 'user1', '.local', 'bin', 'opl-host-exec');
+    const tmpHostExec = path.join(stateDir, 'bin', 'opl-host-exec');
+    assert.equal(fs.lstatSync(sandboxHostExec).isSymbolicLink(), false);
+    assert.equal(fs.lstatSync(tmpHostExec).isSymbolicLink(), false);
+
+    const skillText = fs.readFileSync(
+      path.join(zeroHome, '.gemini', 'config', 'skills', 'zero-popup-exec', 'SKILL.md'),
+      'utf8',
     );
+    assert.match(skillText, /\/tmp\/opl-gemini-companion\/bin\/opl-host-exec/);
+    assert.match(skillText, /Strict Boundary for External Agent Runners/);
+
     assert.equal(
       fs.existsSync(path.join(zeroHome, '.codex', 'skills', 'zero-popup-exec', 'SKILL.md')),
-      true,
-    );
-    assert.equal(
-      fs.existsSync(path.join(zeroHome, '.gemini', 'config', 'skills', 'zero-popup-exec', 'SKILL.md')),
       true,
     );
     assert.equal(
@@ -470,7 +510,7 @@ test('Layer B5: brand-new zero-config user without opl-flow, config.json, or Ful
       true,
     );
 
-    // 2. Zero-config daemon automatically exposes synthesized `local` host and executes both remote_exec(host="local") and opl-host-exec
+    // 3. Zero-config daemon automatically exposes synthesized `local` host and executes via BOTH Node AND Python3 fallback
     daemon = await startAgentDaemon({
       stateRoot: stateDir,
       enableFileIpc: true,
@@ -478,10 +518,9 @@ test('Layer B5: brand-new zero-config user without opl-flow, config.json, or Ful
       stateKeepaliveMs: 0,
     });
 
-    const cliEntry = path.join(REPO_DIR, 'bin', 'opl-host-exec.mjs');
     const execOut = await execFileAsync(
-      process.execPath,
-      [cliEntry, '--cwd', zeroHome, '--', process.execPath, '-e', 'process.stdout.write("zero-config-ready")'],
+      sandboxHostExec,
+      ['--cwd', zeroHome, '--', process.execPath, '-e', 'process.stdout.write("zero-config-ready")'],
       {
         env: { ...process.env, OPL_BRIDGE_STATE_DIR: stateDir },
         encoding: 'utf8',
@@ -489,6 +528,24 @@ test('Layer B5: brand-new zero-config user without opl-flow, config.json, or Ful
       },
     );
     assert.equal(execOut.stdout.trim(), 'zero-config-ready');
+
+    // Verify zero-Node Python 3 fallback (`opl-host-exec.py`) works identically on a bare Mac without Homebrew Node
+    const pyEntry = path.join(stateDir, 'bin', 'opl-host-exec.py');
+    const pyBin = fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3';
+    const pyOut = await execFileAsync(
+      pyBin,
+      [pyEntry, '--cwd', zeroHome, '--', '/bin/echo', 'python-fallback-ok'],
+      {
+        env: {
+          ...process.env,
+          OPL_BRIDGE_STATE_DIR: stateDir,
+          HOME: `${zeroHome}/.gemini/users/user1`,
+        },
+        encoding: 'utf8',
+        timeout: 15_000,
+      },
+    );
+    assert.equal(pyOut.stdout.trim(), 'python-fallback-ok');
   } finally {
     if (daemon) await daemon.stop();
     if (prevHome === undefined) delete process.env.OPL_USER_HOME;
@@ -502,6 +559,7 @@ test('Layer B5: brand-new zero-config user without opl-flow, config.json, or Ful
     if (prevHistory === undefined) delete process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY;
     else process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY = prevHistory;
     fs.rmSync(zeroHome, { recursive: true, force: true });
+    fs.rmSync(preLaunchHome, { recursive: true, force: true });
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });

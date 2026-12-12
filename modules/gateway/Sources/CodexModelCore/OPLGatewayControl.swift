@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public protocol GatewayHTTPTransport: Sendable {
@@ -35,6 +36,16 @@ public struct OPLGatewayControlError: LocalizedError, Equatable, Sendable {
     }
 
     public var errorDescription: String? { message }
+}
+
+public enum GatewayLoginOutcome: Equatable, Sendable {
+    case authenticated(GatewaySession)
+    case twoFactorRequired(tempToken: String)
+}
+
+public enum GatewayCoordinatorLoginResult: Sendable {
+    case authenticated(GatewayMetadataState)
+    case twoFactorRequired(tempToken: String)
 }
 
 /// Pure `/api/v1` control-plane and `/v1/models` + `/v1beta/models` model-discovery client.
@@ -84,12 +95,12 @@ public struct OPLGatewayControlClient: Sendable {
         return (turnstile, totp)
     }
 
-    public func login(email: String, password: String) async throws -> GatewaySession {
+    public func loginChallenge(email: String, password: String) async throws -> GatewayLoginOutcome {
         let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanEmail.isEmpty, !password.isEmpty else {
             throw OPLGatewayControlError(
                 code: "invalid_credentials",
-                message: "请输入 OPL Gateway 账户邮箱与密码"
+                message: "请输入 OPL Cloud 账号邮箱与密码"
             )
         }
         let body: [String: JSONValue] = [
@@ -97,13 +108,16 @@ public struct OPLGatewayControlClient: Sendable {
             "password": .string(password)
         ]
         let root = try await requestRecord(path: "/auth/login", method: "POST", body: body)
-        if root["requires_2fa"]?.boolValue == true
-            || root["temp_token"]?.stringValue != nil
-            || root["tempToken"]?.stringValue != nil {
-            throw OPLGatewayControlError(
-                code: "challenge_required",
-                message: "该账户启用了二次验证，暂不支持无交互登录"
-            )
+        let tempToken = (root["temp_token"]?.stringValue ?? root["tempToken"]?.stringValue)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if root["requires_2fa"]?.boolValue == true || (tempToken != nil && !(tempToken?.isEmpty ?? true)) {
+            guard let tempToken, !tempToken.isEmpty else {
+                throw OPLGatewayControlError(
+                    code: "challenge_required",
+                    message: "该账号启用了两步验证，但服务端未返回验证挑战令牌"
+                )
+            }
+            return .twoFactorRequired(tempToken: tempToken)
         }
         let access = root["access_token"]?.stringValue
             ?? root["accessToken"]?.stringValue
@@ -113,7 +127,50 @@ public struct OPLGatewayControlClient: Sendable {
         guard let access, let refresh else {
             throw OPLGatewayControlError(
                 code: "session_unavailable",
-                message: "OPL Gateway 未返回有效的登录会话令牌"
+                message: "OPL Cloud 未返回有效的登录会话令牌"
+            )
+        }
+        return .authenticated(GatewaySession(accessToken: access, refreshToken: refresh))
+    }
+
+    public func login(email: String, password: String) async throws -> GatewaySession {
+        switch try await loginChallenge(email: email, password: password) {
+        case .authenticated(let session):
+            return session
+        case .twoFactorRequired:
+            throw OPLGatewayControlError(
+                code: "challenge_required",
+                message: "该账户启用了二次验证，请输入两步验证码完成登录"
+            )
+        }
+    }
+
+    public func verifyTwoFactor(tempToken: String, totpCode: String) async throws -> GatewaySession {
+        let cleanTemp = tempToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCode = totpCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTemp.isEmpty, !cleanCode.isEmpty else {
+            throw OPLGatewayControlError(
+                code: "invalid_credentials",
+                message: "请输入有效的 6 位两步验证码"
+            )
+        }
+        let root = try await requestRecord(
+            path: "/auth/login/2fa",
+            method: "POST",
+            body: [
+                "temp_token": .string(cleanTemp),
+                "totp_code": .string(cleanCode),
+            ]
+        )
+        let access = root["access_token"]?.stringValue
+            ?? root["accessToken"]?.stringValue
+            ?? root["token"]?.stringValue
+        let refresh = root["refresh_token"]?.stringValue
+            ?? root["refreshToken"]?.stringValue
+        guard let access, let refresh else {
+            throw OPLGatewayControlError(
+                code: "session_unavailable",
+                message: "两步验证未返回有效的登录会话令牌"
             )
         }
         return GatewaySession(accessToken: access, refreshToken: refresh)
@@ -137,7 +194,7 @@ public struct OPLGatewayControlClient: Sendable {
         guard let access, let nextRefresh else {
             throw OPLGatewayControlError(
                 code: "reauth_required",
-                message: "已保存的 OPL Gateway 会话已过期，请重新登录"
+                message: "已保存的 OPL Cloud 会话已过期，请重新登录"
             )
         }
         return GatewaySession(accessToken: access, refreshToken: nextRefresh)
@@ -586,21 +643,28 @@ public struct OPLGatewayControlClient: Sendable {
 }
 
 /// Coordinates `OPLGatewayControlClient`, `GatewaySecretStore`, and `GatewayMetadataStore`
-/// with automatic 401 token renewal, host-scoped group key claiming/issuance, and Fail-Open model whitelist caching.
+/// with automatic 401 token renewal, local OPL Cloud session reuse, 2FA verification,
+/// host-scoped group key claiming/issuance, and Fail-Open model whitelist caching.
 public final class OPLGatewayCoordinator: @unchecked Sendable {
     public let secretStore: GatewaySecretStore
     public let metadataStore: GatewayMetadataStore
     public let transport: GatewayHTTPTransport
+    public let homeDirectory: URL
+    public let environment: [String: String]
     private let lock = NSLock()
 
     public init(
         secretStore: GatewaySecretStore = FileBackedGatewaySecretStore.defaultStore(),
         metadataStore: GatewayMetadataStore = GatewayMetadataStore(),
-        transport: GatewayHTTPTransport = URLSessionGatewayTransport()
+        transport: GatewayHTTPTransport = URLSessionGatewayTransport(),
+        homeDirectory: URL = AgentEnvironmentPaths.resolvedHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) {
         self.secretStore = secretStore
         self.metadataStore = metadataStore
         self.transport = transport
+        self.homeDirectory = homeDirectory
+        self.environment = environment
     }
 
     public func currentState() -> GatewayMetadataState {
@@ -617,6 +681,283 @@ public final class OPLGatewayCoordinator: @unchecked Sendable {
             controlBaseURL: resolved.controlBaseURL,
             inferenceOrigin: resolved.inferenceOrigin,
             transport: transport
+        )
+    }
+
+    // MARK: - Local OPL Cloud Session Discovery & Lock-Safe Rotation
+
+    public static func localOPLCredentialsLocations(
+        homeDirectory: URL = AgentEnvironmentPaths.resolvedHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [URL] {
+        var candidates: [URL] = []
+        if let oplHome = environment["OPL_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !oplHome.isEmpty {
+            let expanded = (oplHome as NSString).expandingTildeInPath
+            candidates.append(
+                URL(fileURLWithPath: expanded, isDirectory: true)
+                    .appendingPathComponent("gateway/credentials.json")
+            )
+        }
+        candidates.append(
+            homeDirectory.appendingPathComponent("Library/Application Support/OPL/opl/gateway/credentials.json")
+        )
+        candidates.append(
+            homeDirectory.appendingPathComponent(".opl/gateway/credentials.json")
+        )
+        var seen = Set<String>()
+        return candidates.filter { seen.insert($0.standardizedFileURL.path).inserted }
+    }
+
+    public static func hasReusableLocalOPLSession(
+        homeDirectory: URL = AgentEnvironmentPaths.resolvedHomeDirectory(),
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        for url in localOPLCredentialsLocations(homeDirectory: homeDirectory, environment: environment) {
+            if let record = readLocalCredentialsRecord(at: url),
+               !record.refreshToken.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    public func hasReusableLocalOPLSession() -> Bool {
+        Self.hasReusableLocalOPLSession(homeDirectory: homeDirectory, environment: environment)
+    }
+
+    private static func readLocalCredentialsRecord(at url: URL) -> (raw: [String: Any], refreshToken: String)? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        guard let data = try? Data(contentsOf: url),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        let refresh = ((obj["refresh_token"] as? String) ?? (obj["refreshToken"] as? String))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !refresh.isEmpty else { return nil }
+        return (obj, refresh)
+    }
+
+    private static func writeLocalCredentialsRecord(
+        _ raw: [String: Any],
+        updatedRefreshToken: String,
+        to url: URL
+    ) throws {
+        var next = raw
+        next["refresh_token"] = updatedRefreshToken
+        if next["surface_kind"] == nil {
+            next["surface_kind"] = "opl_gateway_credentials.v1"
+        }
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let data = try JSONSerialization.data(
+            withJSONObject: next,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        ) + Data([0x0A])
+        let tempURL = directory.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+        guard FileManager.default.createFile(
+            atPath: tempURL.path,
+            contents: data,
+            attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw OPLGatewayControlError(code: "io_failure", message: "无法更新本机 OPL 凭据文件")
+        }
+        if Darwin.rename(tempURL.path, url.path) != 0 {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw OPLGatewayControlError(code: "io_failure", message: "无法原子替换本机 OPL 凭据文件")
+        }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private static func withLocalOPLAccountLock<T>(
+        directory: URL,
+        body: () async throws -> T
+    ) async throws -> T {
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let lockURL = directory.appendingPathComponent("account.lock")
+        let deadline = Date().addingTimeInterval(3.5)
+        var acquired = false
+
+        while Date() < deadline {
+            let fd = Darwin.open(lockURL.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+            if fd >= 0 {
+                let payload = Array("\(getpid())\n".utf8)
+                _ = payload.withUnsafeBytes { raw in
+                    Darwin.write(fd, raw.baseAddress, raw.count)
+                }
+                Darwin.close(fd)
+                acquired = true
+                break
+            }
+            if errno == EEXIST {
+                if let text = try? String(contentsOf: lockURL, encoding: .utf8),
+                   let ownerPid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   ownerPid > 0,
+                   Darwin.kill(ownerPid, 0) != 0,
+                   errno == ESRCH {
+                    try? fm.removeItem(at: lockURL)
+                    continue
+                }
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                continue
+            }
+            break
+        }
+
+        guard acquired else {
+            throw OPLGatewayControlError(
+                code: "gateway_conflict",
+                message: "本机 OPL 账号会话正在更新，请稍后重试"
+            )
+        }
+        defer {
+            try? fm.removeItem(at: lockURL)
+        }
+        return try await body()
+    }
+
+    // MARK: - Interactive Login, 2FA, Peer Import & Local OPL Reuse
+
+    /// Begins interactive login supporting 2FA challenges (`requires_2fa` / `temp_token`).
+    public func beginLogin(
+        email: String,
+        password: String,
+        controlBaseURL: String? = nil,
+        claimAllGroups: Bool = true,
+        probeModelsAfterLogin: Bool = true
+    ) async throws -> GatewayCoordinatorLoginResult {
+        var state = metadataStore.load()
+        if let customURL = controlBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines), !customURL.isEmpty {
+            let tempClient = OPLGatewayControlClient(controlBaseURL: customURL, transport: transport)
+            state.controlBaseURL = tempClient.controlBaseURL
+            state.inferenceOrigin = tempClient.inferenceOrigin
+            try? metadataStore.save(state)
+        }
+        let client = makeClient(for: state)
+        switch try await client.loginChallenge(email: email, password: password) {
+        case .twoFactorRequired(let tempToken):
+            return .twoFactorRequired(tempToken: tempToken)
+        case .authenticated(let session):
+            let updated = try await completeAuthenticatedSession(
+                session,
+                fallbackEmail: email,
+                sourceLabel: "OPL Cloud 登录",
+                state: state,
+                claimAllGroups: claimAllGroups,
+                probeModelsAfterLogin: probeModelsAfterLogin
+            )
+            return .authenticated(updated)
+        }
+    }
+
+    /// Completes 2FA verification and claims authorized group keys.
+    @discardableResult
+    public func verifyTwoFactorLogin(
+        tempToken: String,
+        totpCode: String,
+        claimAllGroups: Bool = true,
+        probeModelsAfterLogin: Bool = true
+    ) async throws -> GatewayMetadataState {
+        let state = metadataStore.load()
+        let client = makeClient(for: state)
+        let session = try await client.verifyTwoFactor(tempToken: tempToken, totpCode: totpCode)
+        return try await completeAuthenticatedSession(
+            session,
+            fallbackEmail: nil,
+            sourceLabel: "OPL Cloud 两步验证登录",
+            state: state,
+            claimAllGroups: claimAllGroups,
+            probeModelsAfterLogin: probeModelsAfterLogin
+        )
+    }
+
+    /// Adopts an already-minted Gateway session from a peer Bridge module (such as OPL Link) without rotating tokens.
+    @discardableResult
+    public func importSession(
+        accessToken: String,
+        refreshToken: String,
+        controlBaseURL: String? = nil,
+        claimAllGroups: Bool = true,
+        probeModelsAfterLogin: Bool = true
+    ) async throws -> GatewayMetadataState {
+        let cleanAccess = accessToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanRefresh = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanRefresh.isEmpty else {
+            throw OPLGatewayControlError(code: "session_unavailable", message: "缺少可同步的 OPL Cloud 会话令牌")
+        }
+        var state = metadataStore.load()
+        if let customURL = controlBaseURL?.trimmingCharacters(in: .whitespacesAndNewlines), !customURL.isEmpty {
+            let tempClient = OPLGatewayControlClient(controlBaseURL: customURL, transport: transport)
+            state.controlBaseURL = tempClient.controlBaseURL
+            state.inferenceOrigin = tempClient.inferenceOrigin
+        }
+        let client = makeClient(for: state)
+        let session: GatewaySession
+        if cleanAccess.isEmpty {
+            session = try await client.refreshSession(refreshToken: cleanRefresh)
+        } else {
+            session = GatewaySession(accessToken: cleanAccess, refreshToken: cleanRefresh)
+        }
+        return try await completeAuthenticatedSession(
+            session,
+            fallbackEmail: nil,
+            sourceLabel: "OPL Cloud 单点登录同步",
+            state: state,
+            claimAllGroups: claimAllGroups,
+            probeModelsAfterLogin: probeModelsAfterLogin
+        )
+    }
+
+    /// Reuses the signed-in local `One Person Lab` (`opld`) Gateway session, safely writing rotated
+    /// `refresh_token` back to `gateway/credentials.json` under `gateway/account.lock` (`0600`).
+    @discardableResult
+    public func reuseLocalOPLSession(
+        claimAllGroups: Bool = true,
+        probeModelsAfterLogin: Bool = true
+    ) async throws -> GatewayMetadataState {
+        let candidates = Self.localOPLCredentialsLocations(homeDirectory: homeDirectory, environment: environment)
+        guard let targetURL = candidates.first(where: { Self.readLocalCredentialsRecord(at: $0) != nil }) else {
+            throw OPLGatewayControlError(
+                code: "reauth_required",
+                message: "未检测到本机已登录的 OPL Cloud 账号，请先在 One Person Lab 登录或使用邮箱密码登录"
+            )
+        }
+        let state = metadataStore.load()
+        let client = makeClient(for: state)
+        let renewed = try await Self.withLocalOPLAccountLock(directory: targetURL.deletingLastPathComponent()) {
+            guard let latest = Self.readLocalCredentialsRecord(at: targetURL) else {
+                throw OPLGatewayControlError(
+                    code: "reauth_required",
+                    message: "本机 OPL Cloud 会话已失效，请重新登录"
+                )
+            }
+            let nextSession = try await client.refreshSession(refreshToken: latest.refreshToken)
+            try Self.writeLocalCredentialsRecord(
+                latest.raw,
+                updatedRefreshToken: nextSession.refreshToken,
+                to: targetURL
+            )
+            return nextSession
+        }
+        return try await completeAuthenticatedSession(
+            renewed,
+            fallbackEmail: nil,
+            sourceLabel: "复用本机 OPL Cloud 账号",
+            state: state,
+            claimAllGroups: claimAllGroups,
+            probeModelsAfterLogin: probeModelsAfterLogin
         )
     }
 
@@ -638,6 +979,26 @@ public final class OPLGatewayCoordinator: @unchecked Sendable {
         }
         let client = makeClient(for: state)
         let session = try await client.login(email: email, password: password)
+        return try await completeAuthenticatedSession(
+            session,
+            fallbackEmail: email,
+            sourceLabel: "OPL Gateway 登录",
+            state: state,
+            claimAllGroups: claimAllGroups,
+            probeModelsAfterLogin: probeModelsAfterLogin
+        )
+    }
+
+    private func completeAuthenticatedSession(
+        _ session: GatewaySession,
+        fallbackEmail: String?,
+        sourceLabel: String,
+        state initialState: GatewayMetadataState,
+        claimAllGroups: Bool,
+        probeModelsAfterLogin: Bool
+    ) async throws -> GatewayMetadataState {
+        var state = initialState
+        let client = makeClient(for: state)
         try secretStore.writeSession(session)
 
         let profile = try await client.profile(accessToken: session.accessToken)
@@ -648,7 +1009,7 @@ public final class OPLGatewayCoordinator: @unchecked Sendable {
         state.availableGroups = groups
         state.appendLog(
             category: "gateway.auth",
-            message: "已登录 OPL Gateway 账户 \(profile.email ?? email)，开放分组数：\(groups.count)"
+            message: "已通过\(sourceLabel)连接账户 \(profile.email ?? fallbackEmail ?? "OPL User")，开放分组数：\(groups.count)"
         )
         try metadataStore.save(state)
 
@@ -662,7 +1023,7 @@ public final class OPLGatewayCoordinator: @unchecked Sendable {
         return state
     }
 
-    /// Clears session tokens from Keychain without wiping local agent files or cached models.
+    /// Clears session tokens from Vault without wiping local agent files or cached models.
     @discardableResult
     public func logout(clearGroupKeysFromVault: Bool = false) async throws -> GatewayMetadataState {
         var state = metadataStore.load()
@@ -979,7 +1340,7 @@ public final class OPLGatewayCoordinator: @unchecked Sendable {
         guard var session = try secretStore.readSession() else {
             throw OPLGatewayControlError(
                 code: "reauth_required",
-                message: "尚未登录 OPL Gateway，请先登录账户"
+                message: "尚未登录 OPL Cloud，请先登录账号"
             )
         }
 
@@ -999,11 +1360,62 @@ public final class OPLGatewayCoordinator: @unchecked Sendable {
         client: OPLGatewayControlClient,
         refreshToken: String
     ) async throws -> GatewaySession {
+        let candidates = Self.localOPLCredentialsLocations(homeDirectory: homeDirectory, environment: environment)
+        let matchingLocalURL = candidates.first(where: {
+            Self.readLocalCredentialsRecord(at: $0)?.refreshToken == refreshToken
+        })
+
+        if let matchingLocalURL {
+            do {
+                return try await Self.withLocalOPLAccountLock(directory: matchingLocalURL.deletingLastPathComponent()) {
+                    let latest = Self.readLocalCredentialsRecord(at: matchingLocalURL)
+                    let tokenToUse = latest?.refreshToken ?? refreshToken
+                    let renewed = try await client.refreshSession(refreshToken: tokenToUse)
+                    if let latest {
+                        try? Self.writeLocalCredentialsRecord(
+                            latest.raw,
+                            updatedRefreshToken: renewed.refreshToken,
+                            to: matchingLocalURL
+                        )
+                    }
+                    try secretStore.writeSession(renewed)
+                    return renewed
+                }
+            } catch let error as OPLGatewayControlError {
+                if error.status == 401 || error.status == 403 || error.code == "reauth_required" {
+                    try? secretStore.clearSession()
+                }
+                throw error
+            }
+        }
+
         do {
             let renewed = try await client.refreshSession(refreshToken: refreshToken)
             try secretStore.writeSession(renewed)
             return renewed
         } catch let error as OPLGatewayControlError {
+            // If opld rotated the shared local credentials.json token in the background, adopt the newer token seamlessly.
+            if (error.status == 401 || error.code == "reauth_required" || error.code == "invalid_credentials"),
+               let rotatedURL = candidates.first(where: {
+                   guard let rec = Self.readLocalCredentialsRecord(at: $0) else { return false }
+                   return rec.refreshToken != refreshToken
+               }) {
+                if let adopted = try? await Self.withLocalOPLAccountLock(directory: rotatedURL.deletingLastPathComponent(), body: {
+                    guard let latest = Self.readLocalCredentialsRecord(at: rotatedURL) else {
+                        throw error
+                    }
+                    let renewed = try await client.refreshSession(refreshToken: latest.refreshToken)
+                    try Self.writeLocalCredentialsRecord(
+                        latest.raw,
+                        updatedRefreshToken: renewed.refreshToken,
+                        to: rotatedURL
+                    )
+                    try secretStore.writeSession(renewed)
+                    return renewed
+                }) {
+                    return adopted
+                }
+            }
             if error.status == 401 || error.status == 403 || error.code == "reauth_required" {
                 try? secretStore.clearSession()
             }

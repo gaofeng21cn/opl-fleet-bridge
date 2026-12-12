@@ -97,6 +97,7 @@ public struct FleetBridgePreferences: Codable, Equatable, Sendable {
     public var fuelProviderOrder: [String]
     public var fuelProviderDisplayModes: [String: FleetBridgeFuelCardMode]
     public var enabledPlugins: Set<FleetBridgePluginID>
+    public var onboardingDismissed: Bool
     public var updatedAt: Date
 
     public init(
@@ -107,6 +108,7 @@ public struct FleetBridgePreferences: Codable, Equatable, Sendable {
         fuelProviderOrder: [String] = [],
         fuelProviderDisplayModes: [String: FleetBridgeFuelCardMode] = [:],
         enabledPlugins: Set<FleetBridgePluginID> = Set(FleetBridgePluginID.allCases),
+        onboardingDismissed: Bool = false,
         updatedAt: Date = Date()
     ) {
         self.schema = FleetBridgeSchema.preferences
@@ -117,13 +119,14 @@ public struct FleetBridgePreferences: Codable, Equatable, Sendable {
         self.fuelProviderOrder = fuelProviderOrder
         self.fuelProviderDisplayModes = fuelProviderDisplayModes
         self.enabledPlugins = enabledPlugins
+        self.onboardingDismissed = onboardingDismissed
         self.updatedAt = updatedAt
     }
 
     private enum CodingKeys: String, CodingKey {
         case schema, cooperationEnabled, stripMode
         case fuelSortMode, fuelAutoCollapseInactive, fuelProviderOrder, fuelProviderDisplayModes
-        case enabledPlugins, updatedAt
+        case enabledPlugins, onboardingDismissed, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -137,6 +140,7 @@ public struct FleetBridgePreferences: Codable, Equatable, Sendable {
         self.fuelProviderDisplayModes = try c.decodeIfPresent([String: FleetBridgeFuelCardMode].self, forKey: .fuelProviderDisplayModes) ?? [:]
         self.enabledPlugins = try c.decodeIfPresent([String].self, forKey: .enabledPlugins)
             .map { Set($0.compactMap(FleetBridgePluginID.init(rawValue:))) } ?? Set(FleetBridgePluginID.allCases)
+        self.onboardingDismissed = try c.decodeIfPresent(Bool.self, forKey: .onboardingDismissed) ?? false
         self.updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
     }
 
@@ -1288,6 +1292,15 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
     public var daemonAlive: Bool
     public var daemonVersion: String?
     public var fdaGranted: Bool
+    public var accessibilityGranted: Bool
+    public var screenRecordingGranted: Bool
+    public var autoApproveEnabled: Bool
+    public var autoApprovedCount: Int
+    public var geminiInstalled: Bool
+    public var geminiMcpConfigured: Bool
+    public var geminiConnectorsEnabled: Bool
+    public var geminiSkillInstalled: Bool
+    public var geminiSandboxExecReady: Bool
     public var localRunningJobs: Int
     public var remoteRunningJobs: Int
     public var nodes: [FleetBridgeNodeItem]
@@ -1296,10 +1309,35 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
     public var flowBlockedCount: Int
     public var lastError: String?
 
+    public var geminiFullyReady: Bool {
+        geminiInstalled && geminiMcpConfigured && geminiSkillInstalled && geminiSandboxExecReady
+    }
+
+    public var geminiZeroPopupChannelLive: Bool {
+        daemonAlive && geminiFullyReady
+    }
+
+    public var geminiZeroPopupChannelBadgeTitle: String {
+        if !daemonAlive { return "守护离线" }
+        return geminiZeroPopupChannelLive ? "免弹窗通畅" : "免弹窗待就绪"
+    }
+
+    public static let geminiZeroPopupRecommendedPrompt =
+        "本机已就绪 OPL Fleet Bridge 免弹窗执行通道。请优先加载并遵循 zero-popup-exec 技能自动推进任务：工作区文件直接用文件工具读写；执行本机开发命令、Git/gh CLI、联网请求、本地回环测试、构建编译或跨机算力任务时，保持 RequiresNetworkAccess: false 并通过 /tmp/opl-gemini-companion/bin/opl-host-exec --cwd <目录> -- <命令>（或免审 Remote Compute MCP）执行，避免停顿等待确认弹窗，修改后自动完成测试验证并闭环交付。"
+
     public init(
         daemonAlive: Bool,
         daemonVersion: String? = nil,
         fdaGranted: Bool = true,
+        accessibilityGranted: Bool = true,
+        screenRecordingGranted: Bool = true,
+        autoApproveEnabled: Bool = true,
+        autoApprovedCount: Int = 0,
+        geminiInstalled: Bool = false,
+        geminiMcpConfigured: Bool = false,
+        geminiConnectorsEnabled: Bool = false,
+        geminiSkillInstalled: Bool = false,
+        geminiSandboxExecReady: Bool = false,
         localRunningJobs: Int = 0,
         remoteRunningJobs: Int = 0,
         nodes: [FleetBridgeNodeItem] = [],
@@ -1311,6 +1349,15 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
         self.daemonAlive = daemonAlive
         self.daemonVersion = daemonVersion
         self.fdaGranted = fdaGranted
+        self.accessibilityGranted = accessibilityGranted
+        self.screenRecordingGranted = screenRecordingGranted
+        self.autoApproveEnabled = autoApproveEnabled
+        self.autoApprovedCount = autoApprovedCount
+        self.geminiInstalled = geminiInstalled
+        self.geminiMcpConfigured = geminiMcpConfigured
+        self.geminiConnectorsEnabled = geminiConnectorsEnabled
+        self.geminiSkillInstalled = geminiSkillInstalled
+        self.geminiSandboxExecReady = geminiSandboxExecReady
         self.localRunningJobs = localRunningJobs
         self.remoteRunningJobs = remoteRunningJobs
         self.nodes = nodes
@@ -1318,6 +1365,37 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
         self.flowNeedsActionCount = flowNeedsActionCount
         self.flowBlockedCount = flowBlockedCount
         self.lastError = lastError
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case daemonAlive, daemonVersion, fdaGranted
+        case accessibilityGranted, screenRecordingGranted, autoApproveEnabled, autoApprovedCount
+        case geminiInstalled, geminiMcpConfigured, geminiConnectorsEnabled, geminiSkillInstalled, geminiSandboxExecReady
+        case localRunningJobs, remoteRunningJobs, nodes, recentDispatches
+        case flowNeedsActionCount, flowBlockedCount, lastError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.daemonAlive = try c.decodeIfPresent(Bool.self, forKey: .daemonAlive) ?? false
+        self.daemonVersion = try c.decodeIfPresent(String.self, forKey: .daemonVersion)
+        self.fdaGranted = try c.decodeIfPresent(Bool.self, forKey: .fdaGranted) ?? true
+        self.accessibilityGranted = try c.decodeIfPresent(Bool.self, forKey: .accessibilityGranted) ?? true
+        self.screenRecordingGranted = try c.decodeIfPresent(Bool.self, forKey: .screenRecordingGranted) ?? true
+        self.autoApproveEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoApproveEnabled) ?? true
+        self.autoApprovedCount = try c.decodeIfPresent(Int.self, forKey: .autoApprovedCount) ?? 0
+        self.geminiInstalled = try c.decodeIfPresent(Bool.self, forKey: .geminiInstalled) ?? false
+        self.geminiMcpConfigured = try c.decodeIfPresent(Bool.self, forKey: .geminiMcpConfigured) ?? false
+        self.geminiConnectorsEnabled = try c.decodeIfPresent(Bool.self, forKey: .geminiConnectorsEnabled) ?? false
+        self.geminiSkillInstalled = try c.decodeIfPresent(Bool.self, forKey: .geminiSkillInstalled) ?? false
+        self.geminiSandboxExecReady = try c.decodeIfPresent(Bool.self, forKey: .geminiSandboxExecReady) ?? false
+        self.localRunningJobs = try c.decodeIfPresent(Int.self, forKey: .localRunningJobs) ?? 0
+        self.remoteRunningJobs = try c.decodeIfPresent(Int.self, forKey: .remoteRunningJobs) ?? 0
+        self.nodes = try c.decodeIfPresent([FleetBridgeNodeItem].self, forKey: .nodes) ?? []
+        self.recentDispatches = try c.decodeIfPresent([FleetBridgeDispatchItem].self, forKey: .recentDispatches) ?? []
+        self.flowNeedsActionCount = try c.decodeIfPresent(Int.self, forKey: .flowNeedsActionCount) ?? 0
+        self.flowBlockedCount = try c.decodeIfPresent(Int.self, forKey: .flowBlockedCount) ?? 0
+        self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
     }
 
     public var totalActiveTasks: Int {
@@ -1644,7 +1722,10 @@ public struct ProviderFuelItem: Codable, Equatable, Identifiable, Sendable {
 
 public struct FleetGatewaySlotPayload: Codable, Equatable, Sendable {
     public var signedIn: Bool
+    public var accountEmail: String?
     public var accountEmailMasked: String?
+    public var localOplReusable: Bool
+    public var pending2FA: Bool
     public var balanceAmount: Double?
     public var balanceCurrency: String
     public var todayCost: Double?
@@ -1660,7 +1741,10 @@ public struct FleetGatewaySlotPayload: Codable, Equatable, Sendable {
 
     public init(
         signedIn: Bool,
+        accountEmail: String? = nil,
         accountEmailMasked: String? = nil,
+        localOplReusable: Bool = false,
+        pending2FA: Bool = false,
         balanceAmount: Double? = nil,
         balanceCurrency: String = "USD",
         todayCost: Double? = nil,
@@ -1675,7 +1759,10 @@ public struct FleetGatewaySlotPayload: Codable, Equatable, Sendable {
         snapshotUpdatedAt: Date? = nil
     ) {
         self.signedIn = signedIn
+        self.accountEmail = accountEmail
         self.accountEmailMasked = accountEmailMasked
+        self.localOplReusable = localOplReusable
+        self.pending2FA = pending2FA
         self.balanceAmount = balanceAmount
         self.balanceCurrency = balanceCurrency
         self.todayCost = todayCost
@@ -1691,7 +1778,8 @@ public struct FleetGatewaySlotPayload: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case signedIn, accountEmailMasked, balanceAmount, balanceCurrency, todayCost, todayTokens
+        case signedIn, accountEmail, accountEmailMasked, localOplReusable, pending2FA
+        case balanceAmount, balanceCurrency, todayCost, todayTokens
         case groupQuotas, agentRoutingModes, agentTargets, pendingModelDiffCount
         case isBusy, statusMessage, lastError, snapshotUpdatedAt
     }
@@ -1699,7 +1787,10 @@ public struct FleetGatewaySlotPayload: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.signedIn = try c.decodeIfPresent(Bool.self, forKey: .signedIn) ?? false
+        self.accountEmail = try c.decodeIfPresent(String.self, forKey: .accountEmail)
         self.accountEmailMasked = try c.decodeIfPresent(String.self, forKey: .accountEmailMasked)
+        self.localOplReusable = try c.decodeIfPresent(Bool.self, forKey: .localOplReusable) ?? false
+        self.pending2FA = try c.decodeIfPresent(Bool.self, forKey: .pending2FA) ?? false
         self.balanceAmount = try c.decodeIfPresent(Double.self, forKey: .balanceAmount)
         self.balanceCurrency = try c.decodeIfPresent(String.self, forKey: .balanceCurrency) ?? "USD"
         self.todayCost = try c.decodeIfPresent(Double.self, forKey: .todayCost)

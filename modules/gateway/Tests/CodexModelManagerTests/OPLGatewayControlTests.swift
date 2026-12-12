@@ -272,4 +272,189 @@ struct OPLGatewayControlTests {
         #expect(AgentTargetID.deepSeekHarness.requiredGroupDisplayName == "DeepSeek")
         #expect(AgentTargetID.crommaCode.requiredGroupDisplayName == "Gemini · DeepSeek")
     }
+
+    @Test("Interactive 2FA challenge login and peer SSO session import")
+    func twoFactorLoginAndPeerSessionImport() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let secretStore = InMemorySecretStore()
+        let metadataStore = GatewayMetadataStore(fileURL: tempDir.appendingPathComponent("gateway-state.json"))
+        let transport = MockGatewayTransport { request in
+            let path = request.url!.path
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/auth/login"):
+                return (200, [
+                    "code": 0,
+                    "data": [
+                        "requires_2fa": true,
+                        "temp_token": "challenge-token-1"
+                    ]
+                ])
+            case ("POST", "/api/v1/auth/login/2fa"):
+                let body = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as? [String: Any] ?? [:]
+                #expect(body["temp_token"] as? String == "challenge-token-1")
+                #expect(body["totp_code"] as? String == "654321")
+                return (200, [
+                    "code": 0,
+                    "data": [
+                        "access_token": "2fa-access-1",
+                        "refresh_token": "2fa-refresh-1"
+                    ]
+                ])
+            case ("GET", "/api/v1/user/profile"):
+                return (200, [
+                    "code": 0,
+                    "data": [
+                        "user": [
+                            "id": 208,
+                            "username": "SSO Operator",
+                            "email": "sso@example.org",
+                            "status": "active"
+                        ]
+                    ]
+                ])
+            case ("GET", "/api/v1/usage/dashboard/stats"):
+                return (200, ["code": 0, "data": ["today_tokens": 1_000, "currency": "USD"]])
+            case ("GET", "/api/v1/groups/available"):
+                return (200, ["code": 0, "data": ["groups": []]])
+            default:
+                return (404, ["code": 404])
+            }
+        }
+
+        let coordinator = OPLGatewayCoordinator(
+            secretStore: secretStore,
+            metadataStore: metadataStore,
+            transport: transport,
+            homeDirectory: tempDir,
+            environment: [:]
+        )
+
+        let challenge = try await coordinator.beginLogin(
+            email: "sso@example.org",
+            password: SyntheticTestFixture.credential("2fa-input"),
+            claimAllGroups: false,
+            probeModelsAfterLogin: false
+        )
+        let tempToken: String
+        switch challenge {
+        case .twoFactorRequired(let token):
+            tempToken = token
+        case .authenticated:
+            Issue.record("Expected 2FA challenge")
+            return
+        }
+        #expect(tempToken == "challenge-token-1")
+
+        let verified = try await coordinator.verifyTwoFactorLogin(
+            tempToken: tempToken,
+            totpCode: "654321",
+            claimAllGroups: false,
+            probeModelsAfterLogin: false
+        )
+        #expect(verified.account?.profile.email == "sso@example.org")
+        #expect(try secretStore.readSession()?.accessToken == "2fa-access-1")
+
+        let imported = try await coordinator.importSession(
+            accessToken: "peer-link-access",
+            refreshToken: "peer-link-refresh",
+            claimAllGroups: false,
+            probeModelsAfterLogin: false
+        )
+        #expect(imported.account?.profile.email == "sso@example.org")
+        #expect(try secretStore.readSession() == GatewaySession(
+            accessToken: "peer-link-access",
+            refreshToken: "peer-link-refresh"
+        ))
+    }
+
+    @Test("Local OPL Cloud session reuse rotates refresh_token under 0600 account.lock and preserves opld fields")
+    func localOPLSessionReuseRotatesRefreshTokenSafely() async throws {
+        let tempHome = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+        let gatewayDir = tempHome.appendingPathComponent("Library/Application Support/OPL/opl/gateway", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: gatewayDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let credsURL = gatewayDir.appendingPathComponent("credentials.json")
+        let initialRecord: [String: Any] = [
+            "surface_kind": "opl_gateway_credentials.v1",
+            "refresh_token": "opld-refresh-initial",
+            "account_email": "local-opl@example.org",
+            "extra_opld_field": "preserved"
+        ]
+        let initialData = try JSONSerialization.data(withJSONObject: initialRecord, options: [.prettyPrinted])
+        try initialData.write(to: credsURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: credsURL.path)
+
+        let secretStore = InMemorySecretStore()
+        let metadataStore = GatewayMetadataStore(fileURL: tempHome.appendingPathComponent("gateway-state.json"))
+        let transport = MockGatewayTransport { request in
+            let path = request.url!.path
+            switch (request.httpMethod ?? "GET", path) {
+            case ("POST", "/api/v1/auth/refresh"):
+                let body = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as? [String: Any] ?? [:]
+                #expect(body["refresh_token"] as? String == "opld-refresh-initial")
+                return (200, [
+                    "code": 0,
+                    "data": [
+                        "access_token": "reused-access-v2",
+                        "refresh_token": "opld-refresh-rotated-v2"
+                    ]
+                ])
+            case ("GET", "/api/v1/user/profile"):
+                return (200, [
+                    "code": 0,
+                    "data": [
+                        "user": [
+                            "id": 308,
+                            "username": "Local OPL User",
+                            "email": "local-opl@example.org",
+                            "status": "active"
+                        ]
+                    ]
+                ])
+            case ("GET", "/api/v1/usage/dashboard/stats"):
+                return (200, ["code": 0, "data": ["today_tokens": 500, "currency": "USD"]])
+            case ("GET", "/api/v1/groups/available"):
+                return (200, ["code": 0, "data": ["groups": []]])
+            default:
+                return (404, ["code": 404])
+            }
+        }
+
+        let coordinator = OPLGatewayCoordinator(
+            secretStore: secretStore,
+            metadataStore: metadataStore,
+            transport: transport,
+            homeDirectory: tempHome,
+            environment: [:]
+        )
+
+        #expect(coordinator.hasReusableLocalOPLSession())
+        let state = try await coordinator.reuseLocalOPLSession(
+            claimAllGroups: false,
+            probeModelsAfterLogin: false
+        )
+        #expect(state.account?.profile.email == "local-opl@example.org")
+        #expect(try secretStore.readSession() == GatewaySession(
+            accessToken: "reused-access-v2",
+            refreshToken: "opld-refresh-rotated-v2"
+        ))
+
+        let lockURL = gatewayDir.appendingPathComponent("account.lock")
+        #expect(!FileManager.default.fileExists(atPath: lockURL.path))
+
+        let updatedRaw = try JSONSerialization.jsonObject(with: Data(contentsOf: credsURL)) as? [String: Any]
+        #expect(updatedRaw?["refresh_token"] as? String == "opld-refresh-rotated-v2")
+        #expect(updatedRaw?["surface_kind"] as? String == "opl_gateway_credentials.v1")
+        #expect(updatedRaw?["extra_opld_field"] as? String == "preserved")
+        let attrs = try FileManager.default.attributesOfItem(atPath: credsURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect((perms & 0o777) == 0o600)
+    }
 }
