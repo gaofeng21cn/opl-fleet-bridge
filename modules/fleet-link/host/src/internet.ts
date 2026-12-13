@@ -473,7 +473,10 @@ export async function createLinkInternet({ dataDir, handle, origin = LINK_SERVIC
         return new WebSocket(target, { headers: { "X-OPL-Account": scope! }, perMessageDeflate: false,
           followRedirects: false, handshakeTimeout: 5_000 });
       };
-      const rtc = rtcFactoryProvider ?? (async () => (await remoteRtc()).loadNodeRtcFactory({ routeTargets: [service] }));
+      const rtc = rtcFactoryProvider ?? (async () => {
+        const mod = await remoteRtc();
+        return (await mod.loadWeriftFactory?.({ routeTargets: [service] })) ?? mod.loadNodeRtcFactory({ routeTargets: [service] });
+      });
       connection = new classes.HostServerConnection(config, identity, identities, api, controller, logger, socket, rtc, () => []);
       reasonCode = undefined;
       connection.start();

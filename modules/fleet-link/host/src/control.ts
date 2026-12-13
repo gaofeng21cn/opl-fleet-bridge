@@ -124,6 +124,7 @@ export async function createControlServer(directory: string, handle: Handler) {
         if (!ready) throw new LinkError("link_control_starting", "Host control is starting", 503);
         const request = fields(JSON.parse(data.slice(0, newline)));
         if (request.command === "authorizeAccount") socket.setTimeout(75_000);
+        else if (request.command === "crossdeskStart" || request.command === "configureDesktop") socket.setTimeout(195_000);
         return handle(request, callback => {
           if (socket.destroyed) callback();
           else replied = callback;

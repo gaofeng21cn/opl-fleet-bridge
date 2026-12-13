@@ -7,6 +7,7 @@ import { dirname, join, posix as posixPath } from "node:path";
 import { promisify } from "node:util";
 import { findBinary, privateDirectory, readPrivateJson, writePrivateJson } from "./runtime.js";
 import { LinkError, fields, isRecord, required } from "./types.js";
+import type { CrossDeskInstallState } from "./crossdesk-installer.js";
 import {
   DEFAULT_CROSSDESK_HOST,
   DEFAULT_CROSSDESK_PORT,
@@ -33,6 +34,7 @@ export {
   findCrossDeskBinary,
   isWsl,
   resolveCrossDeskConfigPath,
+  type CrossDeskInstallState,
   type CrossDeskPermissions,
   type CrossDeskSidecarMode,
   type CrossDeskSidecarStatus,
@@ -67,6 +69,7 @@ export interface DesktopConfigState {
   autoConfigured?: boolean;
   rustdeskConfigPath?: string;
   linkHostId?: string;
+  crossdeskEnabled?: boolean;
   crossdeskDeviceId?: string;
   crossdeskPassword?: string;
   crossdeskSidecarMode?: CrossDeskSidecarMode;
@@ -78,11 +81,15 @@ export interface DesktopConfigState {
 export interface CrossDeskStatus {
   installed: boolean;
   selfHosted: boolean;
+  enabled?: boolean;
   managed?: boolean;
   running?: boolean;
   connected?: boolean;
   legacyPreserved?: boolean;
   unattendedService?: boolean;
+  installState?: CrossDeskInstallState;
+  installProgress?: number;
+  installError?: string;
   hasManagedPassword?: boolean;
   password?: string;
   permissions?: CrossDeskPermissions;
@@ -693,6 +700,7 @@ export async function installRustDeskBinary(options: {
 /** Read CrossDesk metadata from private desktop.json (0600) fail-open. */
 export async function readCrossDeskState(dataDir: string): Promise<{
   linkHostId?: string;
+  enabled?: boolean;
   deviceId?: string;
   password?: string;
   mode?: CrossDeskSidecarMode;
@@ -700,6 +708,7 @@ export async function readCrossDeskState(dataDir: string): Promise<{
   const stored = await readStoredDesktopState(dataDir);
   return {
     linkHostId: cleanString(stored?.linkHostId),
+    ...(typeof stored?.crossdeskEnabled === "boolean" ? { enabled: stored.crossdeskEnabled } : {}),
     deviceId: normalizeDeviceId(stored?.crossdeskDeviceId),
     password: isValidCrossDeskPassword(stored?.crossdeskPassword) ? stored!.crossdeskPassword : undefined,
     mode: stored?.crossdeskSidecarMode === "auto" || stored?.crossdeskSidecarMode === "embedded" || stored?.crossdeskSidecarMode === "legacy"
@@ -713,6 +722,7 @@ export async function saveCrossDeskState(
   dataDir: string,
   patch: {
     linkHostId?: string;
+    crossdeskEnabled?: boolean;
     crossdeskDeviceId?: string;
     crossdeskPassword?: string;
     crossdeskSidecarMode?: CrossDeskSidecarMode;
@@ -721,6 +731,11 @@ export async function saveCrossDeskState(
   const stored = await readStoredDesktopState(dataDir);
   const stateFile = join(dataDir, DESKTOP_STATE_FILE);
   const linkHostId = cleanString(patch.linkHostId) ?? cleanString(stored?.linkHostId);
+  const crossdeskEnabled = typeof patch.crossdeskEnabled === "boolean"
+    ? patch.crossdeskEnabled
+    : typeof stored?.crossdeskEnabled === "boolean"
+      ? stored.crossdeskEnabled
+      : undefined;
   const crossdeskDeviceId = normalizeDeviceId(patch.crossdeskDeviceId) ?? normalizeDeviceId(stored?.crossdeskDeviceId);
   const crossdeskPassword = isValidCrossDeskPassword(patch.crossdeskPassword)
     ? patch.crossdeskPassword
@@ -747,6 +762,7 @@ export async function saveCrossDeskState(
     ...(stored?.autoConfigured !== undefined ? { autoConfigured: stored.autoConfigured } : {}),
     ...(stored?.rustdeskConfigPath ? { rustdeskConfigPath: stored.rustdeskConfigPath } : {}),
     ...(linkHostId ? { linkHostId } : {}),
+    ...(crossdeskEnabled !== undefined ? { crossdeskEnabled } : {}),
     ...(crossdeskDeviceId ? { crossdeskDeviceId } : {}),
     ...(crossdeskPassword ? { crossdeskPassword } : {}),
     ...(crossdeskSidecarMode ? { crossdeskSidecarMode } : {}),
@@ -785,7 +801,7 @@ export async function readCrossDeskStatus({
     binaryOverride !== undefined ? Promise.resolve(cleanString(binaryOverride)) : findCrossDeskBinary({ env, platform }),
     sidecarBinaryOverride !== undefined
       ? Promise.resolve(cleanString(sidecarBinaryOverride))
-      : findBundledCrossDeskHostBinary({ env, platform }),
+      : findBundledCrossDeskHostBinary({ env, platform, dataDir }),
     dataDir ? readStoredDesktopState(dataDir) : Promise.resolve(undefined),
     !sidecarStatus && dataDir
       ? readCrossDeskSidecarStatusFile(resolveCrossDeskSidecarDir(dataDir))
@@ -804,6 +820,9 @@ export async function readCrossDeskStatus({
       : undefined;
   const hasManagedPassword = Boolean(sidecarStatus?.hasManagedPassword || diskSidecar?.hasPassword || storedPassword);
   const storedDeviceId = normalizeDeviceId(stored?.crossdeskDeviceId);
+  const storedEnabled = typeof stored?.crossdeskEnabled === "boolean" ? stored.crossdeskEnabled : undefined;
+  const resolvedInstallState: CrossDeskInstallState = sidecarStatus?.installState
+    ?? (Boolean(binary || bundledBinary || winService) ? "installed" : "not_installed");
 
   const sidecarActive = Boolean(
     sidecarStatus?.managed
@@ -824,11 +843,15 @@ export async function readCrossDeskStatus({
     return {
       installed: true,
       selfHosted: true,
+      enabled: storedEnabled ?? true,
       managed: true,
       running,
       connected,
       legacyPreserved: false,
       ...(unattendedService ? { unattendedService: true } : {}),
+      installState: "installed",
+      ...(sidecarStatus?.installProgress !== undefined ? { installProgress: sidecarStatus.installProgress } : {}),
+      ...(sidecarStatus?.installError ? { installError: sidecarStatus.installError } : {}),
       hasManagedPassword,
       ...(includeSecret && storedPassword ? { password: storedPassword } : {}),
       ...(permissions ? { permissions } : {}),
@@ -843,10 +866,14 @@ export async function readCrossDeskStatus({
   return {
     installed: Boolean(binary || bundledBinary),
     selfHosted: ini?.enableSelfHosted === true,
+    ...(storedEnabled !== undefined ? { enabled: storedEnabled } : {}),
     managed: false,
     ...(sidecarStatus?.running !== undefined ? { running: sidecarStatus.running } : {}),
     ...(sidecarStatus?.connected !== undefined ? { connected: sidecarStatus.connected } : {}),
     ...(legacyPreserved ? { legacyPreserved: true } : {}),
+    installState: resolvedInstallState,
+    ...(sidecarStatus?.installProgress !== undefined ? { installProgress: sidecarStatus.installProgress } : {}),
+    ...(sidecarStatus?.installError ? { installError: sidecarStatus.installError } : {}),
     hasManagedPassword,
     ...(includeSecret && storedPassword ? { password: storedPassword } : {}),
     ...(sidecarStatus?.permissions ?? diskSidecar?.permissions
@@ -935,6 +962,7 @@ export async function configureCrossDesk({
       ...(stored?.autoConfigured !== undefined ? { autoConfigured: stored.autoConfigured } : {}),
       ...(stored?.rustdeskConfigPath ? { rustdeskConfigPath: stored.rustdeskConfigPath } : {}),
       ...(stored?.linkHostId ? { linkHostId: stored.linkHostId } : {}),
+      ...(typeof stored?.crossdeskEnabled === "boolean" ? { crossdeskEnabled: stored.crossdeskEnabled } : {}),
       crossdeskDeviceId: cleanDeviceId,
       ...(isValidCrossDeskPassword(stored?.crossdeskPassword) ? { crossdeskPassword: stored!.crossdeskPassword } : {}),
       ...(stored?.crossdeskSidecarMode ? { crossdeskSidecarMode: stored.crossdeskSidecarMode } : {}),
@@ -1192,6 +1220,7 @@ export async function configureRustDesk({
     autoConfigured,
     ...(tomlApplied ? { rustdeskConfigPath: paths.networkToml } : {}),
     ...(stored?.linkHostId ? { linkHostId: stored.linkHostId } : {}),
+    ...(typeof stored?.crossdeskEnabled === "boolean" ? { crossdeskEnabled: stored.crossdeskEnabled } : {}),
     ...(stored?.crossdeskDeviceId ? { crossdeskDeviceId: stored.crossdeskDeviceId } : {}),
     ...(isValidCrossDeskPassword(stored?.crossdeskPassword) ? { crossdeskPassword: stored!.crossdeskPassword } : {}),
     ...(stored?.crossdeskSidecarMode ? { crossdeskSidecarMode: stored.crossdeskSidecarMode } : {}),
@@ -1419,6 +1448,7 @@ export async function saveDeskSyncToken(
     ...(stored?.autoConfigured !== undefined ? { autoConfigured: stored.autoConfigured } : {}),
     ...(stored?.rustdeskConfigPath ? { rustdeskConfigPath: stored.rustdeskConfigPath } : {}),
     ...(stored?.linkHostId ? { linkHostId: stored.linkHostId } : {}),
+    ...(typeof stored?.crossdeskEnabled === "boolean" ? { crossdeskEnabled: stored.crossdeskEnabled } : {}),
     ...(stored?.crossdeskDeviceId ? { crossdeskDeviceId: stored.crossdeskDeviceId } : {}),
     ...(isValidCrossDeskPassword(stored?.crossdeskPassword) ? { crossdeskPassword: stored!.crossdeskPassword } : {}),
     ...(stored?.crossdeskSidecarMode ? { crossdeskSidecarMode: stored.crossdeskSidecarMode } : {}),

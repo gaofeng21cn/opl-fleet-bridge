@@ -1,6 +1,7 @@
 .build/
 .cache/
 dist/
+bundle/
 node_modules/
 .DS_Store
 __pycache__/

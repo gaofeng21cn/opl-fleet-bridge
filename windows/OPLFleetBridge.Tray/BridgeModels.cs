@@ -93,6 +93,54 @@ internal sealed class BridgeLinkAccountItem
     public string? Email { get; set; }
 }
 
+internal sealed class BridgeLinkCrossDeskItem
+{
+    [JsonPropertyName("installed")]
+    public bool Installed { get; set; }
+
+    [JsonPropertyName("managed")]
+    public bool Managed { get; set; }
+
+    [JsonPropertyName("running")]
+    public bool Running { get; set; }
+
+    [JsonPropertyName("connected")]
+    public bool Connected { get; set; }
+
+    [JsonPropertyName("legacyPreserved")]
+    public bool LegacyPreserved { get; set; }
+
+    [JsonPropertyName("unattendedService")]
+    public bool UnattendedService { get; set; }
+
+    [JsonPropertyName("installState")]
+    public string? InstallState { get; set; }
+
+    [JsonPropertyName("installProgress")]
+    public int? InstallProgress { get; set; }
+
+    [JsonPropertyName("installError")]
+    public string? InstallError { get; set; }
+
+    [JsonPropertyName("deviceId")]
+    public string? DeviceId { get; set; }
+
+    [JsonPropertyName("serverHost")]
+    public string? ServerHost { get; set; }
+}
+
+internal sealed class BridgeLinkDesktopItem
+{
+    [JsonPropertyName("available")]
+    public bool Available { get; set; }
+
+    [JsonPropertyName("deviceId")]
+    public string? DeviceId { get; set; }
+
+    [JsonPropertyName("crossdesk")]
+    public BridgeLinkCrossDeskItem? CrossDesk { get; set; }
+}
+
 internal sealed class BridgeLinkPayload
 {
     [JsonPropertyName("running")]
@@ -121,6 +169,9 @@ internal sealed class BridgeLinkPayload
 
     [JsonPropertyName("harnesses")]
     public List<BridgeLinkHarnessItem> Harnesses { get; set; } = [];
+
+    [JsonPropertyName("desktop")]
+    public BridgeLinkDesktopItem? Desktop { get; set; }
 }
 
 internal sealed class BridgeLinkPairingPayload

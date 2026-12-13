@@ -49,6 +49,10 @@ async function createFakeSidecarBinary(dir: string, deviceId = "889900112") {
   const script = `#!/usr/bin/env node
 const fs = require("node:fs");
 const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("v0.1.0\\n");
+  process.exit(0);
+}
 fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(args));
 let statusFile = "";
 for (let i = 0; i < args.length; i += 1) {

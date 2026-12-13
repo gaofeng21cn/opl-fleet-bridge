@@ -6,6 +6,13 @@ import { homedir } from "node:os";
 import { dirname, join, posix as posixPath, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import {
+  CrossDeskInstaller,
+  readVerifiedCrossDeskInstallReceipt,
+  resolveCrossDeskPlatformKey,
+  type CrossDeskInstallerOptions,
+  type CrossDeskInstallState,
+} from "./crossdesk-installer.js";
 import { errorCode, findBinary, privateDirectory } from "./runtime.js";
 import { LinkError, required } from "./types.js";
 
@@ -34,6 +41,9 @@ export interface CrossDeskSidecarStatus {
   connected: boolean;
   legacyPreserved: boolean;
   unattendedService?: boolean;
+  installState?: CrossDeskInstallState;
+  installProgress?: number;
+  installError?: string;
   deviceId?: string;
   serverHost?: string;
   serverPort?: number;
@@ -72,10 +82,14 @@ export interface CrossDeskSidecarOptions {
   password?: string;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  arch?: string;
+  appVersion?: string | null;
   home?: string;
   binaryOverride?: string | null;
   legacyBinaryOverride?: string | null;
   hostDir?: string;
+  allowOnDemandDownload?: boolean;
+  installerOptions?: Partial<CrossDeskInstallerOptions>;
   onReady?: (info: {
     deviceId: string;
     password: string;
@@ -357,11 +371,13 @@ function ancestorDirs(startDir: string, depth = 6): string[] {
   return dirs;
 }
 
-/** Locate the bundled headless `opl-crossdesk-host` binary fail-open. */
+/** Locate an installed on-demand or bundled headless `opl-crossdesk-host` binary without touching network. */
 export async function findBundledCrossDeskHostBinary(options: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  arch?: string;
   hostDir?: string;
+  dataDir?: string;
 } = {}): Promise<string | undefined> {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
@@ -373,10 +389,24 @@ export async function findBundledCrossDeskHostBinary(options: {
     if (found) return found;
   }
 
-  const startDirs = [
-    dirname(process.execPath),
-    options.hostDir ?? dirname(fileURLToPath(import.meta.url)),
-  ];
+  if (options.dataDir) {
+    const platformKey = resolveCrossDeskPlatformKey(platform, options.arch ?? process.arch);
+    const verified = await readVerifiedCrossDeskInstallReceipt(
+      resolveCrossDeskSidecarDir(options.dataDir),
+      { ...(platformKey ? { platformKey } : {}) },
+    );
+    if (verified?.binaryPath) {
+      const found = await findBinary(verified.binaryPath, env);
+      if (found) return found;
+    }
+  }
+
+  const startDirs = options.hostDir
+    ? [options.hostDir]
+    : [
+      dirname(process.execPath),
+      dirname(fileURLToPath(import.meta.url)),
+    ];
   const candidateRelatives = platform === "win32"
     ? [
       join("helpers", "crossdesk-host", exeName),
@@ -525,16 +555,19 @@ export class CrossDeskSidecarManager {
   readonly dataDir: string;
   readonly sidecarDir: string;
   readonly statusFile: string;
+  readonly installer: CrossDeskInstaller;
   private serverHost: string;
   private serverPort: number;
   private mode: CrossDeskSidecarMode;
   private password?: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly platform: NodeJS.Platform;
+  private readonly arch: string;
   private readonly home?: string;
   private readonly binaryOverride?: string | null;
   private readonly legacyBinaryOverride?: string | null;
   private readonly hostDir?: string;
+  private readonly allowOnDemandDownload: boolean;
   private readonly onReady?: CrossDeskSidecarOptions["onReady"];
 
   private child?: ChildProcess;
@@ -565,15 +598,45 @@ export class CrossDeskSidecarManager {
     this.password = isValidCrossDeskPassword(options.password) ? options.password : undefined;
     this.env = options.env ?? process.env;
     this.platform = options.platform ?? process.platform;
+    this.arch = options.arch ?? process.arch;
     this.home = options.home;
     this.binaryOverride = options.binaryOverride;
     this.legacyBinaryOverride = options.legacyBinaryOverride;
     this.hostDir = options.hostDir;
+    this.allowOnDemandDownload = options.allowOnDemandDownload ?? (options.binaryOverride === undefined);
     this.onReady = options.onReady;
+    this.installer = new CrossDeskInstaller({
+      sidecarDir: this.sidecarDir,
+      platform: this.platform,
+      arch: this.arch,
+      appVersion: options.appVersion,
+      hostDir: this.hostDir,
+      env: this.env,
+      ...options.installerOptions,
+    });
   }
 
   getManagedPassword(): string | undefined {
     return this.password;
+  }
+
+  /** Check whether a local runtime binary or active Windows service already exists without downloading. */
+  async hasLocalRuntimeAvailable(): Promise<boolean> {
+    const winService = await readActiveWindowsServiceStatus({ platform: this.platform, env: this.env });
+    if (winService) return true;
+    if (this.binaryOverride !== undefined) {
+      return cleanString(this.binaryOverride)
+        ? Boolean(await findBinary(cleanString(this.binaryOverride)!, this.env))
+        : false;
+    }
+    const localBin = await findBundledCrossDeskHostBinary({
+      env: this.env,
+      platform: this.platform,
+      arch: this.arch,
+      hostDir: this.hostDir,
+      dataDir: this.dataDir,
+    });
+    return Boolean(localBin);
   }
 
   private isChildRunning(): boolean {
@@ -592,8 +655,30 @@ export class CrossDeskSidecarManager {
     serverPort?: number;
     password?: string;
     rotatePassword?: boolean;
+    downloadIfMissing?: boolean;
   }): Promise<CrossDeskSidecarStatus> {
     return this.serialize(() => this.startInternal(override));
+  }
+
+  /**
+   * Kick off on-demand installation + sidecar startup asynchronously in the daemon's single-flight
+   * queue so UI buttons immediately transition to `downloading` without blocking IPC.
+   */
+  async startAsync(override?: {
+    mode?: CrossDeskSidecarMode;
+    serverHost?: string;
+    serverPort?: number;
+    password?: string;
+    rotatePassword?: boolean;
+  }): Promise<CrossDeskSidecarStatus> {
+    if (await this.hasLocalRuntimeAvailable()) {
+      return this.start({ ...override, downloadIfMissing: false });
+    }
+    this.stopping = false;
+    // Start single-flight download immediately so `installer.snapshot()` transitions to `downloading` synchronously.
+    void this.installer.ensureInstalled().catch(() => {});
+    void this.start({ ...override, downloadIfMissing: true }).catch(() => {});
+    return this.buildStatus();
   }
 
   private async startInternal(override?: {
@@ -602,6 +687,7 @@ export class CrossDeskSidecarManager {
     serverPort?: number;
     password?: string;
     rotatePassword?: boolean;
+    downloadIfMissing?: boolean;
   }): Promise<CrossDeskSidecarStatus> {
     const nextMode = override?.mode ?? this.mode;
     const nextHost = override?.serverHost !== undefined
@@ -688,20 +774,43 @@ export class CrossDeskSidecarManager {
     }
 
     this.legacyPreserved = false;
-    const binary = this.binaryOverride !== undefined
+    let binary = this.binaryOverride !== undefined
       ? (cleanString(this.binaryOverride)
         ? await findBinary(cleanString(this.binaryOverride)!, this.env)
         : undefined)
       : await findBundledCrossDeskHostBinary({
         env: this.env,
         platform: this.platform,
+        arch: this.arch,
         hostDir: this.hostDir,
+        dataDir: this.dataDir,
       });
-    this.binaryPath = binary;
 
+    const shouldDownload = !binary
+      && this.binaryOverride === undefined
+      && (override?.downloadIfMissing ?? this.allowOnDemandDownload);
+    if (shouldDownload && !this.stopping) {
+      try {
+        binary = await this.installer.ensureInstalled();
+      } catch (error) {
+        this.binaryPath = undefined;
+        this.started = false;
+        this.lastError = error instanceof Error ? error.message : "Failed to download CrossDesk runtime";
+        return this.buildStatus();
+      }
+    }
+
+    if (this.stopping) {
+      this.started = false;
+      return this.buildStatus();
+    }
+
+    this.binaryPath = binary;
     if (!binary) {
       this.started = false;
-      this.lastError = "Bundled opl-crossdesk-host binary not found";
+      this.lastError = this.binaryOverride !== undefined
+        ? "Bundled opl-crossdesk-host binary not found"
+        : "opl-crossdesk-host is not installed yet; enable Remote Desktop to download it on demand";
       return this.buildStatus();
     }
 
@@ -891,6 +1000,7 @@ export class CrossDeskSidecarManager {
     this.stopping = true;
     this.started = false;
     this.clearTimers();
+    await this.installer.cancel();
     return this.serialize(async () => {
       await this.stopChild();
       await this.refreshStatusFile();
@@ -899,7 +1009,10 @@ export class CrossDeskSidecarManager {
   }
 
   async status(): Promise<CrossDeskSidecarStatus> {
-    await this.refreshStatusFile();
+    await Promise.all([
+      this.refreshStatusFile(),
+      this.installer.refreshFromDisk(),
+    ]);
     return this.buildStatus();
   }
 
@@ -909,16 +1022,25 @@ export class CrossDeskSidecarManager {
       && this.lastStatusFile?.unattendedService === true
       && this.lastStatusFile?.running === true,
     );
+    const installSnap = this.installer.snapshot();
+    const effectiveBinaryPath = this.binaryPath ?? installSnap.binaryPath;
+    const installState: CrossDeskInstallState = serviceActive || effectiveBinaryPath
+      ? "installed"
+      : installSnap.state;
     const running = serviceActive || this.isChildRunning();
-    const managed = !this.legacyPreserved && Boolean(serviceActive || this.binaryPath || running || this.lastStatusFile);
+    const managed = !this.legacyPreserved && Boolean(serviceActive || effectiveBinaryPath || running || this.lastStatusFile);
     const connected = running && this.lastStatusFile?.connected === true;
     const configPath = this.externalServiceDir ? join(this.externalServiceDir, "config.ini") : join(this.sidecarDir, "config.ini");
+    const effectiveError = this.lastError ?? installSnap.error;
     return {
       managed,
       running,
       connected,
       legacyPreserved: this.legacyPreserved,
       ...(serviceActive ? { unattendedService: true } : {}),
+      installState,
+      ...(installSnap.progress !== undefined ? { installProgress: installSnap.progress } : {}),
+      ...(installSnap.error ? { installError: installSnap.error } : {}),
       ...(this.lastStatusFile?.deviceId ? { deviceId: this.lastStatusFile.deviceId } : {}),
       serverHost: this.lastStatusFile?.serverHost ?? this.serverHost,
       serverPort: this.lastStatusFile?.serverPort ?? this.serverPort,
@@ -926,9 +1048,9 @@ export class CrossDeskSidecarManager {
       ...(this.lastStatusFile?.passwordApplied !== undefined ? { passwordApplied: this.lastStatusFile.passwordApplied } : {}),
       ...(this.lastStatusFile?.permissions ? { permissions: this.lastStatusFile.permissions } : {}),
       ...(managed ? { configPath } : {}),
-      ...(this.binaryPath ? { binaryPath: this.binaryPath } : {}),
+      ...(effectiveBinaryPath ? { binaryPath: effectiveBinaryPath } : {}),
       ...(running && this.child?.pid ? { pid: this.child.pid } : this.lastStatusFile?.pid ? { pid: this.lastStatusFile.pid } : {}),
-      ...(this.lastError ? { lastError: this.lastError } : {}),
+      ...(effectiveError ? { lastError: effectiveError } : {}),
       ...(this.lastStatusFile?.updatedAt ? { updatedAt: this.lastStatusFile.updatedAt } : {}),
     };
   }

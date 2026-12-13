@@ -97,6 +97,25 @@ public final class ControlSocketClient: @unchecked Sendable {
         )
     }
 
+    public func startCrossDesk(asyncInstall: Bool = true, rotatePassword: Bool = false) async throws {
+        _ = try await invokeRaw(
+            command: "crossdeskStart",
+            params: [
+                "asyncInstall": AnyCodableValue(asyncInstall),
+                "rotatePassword": AnyCodableValue(rotatePassword),
+            ],
+            timeout: asyncInstall ? 15.0 : 195.0
+        )
+    }
+
+    public func stopCrossDesk() async throws {
+        _ = try await invokeRaw(
+            command: "crossdeskStop",
+            params: [:],
+            timeout: 15.0
+        )
+    }
+
     public func setPreferences(singleIconCooperation: Bool? = nil, approvalMode: String? = nil) async throws {
         var params: [String: AnyCodableValue] = [:]
         if let singleIconCooperation {

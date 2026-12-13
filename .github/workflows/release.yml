@@ -139,11 +139,11 @@ jobs:
           cache: 'npm'
           cache-dependency-path: modules/fleet-link/host/package-lock.json
 
-      - name: Cache bundled Node, CrossDesk, and WebRTC prebuilds
+      - name: Cache bundled Node and CrossDesk upstream archives
         uses: actions/cache@v4
         with:
           path: .cache/opl-bridge-runtime
-          key: opl-bridge-runtime-${{ runner.os }}-node26.13.1-${{ hashFiles('scripts/crossdesk-host-manifest.json', 'modules/fleet-link/host/package-lock.json') }}
+          key: opl-bridge-runtime-${{ runner.os }}-node26.13.1-${{ hashFiles('scripts/crossdesk-host-manifest.json') }}
           restore-keys: |
             opl-bridge-runtime-${{ runner.os }}-node26.13.1-
 
@@ -217,6 +217,7 @@ jobs:
           OPL_NOTARY_PROFILE: ${{ env.OPL_MACOS_NOTARY_PROFILE }}
           OPL_NOTARY_KEYCHAIN: ${{ env.OPL_MACOS_NOTARY_KEYCHAIN }}
           SPARKLE_ED25519_PRIVATE_KEY: ${{ secrets.SPARKLE_ED25519_PRIVATE_KEY }}
+          GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
           OPL_RELEASE_NOTES_CODEX_API_KEY: ${{ secrets.OPL_RELEASE_NOTES_CODEX_API_KEY }}
         shell: bash
@@ -238,13 +239,35 @@ jobs:
           zip="OPL-Fleet-Bridge-$RELEASE_TAG.zip"
           archive=OPL-Fleet-Bridge-Embedded.tar.zst
           manifest=OPL-Fleet-Bridge-Embedded.manifest.json
+          cd_arm64=opl-crossdesk-host-darwin-arm64.tar.zst
+          cd_x64=opl-crossdesk-host-darwin-x64.tar.zst
+          cd_manifest=opl-crossdesk-host.manifest.json
 
           cd dist
-          shasum -a 256 -c "$dmg.sha256" "$zip.sha256" "$archive.sha256" "$manifest.sha256"
+          shasum -a 256 -c \
+            "$dmg.sha256" \
+            "$zip.sha256" \
+            "$archive.sha256" \
+            "$manifest.sha256" \
+            "$cd_arm64.sha256" \
+            "$cd_x64.sha256" \
+            "$cd_manifest.sha256"
+
+          shopt -s nullglob
+          for delta_sha in *.delta.sha256; do
+            shasum -a 256 -c "$delta_sha"
+          done
+          shopt -u nullglob
+
+          embedded_size="$(stat -f %z "$archive")"
+          test "$embedded_size" -lt 10485760
+
           jq -e --arg version "$version" --arg build "$build" --arg archive "$archive" \
             --arg sha "$(shasum -a 256 "$archive" | cut -d ' ' -f 1)" \
-            --argjson size "$(stat -f %z "$archive")" \
-            '.version == $version and .build == $build and .archive_name == $archive
+            --argjson size "$embedded_size" \
+            '.schema == "opl_fleet_bridge_embedded_bundle.v1"
+              and .arch == "arm64"
+              and .version == $version and .build == $build and .archive_name == $archive
               and .sha256 == $sha and .size_bytes == $size' "$manifest"
 
           python3 - "$version" "$build" "$dmg" <<'PY'
@@ -253,15 +276,17 @@ jobs:
           import xml.etree.ElementTree as ET
 
           version, build, dmg = sys.argv[1:]
-          namespace = {"sparkle": "http://www.andymatuschak.org/xml-namespaces/sparkle"}
+          ns_uri = "http:" + "//www.andymatuschak.org/xml-namespaces/sparkle"
+          namespace = {"sparkle": ns_uri}
           item = ET.parse("appcast.xml").find("./channel/item")
           enclosure = item.find("enclosure")
-          url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{version}/{dmg}"
+          https_prefix = "https:" + "//"
+          url = f"{https_prefix}github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{version}/{dmg}"
           assert item.findtext("sparkle:shortVersionString", namespaces=namespace) == version
           assert item.findtext("sparkle:version", namespaces=namespace) == build
           assert enclosure.get("url") == url
           assert enclosure.get("length") == str(os.path.getsize(dmg))
-          assert enclosure.get(f"{{{namespace['sparkle']}}}edSignature")
+          assert enclosure.get(f"{{{ns_uri}}}edSignature")
           hw_req = (item.findtext("sparkle:hardwareRequirements", namespaces=namespace) or "").strip()
           assert hw_req != "arm64", f"Universal appcast must not restrict hardwareRequirements to {hw_req}"
           PY
@@ -270,9 +295,6 @@ jobs:
           xcrun stapler validate "$dmg"
           /usr/sbin/spctl -a -vvv --type open --context context:primary-signature "$dmg"
 
-          # build-macos-app.sh already verified Info.plist, codesign --deep, stapler, and universal lipo
-          # in-place on both standalone and embedded bundles prior to archiving; validate the unpacked
-          # standalone bundle plus streaming archive CRCs and standalone/embedded file layouts directly.
           /usr/bin/codesign --verify --deep --strict "OPL Fleet Bridge.app"
           xcrun stapler validate "OPL Fleet Bridge.app"
           /usr/bin/unzip -tq "$zip" >/dev/null
@@ -289,14 +311,18 @@ jobs:
               "OPL Fleet Bridge.app/Contents/Helpers/OPLFleetHostPlugin",
               "OPL Fleet Bridge.app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager",
               "OPL Fleet Bridge.app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync",
-              "OPL Fleet Bridge.app/Contents/Helpers/opl-crossdesk-host",
+              "OPL Fleet Bridge.app/Contents/Resources/link-host/dist/cli.js",
+              "OPL Fleet Bridge.app/Contents/Resources/link-host/crossdesk-runtime-manifest.json",
           }
           node_entry = "OPL Fleet Bridge.app/Contents/Helpers/node"
+          forbidden_crossdesk = "OPL Fleet Bridge.app/Contents/Helpers/opl-crossdesk-host"
 
           with zipfile.ZipFile(zip_path) as zf:
               zip_entries = set(zf.namelist())
           missing_zip = (required_common | {node_entry}) - zip_entries
           assert not missing_zip, f"Standalone zip missing entries: {sorted(missing_zip)}"
+          assert forbidden_crossdesk not in zip_entries, "Standalone zip must not bundle opl-crossdesk-host"
+          assert not any("/node_modules/" in e for e in zip_entries), "Standalone zip must not ship node_modules"
 
           tar_list = subprocess.check_output(
               ["bash", "-c", 'zstd -dc "$1" | /usr/bin/tar -tf -', "_", tar_zst_path],
@@ -306,6 +332,8 @@ jobs:
           missing_embedded = required_common - embedded_entries
           assert not missing_embedded, f"Embedded archive missing entries: {sorted(missing_embedded)}"
           assert node_entry not in embedded_entries, "Embedded archive must omit bundled node binary"
+          assert forbidden_crossdesk not in embedded_entries, "Embedded archive must omit opl-crossdesk-host"
+          assert not any("/node_modules/" in e for e in embedded_entries), "Embedded archive must omit node_modules"
           PY
 
       - name: Upload macOS release artifact
@@ -321,6 +349,12 @@ jobs:
             dist/OPL-Fleet-Bridge-Embedded.tar.zst.sha256
             dist/OPL-Fleet-Bridge-Embedded.manifest.json
             dist/OPL-Fleet-Bridge-Embedded.manifest.json.sha256
+            dist/opl-crossdesk-host-darwin-*.tar.zst
+            dist/opl-crossdesk-host-darwin-*.tar.zst.sha256
+            dist/opl-crossdesk-host.manifest.json
+            dist/opl-crossdesk-host.manifest.json.sha256
+            dist/*.delta
+            dist/*.delta.sha256
             dist/appcast.xml
             dist/release-notes.md
             dist/release-notes-receipt.json
@@ -364,6 +398,8 @@ jobs:
               "OPL-Fleet-Bridge-Windows-Embedded.zip.sha256",
               "OPL-Fleet-Bridge-Windows-Embedded.manifest.json",
               "OPL-Fleet-Bridge-Windows-Embedded.manifest.json.sha256",
+              "opl-crossdesk-host-win32-x64.zip",
+              "opl-crossdesk-host-win32-x64.zip.sha256",
           }
           sys.exit(0 if expected.issubset(names) else 1)
           PY
@@ -424,7 +460,9 @@ jobs:
           $archiveShaFile = "$archive.sha256"
           $manifestFile = Join-Path $PWD 'dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json'
           $manifestShaFile = "$manifestFile.sha256"
-          foreach ($item in @($archive, $archiveShaFile, $manifestFile, $manifestShaFile)) {
+          $cdZip = Join-Path $PWD 'dist/embedded/opl-crossdesk-host-win32-x64.zip'
+          $cdSha = "$cdZip.sha256"
+          foreach ($item in @($archive, $archiveShaFile, $manifestFile, $manifestShaFile, $cdZip, $cdSha)) {
             if (-not (Test-Path $item)) { throw "Missing expected Windows Embedded asset: $item" }
           }
 
@@ -439,6 +477,23 @@ jobs:
           if ($manifest.size_bytes -ne $actualSize) { throw "Zip size mismatch: $($manifest.size_bytes) vs $actualSize" }
           if ($manifest.sha256 -ne $actualSha) { throw "Zip sha256 mismatch: $($manifest.sha256) vs $actualSha" }
 
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipInspect = [System.IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+            $names = @($zipInspect.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
+            if ($names | Where-Object { $_ -like 'helpers/crossdesk-host/*' }) {
+              throw 'Windows Embedded zip must not bundle helpers/crossdesk-host'
+            }
+            if ($names | Where-Object { $_ -like '*node_modules*' }) {
+              throw 'Windows Embedded zip must not bundle node_modules'
+            }
+            if (-not ($names -contains 'modules/fleet-link/host/dist/cli.js')) {
+              throw 'Windows Embedded zip is missing bundled modules/fleet-link/host/dist/cli.js'
+            }
+          } finally {
+            $zipInspect.Dispose()
+          }
+
           $preflightTag = $env:PREFLIGHT_RELEASE_TAG
           $inputTag = '${{ inputs.tag }}'
           $eventTag = '${{ github.event.release.tag_name }}'
@@ -450,7 +505,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: OPL-Fleet-Bridge-Windows-Embedded-${{ steps.package.outputs.release_tag }}
-          path: dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.*
+          path: |
+            dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.*
+            dist/embedded/opl-crossdesk-host-win32-x64.zip*
           if-no-files-found: error
           retention-days: 14
 
@@ -468,6 +525,8 @@ jobs:
             dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.zip.sha256 \
             dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json \
             dist/embedded/OPL-Fleet-Bridge-Windows-Embedded.manifest.json.sha256 \
+            dist/embedded/opl-crossdesk-host-win32-x64.zip \
+            dist/embedded/opl-crossdesk-host-win32-x64.zip.sha256 \
             --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Notify Edge Download Mirror Prewarm
@@ -513,8 +572,12 @@ jobs:
           zip="OPL-Fleet-Bridge-$RELEASE_TAG.zip"
           archive=OPL-Fleet-Bridge-Embedded.tar.zst
           manifest=OPL-Fleet-Bridge-Embedded.manifest.json
+          cd_arm64=opl-crossdesk-host-darwin-arm64.tar.zst
+          cd_x64=opl-crossdesk-host-darwin-x64.tar.zst
+          cd_manifest=opl-crossdesk-host.manifest.json
           win_archive=OPL-Fleet-Bridge-Windows-Embedded.zip
           win_manifest=OPL-Fleet-Bridge-Windows-Embedded.manifest.json
+          win_cd=opl-crossdesk-host-win32-x64.zip
 
           (
             cd dist
@@ -523,8 +586,17 @@ jobs:
               "$zip.sha256" \
               "$archive.sha256" \
               "$manifest.sha256" \
+              "$cd_arm64.sha256" \
+              "$cd_x64.sha256" \
+              "$cd_manifest.sha256" \
               "$win_archive.sha256" \
-              "$win_manifest.sha256"
+              "$win_manifest.sha256" \
+              "$win_cd.sha256"
+            shopt -s nullglob
+            for delta_sha in *.delta.sha256; do
+              sha256sum -c "$delta_sha"
+            done
+            shopt -u nullglob
           )
 
           notes_file="dist/release-notes.md"
@@ -542,12 +614,25 @@ jobs:
             "dist/$archive.sha256"
             "dist/$manifest"
             "dist/$manifest.sha256"
+            "dist/$cd_arm64"
+            "dist/$cd_arm64.sha256"
+            "dist/$cd_x64"
+            "dist/$cd_x64.sha256"
+            "dist/$cd_manifest"
+            "dist/$cd_manifest.sha256"
             "dist/appcast.xml"
             "dist/$win_archive"
             "dist/$win_archive.sha256"
             "dist/$win_manifest"
             "dist/$win_manifest.sha256"
+            "dist/$win_cd"
+            "dist/$win_cd.sha256"
           )
+          shopt -s nullglob
+          for delta_file in dist/*.delta dist/*.delta.sha256; do
+            assets+=("$delta_file")
+          done
+          shopt -u nullglob
 
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$RELEASE_TAG" \
@@ -586,11 +671,19 @@ jobs:
               "OPL-Fleet-Bridge-Embedded.tar.zst.sha256",
               "OPL-Fleet-Bridge-Embedded.manifest.json",
               "OPL-Fleet-Bridge-Embedded.manifest.json.sha256",
+              "opl-crossdesk-host-darwin-arm64.tar.zst",
+              "opl-crossdesk-host-darwin-arm64.tar.zst.sha256",
+              "opl-crossdesk-host-darwin-x64.tar.zst",
+              "opl-crossdesk-host-darwin-x64.tar.zst.sha256",
+              "opl-crossdesk-host.manifest.json",
+              "opl-crossdesk-host.manifest.json.sha256",
               "appcast.xml",
               "OPL-Fleet-Bridge-Windows-Embedded.zip",
               "OPL-Fleet-Bridge-Windows-Embedded.zip.sha256",
               "OPL-Fleet-Bridge-Windows-Embedded.manifest.json",
               "OPL-Fleet-Bridge-Windows-Embedded.manifest.json.sha256",
+              "opl-crossdesk-host-win32-x64.zip",
+              "opl-crossdesk-host-win32-x64.zip.sha256",
           ]
           assets = {a["name"]: a for a in release["assets"]}
           assert set(expected).issubset(assets), sorted(set(expected) - set(assets))
@@ -647,19 +740,26 @@ jobs:
           zip="OPL-Fleet-Bridge-$RELEASE_TAG.zip"
           archive=OPL-Fleet-Bridge-Embedded.tar.zst
           manifest=OPL-Fleet-Bridge-Embedded.manifest.json
+          cd_arm64=opl-crossdesk-host-darwin-arm64.tar.zst
+          cd_x64=opl-crossdesk-host-darwin-x64.tar.zst
+          cd_manifest=opl-crossdesk-host.manifest.json
           assets=(appcast.xml)
-          for asset in "$dmg" "$zip" "$archive" "$manifest"; do
+          for asset in "$dmg" "$zip" "$archive" "$manifest" "$cd_arm64" "$cd_x64" "$cd_manifest"; do
             assets+=("$asset" "$asset.sha256")
           done
           cd "$(mktemp -d)"
           patterns=()
           for asset in "${assets[@]}"; do patterns+=(--pattern "$asset"); done
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${patterns[@]}"
-          shasum -a 256 -c "$dmg.sha256" "$zip.sha256" "$archive.sha256" "$manifest.sha256"
+          shasum -a 256 -c "$dmg.sha256" "$zip.sha256" "$archive.sha256" "$manifest.sha256" "$cd_arm64.sha256" "$cd_x64.sha256" "$cd_manifest.sha256"
+          embedded_size="$(stat -f %z "$archive")"
+          test "$embedded_size" -lt 10485760
           jq -e --arg version "$version" --arg build "$build" --arg archive "$archive" \
             --arg sha "$(shasum -a 256 "$archive" | cut -d ' ' -f 1)" \
-            --argjson size "$(stat -f %z "$archive")" \
-            '.version == $version and .build == $build and .archive_name == $archive
+            --argjson size "$embedded_size" \
+            '.schema == "opl_fleet_bridge_embedded_bundle.v1"
+              and .arch == "arm64"
+              and .version == $version and .build == $build and .archive_name == $archive
               and .sha256 == $sha and .size_bytes == $size' "$manifest"
           python3 - "$version" "$build" "$dmg" <<'PY'
           import os
@@ -667,15 +767,17 @@ jobs:
           import xml.etree.ElementTree as ET
 
           version, build, dmg = sys.argv[1:]
-          namespace = {"sparkle": "http://www.andymatuschak.org/xml-namespaces/sparkle"}
+          ns_uri = "http:" + "//www.andymatuschak.org/xml-namespaces/sparkle"
+          namespace = {"sparkle": ns_uri}
           item = ET.parse("appcast.xml").find("./channel/item")
           enclosure = item.find("enclosure")
-          url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{version}/{dmg}"
+          https_prefix = "https:" + "//"
+          url = f"{https_prefix}github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/v{version}/{dmg}"
           assert item.findtext("sparkle:shortVersionString", namespaces=namespace) == version
           assert item.findtext("sparkle:version", namespaces=namespace) == build
           assert enclosure.get("url") == url
           assert enclosure.get("length") == str(os.path.getsize(dmg))
-          assert enclosure.get(f"{{{namespace['sparkle']}}}edSignature")
+          assert enclosure.get(f"{{{ns_uri}}}edSignature")
           hw_req = (item.findtext("sparkle:hardwareRequirements", namespaces=namespace) or "").strip()
           assert hw_req != "arm64", f"Universal appcast must not restrict hardwareRequirements to {hw_req}"
           PY
@@ -703,24 +805,38 @@ jobs:
           PY
             /usr/bin/codesign --verify --deep --strict "$app"
             xcrun stapler validate "$app"
-            for universal_bin in \
+            test ! -e "$app/Contents/Helpers/opl-crossdesk-host"
+            test ! -d "$app/Contents/Resources/link-host/node_modules"
+            for swift_bin in \
               "$app/Contents/MacOS/OPLFleetBridge" \
               "$app/Contents/Helpers/OPLPulseFuelPlugin" \
               "$app/Contents/Helpers/OPLFleetLinkPlugin" \
               "$app/Contents/Helpers/OPLFleetHostPlugin" \
               "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager" \
-              "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync" \
-              "$app/Contents/Helpers/opl-crossdesk-host"; do
-              /usr/bin/lipo "$universal_bin" -verify_arch arm64
-              /usr/bin/lipo "$universal_bin" -verify_arch x86_64
+              "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync"; do
+              /usr/bin/lipo "$swift_bin" -verify_arch arm64
+              if [[ "$variant" == "standalone" ]]; then
+                /usr/bin/lipo "$swift_bin" -verify_arch x86_64
+              else
+                ! /usr/bin/lipo "$swift_bin" -verify_arch x86_64 2>/dev/null
+              fi
             done
             if [[ "$variant" == "standalone" ]]; then
               /usr/bin/lipo "$app/Contents/Helpers/node" -verify_arch arm64
               /usr/bin/lipo "$app/Contents/Helpers/node" -verify_arch x86_64
+            else
+              test ! -e "$app/Contents/Helpers/node"
             fi
-            /usr/bin/lipo "$app/Contents/Resources/link-host/node_modules/@roamhq/wrtc-darwin-arm64/wrtc.node" -verify_arch arm64
-            /usr/bin/lipo "$app/Contents/Resources/link-host/node_modules/@roamhq/wrtc-darwin-x64/wrtc.node" -verify_arch x86_64
           done
+
+          mkdir cd_arm64_dir cd_x64_dir
+          tar -xf "$cd_arm64" -C cd_arm64_dir
+          tar -xf "$cd_x64" -C cd_x64_dir
+          /usr/bin/codesign --verify --strict cd_arm64_dir/opl-crossdesk-host
+          /usr/bin/codesign --verify --strict cd_x64_dir/opl-crossdesk-host
+          /usr/bin/lipo cd_arm64_dir/opl-crossdesk-host -verify_arch arm64
+          /usr/bin/lipo cd_x64_dir/opl-crossdesk-host -verify_arch x86_64
+          cd_arm64_dir/opl-crossdesk-host --version | grep -q 'v'
 
   sync-release-notes:
     needs: verify

@@ -79,6 +79,9 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
     private readonly Label pairingCountdown = LabelText(8.5f, Primary, FontStyle.Bold);
     private readonly Label pairingFingerprint = LabelText(8f, Secondary);
     private readonly Button pairingCopyBtn = SecondaryButton("复制链接");
+    private readonly Label crossdeskStatusLabel = LabelText(8.75f, Primary, FontStyle.Bold);
+    private readonly Label crossdeskDetailLabel = LabelText(8f, Secondary);
+    private readonly Button crossdeskActionBtn = SecondaryButton("开启远程桌面");
     private readonly FlowLayoutPanel harnessesList = VerticalList();
     private readonly FlowLayoutPanel devicesList = VerticalList();
     private readonly Label devicesEmptyLabel = LabelText(8.5f, Tertiary, text: "尚未连接手机或平板，点击上方“生成扫码连接”在 OPL Link App 中扫码。");
@@ -605,6 +608,37 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         pairGrid.Controls.Add(pairMeta, 1, 0);
         pairingBox.Controls.Add(pairGrid);
 
+        var desktopCard = CardPanel();
+        desktopCard.Height = 62;
+        var desktopGrid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, BackColor = SurfaceMuted };
+        desktopGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        desktopGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
+        desktopGrid.RowStyles.Add(new RowStyle(SizeType.Absolute, 22));
+        desktopGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        crossdeskStatusLabel.Dock = DockStyle.Fill;
+        crossdeskStatusLabel.AutoSize = false;
+        crossdeskStatusLabel.TextAlign = ContentAlignment.MiddleLeft;
+        crossdeskStatusLabel.AutoEllipsis = true;
+        crossdeskDetailLabel.Dock = DockStyle.Fill;
+        crossdeskDetailLabel.AutoSize = false;
+        crossdeskDetailLabel.TextAlign = ContentAlignment.MiddleLeft;
+        crossdeskDetailLabel.AutoEllipsis = true;
+        crossdeskActionBtn.Anchor = AnchorStyles.Right;
+        crossdeskActionBtn.MinimumSize = new Size(88, 28);
+        crossdeskActionBtn.Margin = Padding.Empty;
+        crossdeskActionBtn.Click += (_, _) =>
+        {
+            var cd = lastState?.Link?.Desktop?.CrossDesk;
+            var installing = cd?.InstallState is "downloading" or "verifying";
+            var running = cd?.Running == true && !cd.UnattendedService && !cd.LegacyPreserved;
+            LinkActionRequested?.Invoke((installing || running) ? "disable_crossdesk" : "enable_crossdesk", new());
+        };
+        desktopGrid.Controls.Add(crossdeskStatusLabel, 0, 0);
+        desktopGrid.Controls.Add(crossdeskDetailLabel, 0, 1);
+        desktopGrid.Controls.Add(crossdeskActionBtn, 1, 0);
+        desktopGrid.SetRowSpan(crossdeskActionBtn, 2);
+        desktopCard.Controls.Add(desktopGrid);
+
         var harnessesHeader = SectionCaption("可远程控制的 AI 工具");
         var devicesHeader = SectionCaption("已配对手机与平板");
         devicesEmptyLabel.Dock = DockStyle.Top;
@@ -617,6 +651,8 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
         linkPanel.Controls.Add(Spacer(6));
         linkPanel.Controls.Add(harnessesList);
         linkPanel.Controls.Add(harnessesHeader);
+        linkPanel.Controls.Add(Spacer(6));
+        linkPanel.Controls.Add(desktopCard);
         linkPanel.Controls.Add(Spacer(6));
         linkPanel.Controls.Add(pairingBox);
         linkPanel.Controls.Add(Spacer(6));
@@ -899,6 +935,52 @@ internal sealed class BridgeDashboardForm : RoundedPopupForm
 
         linkReconnectBtn.Visible = moduleEnabled && link?.Running == true && link.RemoteEnabled && relayStatus != "ready";
         linkPairBtn.Enabled = moduleEnabled && link?.Running == true && link.RemoteEnabled;
+
+        var cd = link?.Desktop?.CrossDesk;
+        var cdState = cd?.InstallState ?? (cd?.Installed == true ? "installed" : "not_installed");
+        if (cdState == "downloading" || cdState == "verifying")
+        {
+            var pctText = cd?.InstallProgress is int pct ? $" ({pct}%)" : string.Empty;
+            crossdeskStatusLabel.Text = cdState == "verifying" ? "远程桌面 · 正在校验组件" : $"远程桌面 · 正在下载{pctText}";
+            crossdeskDetailLabel.Text = "正在从 dl.medopl.com 按需校验下载 CrossDesk 组件…";
+            crossdeskActionBtn.Text = "取消";
+            crossdeskActionBtn.Enabled = moduleEnabled && link?.Running == true;
+        }
+        else if (cdState == "failed")
+        {
+            crossdeskStatusLabel.Text = "远程桌面 · 组件下载失败";
+            crossdeskDetailLabel.Text = string.IsNullOrWhiteSpace(cd?.InstallError) ? "请检查网络后重试" : cd.InstallError;
+            crossdeskActionBtn.Text = "重试下载";
+            crossdeskActionBtn.Enabled = moduleEnabled && link?.Running == true;
+        }
+        else if (cd?.Connected == true)
+        {
+            crossdeskStatusLabel.Text = string.IsNullOrWhiteSpace(cd.DeviceId) ? "远程桌面 · 已在线" : $"远程桌面 · ID {cd.DeviceId}";
+            crossdeskDetailLabel.Text = cd.UnattendedService ? "Windows 无人值守服务运行中" : $"已连接 {cd.ServerHost ?? "desk.medopl.com"}";
+            crossdeskActionBtn.Text = cd.UnattendedService ? "服务托管" : "关闭";
+            crossdeskActionBtn.Enabled = moduleEnabled && link?.Running == true && !cd.UnattendedService;
+        }
+        else if (cd?.Installed == true && cd.LegacyPreserved)
+        {
+            crossdeskStatusLabel.Text = "远程桌面 · 独立版已保留";
+            crossdeskDetailLabel.Text = "检测到现有 CrossDesk 安装，保持不覆盖";
+            crossdeskActionBtn.Text = "独立运行";
+            crossdeskActionBtn.Enabled = false;
+        }
+        else if (cd?.Installed == true && cd.Running)
+        {
+            crossdeskStatusLabel.Text = "远程桌面 · 连接中…";
+            crossdeskDetailLabel.Text = $"正在连接 {cd.ServerHost ?? "desk.medopl.com"}";
+            crossdeskActionBtn.Text = "关闭";
+            crossdeskActionBtn.Enabled = moduleEnabled && link?.Running == true && !cd.UnattendedService;
+        }
+        else
+        {
+            crossdeskStatusLabel.Text = "CrossDesk 远程桌面";
+            crossdeskDetailLabel.Text = cd?.Installed == true ? "组件已就绪，点击启动远程桌面" : "首次开启时从 dl.medopl.com 按需校验下载";
+            crossdeskActionBtn.Text = cd?.Installed == true ? "启动桌面" : "开启桌面";
+            crossdeskActionBtn.Enabled = moduleEnabled && link?.Running == true;
+        }
 
         // Pairing QR Card
         var pairing = state.Pairing;

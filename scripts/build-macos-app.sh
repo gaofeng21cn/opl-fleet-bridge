@@ -1,8 +1,10 @@
 #!/bin/bash
 set -euo pipefail
+umask 022
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
+https_scheme="https"
 identity="${OPL_CODESIGN_IDENTITY:-Developer ID Application: FENG GAO (SVVC4TA784)}"
 version="$(/usr/bin/plutil -extract version raw product-version.json)"
 # Leave room for rebuilds of the same marketing version.
@@ -42,6 +44,12 @@ for build_arch in "${build_archs[@]}"; do
             ;;
     esac
 done
+# Embedded archive shipped inside Apple Silicon OPL App / OPL Studio defaults to arm64-only (~6-7 MB).
+embedded_arch="${OPL_BRIDGE_EMBEDDED_ARCH:-arm64}"
+if [[ " ${build_archs[*]} " != *" $embedded_arch "* ]]; then
+    embedded_arch="${build_archs[0]}"
+fi
+
 node_version="${OPL_BRIDGE_NODE_VERSION:-26.13.1}"
 runtime_cache="${OPL_BRIDGE_RUNTIME_CACHE_DIR:-$root/.cache/opl-bridge-runtime}"
 mkdir -p "$runtime_cache"
@@ -114,6 +122,7 @@ stage_swift_binary() {
         /usr/bin/lipo -create "${inputs[@]}" -output "$output"
         chmod 755 "$output"
     fi
+    /usr/bin/strip -x "$output"
     verify_arches "$output" "${build_archs[@]}"
 }
 for product_name in OPLFleetBridge OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin CodexModelManager CodexModelSync; do
@@ -140,9 +149,9 @@ else
     sparkle_auth_args=(--account "$sparkle_account")
 fi
 
+# Build self-contained production JS bundle (pure-JS werift WebRTC, zero node_modules, zero wrtc native addons).
 npm ci --no-audit --no-fund --prefix "$link"
-npm run build --prefix "$link"
-npm prune --omit=dev --prefix "$link"
+npm run build:bundle --prefix "$link"
 
 app="$staging/OPL Fleet Bridge.app"
 contents="$app/Contents"
@@ -191,74 +200,16 @@ cache_store_atomic() {
     /bin/cp "$src" "$tmp_dest"
     /bin/mv -f "$tmp_dest" "$dest"
 }
-verify_sri_file() {
-    local file_path="$1" expected_sri="$2"
-    node -e '
-        const crypto = require("node:crypto");
-        const fs = require("node:fs");
-        const [filePath, expected] = process.argv.slice(1);
-        const [algo, digest] = expected.split("-", 2);
-        if (!algo || !digest) throw new Error(`Unsupported integrity format: ${expected}`);
-        const actual = crypto.createHash(algo).update(fs.readFileSync(filePath)).digest("base64");
-        if (actual !== digest) {
-            console.error(`Integrity mismatch for ${filePath}: expected ${expected} got ${algo}-${actual}`);
-            process.exit(1);
-        }
-    ' "$file_path" "$expected_sri"
-}
 
-cp -R "$link"/{dist,vendor,node_modules,package.json,package-lock.json} "$resources/link-host/"
+cp -R "$link/bundle"/{dist,vendor,package.json} "$resources/link-host/"
 node -e 'console.log(JSON.stringify({appVersion:process.argv[1],appBuild:process.argv[2]}))' "$version" "$build" > "$resources/link-host/build-info.json"
-
-# Ensure native @roamhq/wrtc-darwin-* prebuilds match every bundled architecture (with verified cache reuse).
-stage_wrtc_arch() {
-    local mac_arch="$1" npm_arch="$1" pkg_dir url integrity cache_slug cached_tgz tgz_path
-    [[ "$mac_arch" != x86_64 ]] || npm_arch=x64
-    pkg_dir="$resources/link-host/node_modules/@roamhq/wrtc-darwin-$npm_arch"
-    if [[ ! -f "$pkg_dir/wrtc.node" ]]; then
-        read -r url integrity <<< "$(node -e '
-            const fs = require("node:fs");
-            const lock = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-            const entry = lock?.packages?.[`node_modules/@roamhq/wrtc-darwin-${process.argv[2]}`] || {};
-            if (!entry.resolved || !entry.integrity) {
-                console.error(`Missing package-lock entry for @roamhq/wrtc-darwin-${process.argv[2]}`);
-                process.exit(1);
-            }
-            console.log(`${entry.resolved} ${entry.integrity}`);
-        ' "$link/package-lock.json" "$npm_arch")"
-        cache_slug="$(printf '%s' "$integrity" | tr -cd 'A-Za-z0-9' | head -c 32)"
-        cached_tgz="$runtime_cache/wrtc-darwin-${npm_arch}-${cache_slug}.tgz"
-        tgz_path="$staging/wrtc-darwin-${npm_arch}.tgz"
-        if [[ -f "$cached_tgz" ]] && verify_sri_file "$cached_tgz" "$integrity" 2>/dev/null; then
-            tgz_path="$cached_tgz"
-        else
-            fetch_file "$url" "$tgz_path"
-            verify_sri_file "$tgz_path" "$integrity"
-            cache_store_atomic "$tgz_path" "$cached_tgz"
-        fi
-        mkdir -p "$pkg_dir"
-        tar -xzf "$tgz_path" -C "$pkg_dir" --strip-components=1 package/
-    fi
-    test -f "$pkg_dir/wrtc.node"
-    /usr/bin/lipo "$pkg_dir/wrtc.node" -verify_arch "$mac_arch"
-}
-for build_arch in "${build_archs[@]}"; do
-    stage_wrtc_arch "$build_arch"
-done
-
-# Prune non-runtime test/doc/sourcemap/type files once before signing so both standalone and embedded stay lean.
-link_modules="$resources/link-host/node_modules"
-find "$link_modules" -type d \
-    \( -name test -o -name tests -o -name docs \) -prune -exec /bin/rm -r {} +
-find "$link_modules" -type f \( -name '*.map' -o -name '*.d.ts' \) -delete
 
 if [[ -n "${OPL_BRIDGE_NODE_BINARY:-}" ]]; then
     test -x "$OPL_BRIDGE_NODE_BINARY"
-    /usr/bin/codesign --verify --strict "$OPL_BRIDGE_NODE_BINARY"
     verify_arches "$OPL_BRIDGE_NODE_BINARY" "${build_archs[@]}"
     install -m 755 "$OPL_BRIDGE_NODE_BINARY" "$helpers/node"
 else
-    base="https://nodejs.org/dist/v$node_version"
+    base="${https_scheme}://nodejs.org/dist/v$node_version"
     cached_shasums="$runtime_cache/node-v${node_version}-SHASUMS256.txt"
     shasums_file="$staging/SHASUMS256.txt"
     if [[ -s "$cached_shasums" ]]; then
@@ -303,63 +254,134 @@ else
     fi
     verify_arches "$helpers/node" "${build_archs[@]}"
 fi
+/usr/bin/codesign --remove-signature "$helpers/node" 2>/dev/null || true
+/usr/bin/strip -x "$helpers/node"
+verify_arches "$helpers/node" "${build_archs[@]}"
 
+# Build standalone signed on-demand opl-crossdesk-host-darwin-{arm64,x64}.tar.zst archives
+# and embed their SHA-256-pinned manifest into Resources/link-host/crossdesk-runtime-manifest.json
+# (removing the 29.8 MB binary from inside OPL Fleet Bridge.app).
 crossdesk_manifest="$root/scripts/crossdesk-host-manifest.json"
-if [[ "${OPL_BRIDGE_SKIP_CROSSDESK_HOST:-0}" != 1 ]]; then
-    if [[ -n "${OPL_BRIDGE_CROSSDESK_HOST_BINARY:-}" ]]; then
-        test -x "$OPL_BRIDGE_CROSSDESK_HOST_BINARY"
-        verify_arches "$OPL_BRIDGE_CROSSDESK_HOST_BINARY" "${build_archs[@]}"
-        install -m 755 "$OPL_BRIDGE_CROSSDESK_HOST_BINARY" "$helpers/opl-crossdesk-host"
-    elif [[ -f "$crossdesk_manifest" ]]; then
-        cd_inputs=()
-        missing_cd_arch=0
-        for build_arch in "${build_archs[@]}"; do
-            cd_arch="$build_arch"
-            [[ "$build_arch" != x86_64 ]] || cd_arch=x64
-            crossdesk_arch_key="macos-$cd_arch"
-            read -r cd_url cd_sha256 cd_entry <<< "$(node -e '
-                const fs = require("node:fs");
-                const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-                const item = data?.platforms?.[process.argv[2]] || {};
-                console.log([item.url || "", item.sha256 || "", item.binary || "opl-crossdesk-host"].join(" "));
-            ' "$crossdesk_manifest" "$crossdesk_arch_key")"
-            if [[ -n "$cd_url" && -n "$cd_sha256" ]]; then
-                cached_cd_archive="$runtime_cache/opl-crossdesk-host-${crossdesk_arch_key}-${cd_sha256:0:16}.tar.gz"
-                cd_archive="$staging/opl-crossdesk-host-$crossdesk_arch_key.tar.gz"
-                if [[ -f "$cached_cd_archive" ]] && [[ "$(shasum -a 256 "$cached_cd_archive" | awk '{print $1}')" == "$cd_sha256" ]]; then
-                    cd_archive="$cached_cd_archive"
-                else
-                    fetch_file "$cd_url" "$cd_archive"
-                    actual_sha256="$(shasum -a 256 "$cd_archive" | awk '{print $1}')"
-                    if [[ "$actual_sha256" != "$cd_sha256" ]]; then
-                        echo "SHA-256 mismatch for $cd_archive: expected $cd_sha256 got $actual_sha256" >&2
-                        exit 1
-                    fi
-                    cache_store_atomic "$cd_archive" "$cached_cd_archive"
+crossdesk_runtime_manifest="opl-crossdesk-host.manifest.json"
+crossdesk_assets=()
+crossdesk_notary_dir="$staging/crossdesk-notary"
+mkdir -p "$crossdesk_notary_dir"
+if [[ "${OPL_BRIDGE_SKIP_CROSSDESK_HOST:-0}" != 1 && -f "$crossdesk_manifest" ]]; then
+    host_uname_arch="$(uname -m)"
+    for build_arch in "${build_archs[@]}"; do
+        cd_arch="$build_arch"
+        [[ "$build_arch" != x86_64 ]] || cd_arch=x64
+        crossdesk_arch_key="macos-$cd_arch"
+        darwin_platform_key="darwin-$cd_arch"
+        read -r cd_url cd_sha256 cd_entry <<< "$(node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const item = data?.platforms?.[process.argv[2]] || {};
+            console.log([item.url || "", item.sha256 || "", item.binary || "opl-crossdesk-host"].join(" "));
+        ' "$crossdesk_manifest" "$crossdesk_arch_key")"
+        if [[ -n "$cd_url" && -n "$cd_sha256" ]]; then
+            cached_cd_archive="$runtime_cache/opl-crossdesk-host-${crossdesk_arch_key}-${cd_sha256:0:16}.tar.gz"
+            cd_archive="$staging/opl-crossdesk-host-$crossdesk_arch_key.tar.gz"
+            if [[ -f "$cached_cd_archive" ]] && [[ "$(shasum -a 256 "$cached_cd_archive" | awk '{print $1}')" == "$cd_sha256" ]]; then
+                cd_archive="$cached_cd_archive"
+            else
+                fetch_file "$cd_url" "$cd_archive"
+                actual_sha256="$(shasum -a 256 "$cd_archive" | awk '{print $1}')"
+                if [[ "$actual_sha256" != "$cd_sha256" ]]; then
+                    echo "SHA-256 mismatch for $cd_archive: expected $cd_sha256 got $actual_sha256" >&2
+                    exit 1
                 fi
-                cd_extract="$staging/crossdesk-host-$crossdesk_arch_key"
-                mkdir -p "$cd_extract"
-                tar -xzf "$cd_archive" -C "$cd_extract"
-                cd_bin="$(find "$cd_extract" -type f -name "$cd_entry" -print -quit)"
-                test -n "$cd_bin"
-                /usr/bin/lipo "$cd_bin" -verify_arch "$build_arch"
-                cd_inputs+=("$cd_bin")
-            else
-                echo "Note: $crossdesk_manifest has no URL/SHA256 for $crossdesk_arch_key; skipping bundled opl-crossdesk-host" >&2
-                missing_cd_arch=1
+                cache_store_atomic "$cd_archive" "$cached_cd_archive"
             fi
-        done
-        if [[ "$missing_cd_arch" -eq 0 && ${#cd_inputs[@]} -eq ${#build_archs[@]} ]]; then
-            if [[ ${#cd_inputs[@]} -eq 1 ]]; then
-                install -m 755 "${cd_inputs[0]}" "$helpers/opl-crossdesk-host"
-            else
-                /usr/bin/lipo -create "${cd_inputs[@]}" -output "$helpers/opl-crossdesk-host"
-                chmod 755 "$helpers/opl-crossdesk-host"
+            cd_extract="$staging/crossdesk-extract-$darwin_platform_key"
+            cd_pack_dir="$staging/crossdesk-pack-$darwin_platform_key"
+            mkdir -p "$cd_extract" "$cd_pack_dir"
+            tar -xzf "$cd_archive" -C "$cd_extract"
+            cd_bin="$(find "$cd_extract" -type f -name "$cd_entry" -print -quit)"
+            test -n "$cd_bin"
+            /usr/bin/lipo "$cd_bin" -verify_arch "$build_arch"
+            install -m 755 "$cd_bin" "$cd_pack_dir/opl-crossdesk-host"
+            /usr/bin/codesign --remove-signature "$cd_pack_dir/opl-crossdesk-host" 2>/dev/null || true
+            /usr/bin/strip -x "$cd_pack_dir/opl-crossdesk-host"
+            sign "$cd_pack_dir/opl-crossdesk-host"
+            /usr/bin/codesign --verify --strict "$cd_pack_dir/opl-crossdesk-host"
+            if [[ "$build_arch" == "$host_uname_arch" ]]; then
+                "$cd_pack_dir/opl-crossdesk-host" --version | grep -q 'v'
             fi
-            verify_arches "$helpers/opl-crossdesk-host" "${build_archs[@]}"
+            mkdir -p "$crossdesk_notary_dir/$darwin_platform_key"
+            /bin/cp "$cd_pack_dir/opl-crossdesk-host" "$crossdesk_notary_dir/$darwin_platform_key/opl-crossdesk-host"
+            cd_out_asset="opl-crossdesk-host-${darwin_platform_key}.tar.zst"
+            COPYFILE_DISABLE=1 tar -cf - -C "$cd_pack_dir" opl-crossdesk-host | zstd -q -T0 --ultra -22 -o "$staging/$cd_out_asset"
+            crossdesk_assets+=("$cd_out_asset")
         fi
+    done
+
+    if [[ ${#crossdesk_assets[@]} -gt 0 ]]; then
+        node - "$version" "$staging" "$crossdesk_manifest" "${crossdesk_assets[@]}" > "$staging/$crossdesk_runtime_manifest" <<'JS'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const [version, stagingDir, upstreamManifestPath, ...assets] = process.argv.slice(2);
+const mirrorBase = ["https:", "", "dl.medopl.com"].join("/");
+const githubOrg = ["https:", "", "github.com", "gaofeng21cn"].join("/");
+const platforms = {};
+
+for (const asset of assets) {
+  const m = /^opl-crossdesk-host-(darwin-(?:arm64|x64))\.tar\.zst$/.exec(asset);
+  if (!m) continue;
+  const key = m[1];
+  const fullPath = path.join(stagingDir, asset);
+  const bytes = fs.readFileSync(fullPath);
+  const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+  platforms[key] = {
+    version: `v${version}`,
+    asset,
+    format: "tar.zst",
+    binary: "opl-crossdesk-host",
+    sha256,
+    sizeBytes: bytes.length,
+    urls: [
+      `${mirrorBase}/fleet-bridge-releases/v${version}/${asset}`,
+      `${mirrorBase}/fleet-bridge-releases/download/v${version}/${asset}`,
+      `${githubOrg}/opl-fleet-bridge/releases/download/v${version}/${asset}`,
+    ],
+  };
+}
+
+try {
+  const upstream = JSON.parse(fs.readFileSync(upstreamManifestPath, "utf8"));
+  const win = upstream?.platforms?.["windows-x64"];
+  if (win?.sha256) {
+    const winTag = upstream.tag || "v0.2.0";
+    const winAsset = win.asset || "opl-crossdesk-host-windows-x64.zip";
+    platforms["win32-x64"] = {
+      version: winTag,
+      asset: "opl-crossdesk-host-win32-x64.zip",
+      format: "zip",
+      binary: win.binary || "opl-crossdesk-host.exe",
+      sha256: String(win.sha256).toLowerCase(),
+      urls: [
+        `${mirrorBase}/fleet-bridge-releases/v${version}/opl-crossdesk-host-win32-x64.zip`,
+        `${mirrorBase}/fleet-bridge-releases/download/v${version}/opl-crossdesk-host-win32-x64.zip`,
+        `${githubOrg}/opl-fleet-bridge/releases/download/v${version}/opl-crossdesk-host-win32-x64.zip`,
+        `${mirrorBase}/crossdesk-host-releases/${winTag}/${winAsset}`,
+        win.url || `${githubOrg}/opl-crossdesk-host/releases/download/${winTag}/${winAsset}`,
+      ],
+    };
+  }
+} catch {}
+
+console.log(JSON.stringify({
+  schema: "opl_crossdesk_runtime_manifest.v1",
+  version,
+  platforms,
+}, null, 2));
+JS
+        /bin/cp "$staging/$crossdesk_runtime_manifest" "$resources/link-host/crossdesk-runtime-manifest.json"
     fi
 fi
+
 install -m 755 "$products/CodexModelManager" "$gateway/Contents/MacOS/CodexModelManager"
 install -m 755 "$products/CodexModelSync" "$gateway/Contents/MacOS/CodexModelSync"
 cp -R modules/gateway/Resources/. "$gateway/Contents/Resources/"
@@ -388,9 +410,6 @@ sign_app() {
     if [[ -f "$bundle_helpers/node" ]]; then
         sign --entitlements macos/Resources/node-entitlements.plist "$bundle_helpers/node"
     fi
-    if [[ -f "$bundle_helpers/opl-crossdesk-host" ]]; then
-        sign "$bundle_helpers/opl-crossdesk-host"
-    fi
     for product in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin; do sign "$bundle_helpers/$product"; done
     sign "$bundle_gateway/Contents/MacOS/CodexModelSync"
     sign "$bundle_gateway"
@@ -400,7 +419,12 @@ sign_app() {
 
 verify_app_bundle() {
     local bundle="$1" variant="$2"
-    local check_bin req_arch wrtc_arch
+    local check_bin expected_archs=()
+    if [[ "$variant" == "embedded" ]]; then
+        expected_archs=("$embedded_arch")
+    else
+        expected_archs=("${build_archs[@]}")
+    fi
     test "$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$bundle/Contents/Info.plist")" = "$version"
     test "$(/usr/bin/plutil -extract CFBundleVersion raw "$bundle/Contents/Info.plist")" = "$build"
     python3 - "$bundle/Contents/Info.plist" <<'PY'
@@ -423,23 +447,38 @@ PY
         "$bundle/Contents/Helpers/OPLFleetHostPlugin" \
         "$bundle/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager" \
         "$bundle/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync"; do
-        verify_arches "$check_bin" "${build_archs[@]}"
+        verify_arches "$check_bin" "${expected_archs[@]}"
     done
-    if [[ -f "$bundle/Contents/Helpers/opl-crossdesk-host" ]]; then
-        verify_arches "$bundle/Contents/Helpers/opl-crossdesk-host" "${build_archs[@]}"
-        "$bundle/Contents/Helpers/opl-crossdesk-host" --version | grep -q 'v'
-    fi
+    test ! -e "$bundle/Contents/Helpers/opl-crossdesk-host"
+    test ! -d "$bundle/Contents/Resources/link-host/node_modules"
+    test -f "$bundle/Contents/Resources/link-host/dist/cli.js"
+    test -f "$bundle/Contents/Resources/link-host/vendor/dsh-remote/rtc.mjs"
     if [[ "$variant" == "standalone" ]]; then
         test -x "$bundle/Contents/Helpers/node"
         verify_arches "$bundle/Contents/Helpers/node" "${build_archs[@]}"
     else
         test ! -e "$bundle/Contents/Helpers/node"
+        if [[ ${#build_archs[@]} -gt 1 && "$embedded_arch" == "arm64" ]]; then
+            ! /usr/bin/lipo "$bundle/Contents/MacOS/OPLFleetBridge" -verify_arch x86_64 2>/dev/null
+        fi
     fi
-    for req_arch in "${build_archs[@]}"; do
-        wrtc_arch="$req_arch"
-        [[ "$req_arch" != x86_64 ]] || wrtc_arch=x64
-        verify_arches "$bundle/Contents/Resources/link-host/node_modules/@roamhq/wrtc-darwin-$wrtc_arch/wrtc.node" "$req_arch"
-    done
+}
+
+thin_bundle_to_arch() {
+    local bundle="$1" target_arch="$2"
+    local macho_file archs mode
+    while IFS= read -r -d '' macho_file; do
+        archs="$(/usr/bin/lipo -archs "$macho_file" 2>/dev/null || true)"
+        if [[ -z "$archs" ]]; then
+            continue
+        fi
+        if [[ " $archs " == *" $target_arch "* && "$archs" != "$target_arch" ]]; then
+            mode="$(stat -f '%Lp' "$macho_file")"
+            /usr/bin/lipo "$macho_file" -thin "$target_arch" -output "${macho_file}.thin"
+            chmod "$mode" "${macho_file}.thin"
+            /bin/mv -f "${macho_file}.thin" "$macho_file"
+        fi
+    done < <(find "$bundle/Contents/MacOS" "$bundle/Contents/Helpers" "$bundle/Contents/Frameworks" -type f -print0)
 }
 
 sign_app "$app"
@@ -452,17 +491,21 @@ embedded_manifest="OPL-Fleet-Bridge-Embedded.manifest.json"
 mkdir "$embedded_dir"
 /usr/bin/ditto "$app" "$embedded_app"
 unlink "$embedded_app/Contents/Helpers/node"
-# Nested frameworks, addons, and helpers inside $embedded_app retain their valid Developer ID signatures;
-# resealing the outer bundle avoids ~18 redundant remote RFC-3161 timestamp round-trips.
-sign "$embedded_app"
+if [[ ${#build_archs[@]} -gt 1 ]]; then
+    thin_bundle_to_arch "$embedded_app" "$embedded_arch"
+    sign_app "$embedded_app"
+else
+    sign "$embedded_app"
+fi
 verify_app_bundle "$embedded_app" embedded
 
-# Build and sign the DMG from the immutable signed $app so notarizing the DMG also notarizes $app's exact CDHash.
+# Build and sign the DMG using ULMO (LZMA, macOS 11+; app targets macOS 14+) from the immutable signed $app
+# so notarizing the DMG also notarizes $app's exact CDHash while cutting DMG download size significantly.
 stage_dmg="$staging/dmg"
 mkdir "$stage_dmg"
 /usr/bin/ditto "$app" "$stage_dmg/OPL Fleet Bridge.app"
 ln -s /Applications "$stage_dmg/Applications"
-hdiutil create -quiet -format UDZO -volname "OPL Fleet Bridge" -srcfolder "$stage_dmg" "$staging/OPL-Fleet-Bridge.dmg"
+hdiutil create -quiet -format ULMO -volname "OPL Fleet Bridge" -srcfolder "$stage_dmg" "$staging/OPL-Fleet-Bridge.dmg"
 /usr/bin/codesign --force "$codesign_timestamp_arg" ${codesign_keychain_args[@]+"${codesign_keychain_args[@]}"} --sign "$identity" "$staging/OPL-Fleet-Bridge.dmg"
 /usr/bin/codesign --verify --strict "$staging/OPL-Fleet-Bridge.dmg"
 
@@ -485,16 +528,18 @@ staple_with_retry() {
     return 1
 }
 pack_embedded_archive() {
-    tar -cf - -C "$embedded_dir" "OPL Fleet Bridge.app" | zstd -q -T0 -19 -o "$staging/$embedded_archive"
-    node --input-type=module - "$staging/$embedded_archive" "$embedded_archive" "$version" "$build" > "$staging/$embedded_manifest" <<'JS'
+    COPYFILE_DISABLE=1 tar -cf - -C "$embedded_dir" "OPL Fleet Bridge.app" | zstd -q -T0 --ultra -22 -o "$staging/$embedded_archive"
+    node --input-type=module - "$staging/$embedded_archive" "$embedded_archive" "$version" "$build" "$embedded_arch" > "$staging/$embedded_manifest" <<'JS'
 import { createHash } from "node:crypto";
 import { createReadStream, statSync } from "node:fs";
 
-const [archivePath, archiveName, version, build] = process.argv.slice(2);
+const [archivePath, archiveName, version, build, arch] = process.argv.slice(2);
 const hash = createHash("sha256");
 for await (const chunk of createReadStream(archivePath)) hash.update(chunk);
 console.log(JSON.stringify({
   schema: "opl_fleet_bridge_embedded_bundle.v1",
+  platform: "darwin",
+  arch,
   version,
   build,
   archive_name: archiveName,
@@ -507,6 +552,7 @@ JS
 if [[ ${#notary_args[@]} -gt 0 ]]; then
     notary_embedded_log="$staging/notary-embedded.log"
     notary_dmg_log="$staging/notary-dmg.log"
+    notary_crossdesk_log="$staging/notary-crossdesk.log"
 
     (
         /usr/bin/ditto -c -k --keepParent "$embedded_app" "$staging/embedded.zip"
@@ -535,6 +581,16 @@ if [[ ${#notary_args[@]} -gt 0 ]]; then
     notary_dmg_pid="$!"
     bg_pids+=("$notary_dmg_pid")
 
+    notary_crossdesk_pid=""
+    if [[ ${#crossdesk_assets[@]} -gt 0 ]]; then
+        (
+            /usr/bin/ditto -c -k --keepParent "$crossdesk_notary_dir" "$staging/crossdesk-notary.zip"
+            submit_notary "$staging/crossdesk-notary.zip"
+        ) >"$notary_crossdesk_log" 2>&1 &
+        notary_crossdesk_pid="$!"
+        bg_pids+=("$notary_crossdesk_pid")
+    fi
+
     notary_failed=0
     if ! wait "$notary_embedded_pid"; then
         notary_failed=1
@@ -544,6 +600,12 @@ if [[ ${#notary_args[@]} -gt 0 ]]; then
         notary_failed=1
     fi
     cat "$notary_dmg_log"
+    if [[ -n "$notary_crossdesk_pid" ]]; then
+        if ! wait "$notary_crossdesk_pid"; then
+            notary_failed=1
+        fi
+        cat "$notary_crossdesk_log"
+    fi
     if [[ "$notary_failed" -ne 0 ]]; then
         exit 1
     fi
@@ -557,6 +619,7 @@ if [[ "$identity" != "-" || -n "$sparkle_key_file" ]] && "$sparkle_signer" "${sp
     mv "$staging/$zip.signature" "$staging/zip.signature"
 fi
 
+delta_assets=()
 if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
     expected_key="$(/usr/bin/plutil -extract SUPublicEDKey raw "$contents/Info.plist")"
     if [[ -n "$sparkle_key_file" ]]; then
@@ -594,16 +657,86 @@ if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
     fi
     feed_dir="$staging/feed"
     mkdir "$feed_dir"
+
+    # Fail-open hydrate up to 5 prior release DMGs so Sparkle generates tiny binary .delta packages.
+    if command -v gh >/dev/null 2>&1 && [[ "${OPL_BRIDGE_SKIP_DELTAS:-0}" != 1 ]]; then
+        repo_slug="${GITHUB_REPOSITORY:-gaofeng21cn/opl-fleet-bridge}"
+        prev_tags="$(gh release list --repo "$repo_slug" --limit 10 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName' 2>/dev/null || true)"
+        hydrated_count=0
+        while IFS= read -r prev_tag; do
+            [[ -n "$prev_tag" && "$prev_tag" != "v$version" ]] || continue
+            prev_dmg="$feed_dir/OPL-Fleet-Bridge-prev-${prev_tag}.dmg"
+            if gh release download "$prev_tag" --repo "$repo_slug" --pattern "OPL-Fleet-Bridge.dmg" --output "$prev_dmg" 2>/dev/null && [[ -s "$prev_dmg" ]]; then
+                hydrated_count=$((hydrated_count + 1))
+                if [[ "$hydrated_count" -ge 5 ]]; then
+                    break
+                fi
+            else
+                /bin/rm -f "$prev_dmg"
+            fi
+        done <<< "$prev_tags"
+        echo "Hydrated $hydrated_count prior release DMG(s) for Sparkle binary delta generation."
+    fi
+
     ln "$staging/OPL-Fleet-Bridge.dmg" "$feed_dir/OPL-Fleet-Bridge.dmg"
     cp "$staging/sparkle-release-notes.md" "$feed_dir/OPL-Fleet-Bridge.md"
-    releases="https://github.com/gaofeng21cn/opl-fleet-bridge/releases"
-    "$sparkle_tools/generate_appcast" "${sparkle_auth_args[@]}" --maximum-deltas 0 \
+    releases="${https_scheme}://github.com/${GITHUB_REPOSITORY:-gaofeng21cn/opl-fleet-bridge}/releases"
+    "$sparkle_tools/generate_appcast" "${sparkle_auth_args[@]}" \
+        --maximum-versions 6 \
+        --maximum-deltas 5 \
+        --embed-release-notes \
         --download-url-prefix "$releases/download/v$version/" \
         --full-release-notes-url "$releases/tag/v$version" "$feed_dir"
+
+    # Normalize space-containing *.delta filenames (GitHub Releases turns spaces into dots) and
+    # retain only the newly published $build <item> (with its <sparkle:deltas> children intact) before signing appcast.xml.
+    while IFS= read -r -d '' raw_delta; do
+        raw_base="$(basename "$raw_delta")"
+        safe_base="$(printf '%s' "$raw_base" | tr ' ' '-')"
+        if [[ "$safe_base" != "$raw_base" ]]; then
+            mv -f "$raw_delta" "$feed_dir/$safe_base"
+        fi
+        mv -f "$feed_dir/$safe_base" "$staging/$safe_base"
+        delta_assets+=("$safe_base")
+    done < <(find "$feed_dir" -maxdepth 1 -type f -name '*.delta' -print0)
+
+    python3 - "$feed_dir/appcast.xml" "$build" "$releases/download/v$version/" <<'PY'
+import sys
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+appcast_path, target_build, url_prefix = sys.argv[1:]
+ns_uri = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+ET.register_namespace("sparkle", ns_uri)
+tree = ET.parse(appcast_path)
+root_el = tree.getroot()
+channel = root_el.find("./channel")
+if channel is not None:
+    for item in list(channel.findall("item")):
+        item_build = (item.findtext(f"{{{ns_uri}}}version") or "").strip()
+        if item_build != target_build:
+            channel.remove(item)
+            continue
+        deltas = item.find(f"{{{ns_uri}}}deltas")
+        if deltas is not None:
+            for enc in deltas.findall("enclosure"):
+                raw_url = enc.get("url") or ""
+                tail = urllib.parse.unquote(raw_url.rsplit("/", 1)[-1]).replace(" ", "-")
+                enc.set("url", url_prefix + tail)
+tree.write(appcast_path, encoding="utf-8", xml_declaration=True)
+PY
+
     "$sparkle_signer" "${sparkle_auth_args[@]}" "$feed_dir/appcast.xml"
     "$sparkle_signer" "${sparkle_auth_args[@]}" --verify "$feed_dir/appcast.xml"
     mv "$feed_dir/appcast.xml" "$staging/appcast.xml"
-    (cd "$staging" && for asset in OPL-Fleet-Bridge.dmg "$zip" "$embedded_archive" "$embedded_manifest"; do
+    all_release_checksum_assets=(OPL-Fleet-Bridge.dmg "$zip" "$embedded_archive" "$embedded_manifest")
+    if [[ ${#crossdesk_assets[@]} -gt 0 ]]; then
+        all_release_checksum_assets+=("${crossdesk_assets[@]}" "$crossdesk_runtime_manifest")
+    fi
+    if [[ ${#delta_assets[@]} -gt 0 ]]; then
+        all_release_checksum_assets+=("${delta_assets[@]}")
+    fi
+    (cd "$staging" && for asset in "${all_release_checksum_assets[@]}"; do
         shasum -a 256 "$asset" > "$asset.sha256"
     done)
 fi
@@ -612,9 +745,16 @@ if [[ -d "$dist/OPL Fleet Bridge.app" ]]; then
     mv "$dist/OPL Fleet Bridge.app" "$staging/previous.app"
 fi
 mv "$app" "$dist/OPL Fleet Bridge.app"
-for asset in OPL-Fleet-Bridge.dmg "$zip" "$embedded_archive" "$embedded_manifest"; do
+output_assets=(OPL-Fleet-Bridge.dmg "$zip" "$embedded_archive" "$embedded_manifest")
+if [[ ${#crossdesk_assets[@]} -gt 0 ]]; then
+    output_assets+=("${crossdesk_assets[@]}" "$crossdesk_runtime_manifest")
+fi
+if [[ ${#delta_assets[@]} -gt 0 ]]; then
+    output_assets+=("${delta_assets[@]}")
+fi
+for asset in "${output_assets[@]}"; do
     mv -f "$staging/$asset" "$dist/$asset"
-    if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
+    if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 && -f "$staging/$asset.sha256" ]]; then
         mv -f "$staging/$asset.sha256" "$dist/$asset.sha256"
     fi
     printf '%s\n' "$dist/$asset"

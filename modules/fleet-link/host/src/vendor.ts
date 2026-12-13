@@ -56,5 +56,5 @@ export const remoteHost = () => import(new URL("host.mjs", vendor).href) as Prom
 export const remoteLoopback = () => import(new URL("loopback.mjs", vendor).href) as Promise<{ loopbackRequestSchema: z.ZodType<LoopbackInput> }>;
 export const remoteRtc = () => import(new URL("rtc.mjs", vendor).href) as Promise<{
   loadNodeRtcFactory(options: { routeTargets: string[] }): Promise<unknown>;
+  loadWeriftFactory(options: { routeTargets: string[] }): Promise<unknown>;
 }>;
-

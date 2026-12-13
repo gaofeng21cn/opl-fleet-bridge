@@ -233,10 +233,14 @@ public struct HostCrossDeskPermissions: Codable, Equatable, Sendable {
 public struct HostCrossDeskSummary: Codable, Equatable, Sendable {
     public let installed: Bool
     public let selfHosted: Bool
+    public let enabled: Bool?
     public let managed: Bool?
     public let running: Bool?
     public let connected: Bool?
     public let legacyPreserved: Bool?
+    public let installState: String?
+    public let installProgress: Int?
+    public let installError: String?
     public let hasManagedPassword: Bool?
     public let permissions: HostCrossDeskPermissions?
     public let serverHost: String?
@@ -246,10 +250,14 @@ public struct HostCrossDeskSummary: Codable, Equatable, Sendable {
     public init(
         installed: Bool = false,
         selfHosted: Bool = false,
+        enabled: Bool? = nil,
         managed: Bool? = nil,
         running: Bool? = nil,
         connected: Bool? = nil,
         legacyPreserved: Bool? = nil,
+        installState: String? = nil,
+        installProgress: Int? = nil,
+        installError: String? = nil,
         hasManagedPassword: Bool? = nil,
         permissions: HostCrossDeskPermissions? = nil,
         serverHost: String? = nil,
@@ -258,10 +266,14 @@ public struct HostCrossDeskSummary: Codable, Equatable, Sendable {
     ) {
         self.installed = installed
         self.selfHosted = selfHosted
+        self.enabled = enabled
         self.managed = managed
         self.running = running
         self.connected = connected
         self.legacyPreserved = legacyPreserved
+        self.installState = installState
+        self.installProgress = installProgress
+        self.installError = installError
         self.hasManagedPassword = hasManagedPassword
         self.permissions = permissions
         self.serverHost = serverHost

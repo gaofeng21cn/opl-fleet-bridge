@@ -133,7 +133,7 @@ export async function createLinkCompanion({
   direct, internet, hostName = hostname(), platform = process.platform,
   enableDesktopBridge = true, allowDirectEndpoint = false, assertDirectChannel,
   deskOrigin = DEFAULT_DESK_ORIGIN, fetchImplementation = fetch,
-  getCrossDeskSidecarStatus, getCrossDeskPassword,
+  getCrossDeskSidecarStatus, getCrossDeskPassword, startCrossDeskSidecar,
 }: {
   hostCore: MultiHarnessRouter; dataDir: string; now?: () => number; heartbeatMs?: number; ephemeralIdleMs?: number;
   direct?: DirectChannelOptions; internet?: LinkInternet; hostName?: string; platform?: string;
@@ -142,6 +142,7 @@ export async function createLinkCompanion({
   deskOrigin?: string; fetchImplementation?: typeof fetch;
   getCrossDeskSidecarStatus?: () => Promise<CrossDeskSidecarStatus | undefined>;
   getCrossDeskPassword?: () => string | undefined;
+  startCrossDeskSidecar?: (options?: { rotatePassword?: boolean }) => Promise<CrossDeskSidecarStatus | undefined>;
 }) {
   await privateDirectory(dataDir);
   const state = await readDeviceState(dataDir);
@@ -491,15 +492,20 @@ export async function createLinkCompanion({
       if (!enableDesktopBridge) {
         throw new LinkError("link_desktop_bridge_unavailable", "Desktop bridge is unavailable on this host", 403);
       }
-      const configured = await autoConfigureRustDesk({
-        dataDir,
-        deskOrigin,
-        installIfMissing: payload.installIfMissing === true,
-        rotatePassword: payload.rotatePassword === true,
-        fetchImplementation,
-      });
+      const [configured, startedSidecar] = await Promise.all([
+        autoConfigureRustDesk({
+          dataDir,
+          deskOrigin,
+          installIfMissing: payload.installIfMissing === true,
+          rotatePassword: payload.rotatePassword === true,
+          fetchImplementation,
+        }),
+        payload.installIfMissing === true && startCrossDeskSidecar
+          ? startCrossDeskSidecar({ rotatePassword: payload.rotatePassword === true }).catch(() => undefined)
+          : Promise.resolve(undefined),
+      ]);
       if (!deviceActive(device)) throw unauthenticated();
-      const sidecarStatus = await getCrossDeskSidecarStatus?.();
+      const sidecarStatus = startedSidecar ?? await getCrossDeskSidecarStatus?.();
       const info = await readDesktopInfo({
         dataDir,
         includeSecret: true,

@@ -88,6 +88,7 @@ process.stdout.write(JSON.stringify(res));
           pairedDevices: typeof status.pairedDevices === "number" ? status.pairedDevices : devices.length,
           devices,
           harnesses: Array.isArray(status.harnesses) ? status.harnesses : [],
+          desktop: status.desktop ?? null,
           cliAvailable: true,
           linkCliPath: linkCliDistPath,
         },
@@ -140,6 +141,10 @@ process.stdout.write(JSON.stringify(res));
             await invokeLink({ command: "setHarnesses", harnesses: args.harnesses });
           } else if (action === "authorize_account" && typeof args.mode === "string") {
             await invokeLink({ command: "authorizeAccount", mode: args.mode });
+          } else if (action === "enable_crossdesk" || action === "crossdeskStart") {
+            await invokeLink({ command: "crossdeskStart", asyncInstall: true });
+          } else if (action === "disable_crossdesk" || action === "crossdeskStop") {
+            await invokeLink({ command: "crossdeskStop" });
           }
           await syncLinkSlot();
         } catch (error) {

@@ -90,7 +90,11 @@ public final class MenuBarStore: ObservableObject {
             }
             while !Task.isCancelled {
                 await self.refreshOnce(sendHeartbeat: true)
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                let installState = self.status?.desktop?.crossdesk?.installState
+                let intervalNs: UInt64 = (installState == "downloading" || installState == "verifying")
+                    ? 1_000_000_000
+                    : 2_500_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
             }
         }
     }
@@ -341,6 +345,10 @@ public final class MenuBarStore: ObservableObject {
             let install = cmd.arguments["installIfMissing"] != "false"
             let elevate = cmd.arguments["elevatePassword"] != "false"
             configureDesktop(installIfMissing: install, elevatePassword: elevate)
+        case "enable_crossdesk":
+            enableCrossDesk()
+        case "disable_crossdesk":
+            disableCrossDesk()
         case "prompt_screen_recording":
             promptScreenRecordingPermission()
         case "prompt_accessibility":
@@ -415,6 +423,9 @@ public final class MenuBarStore: ObservableObject {
                 crossdeskRunning: cd?.running ?? false,
                 crossdeskConnected: cd?.connected ?? false,
                 crossdeskLegacyPreserved: cd?.legacyPreserved ?? false,
+                crossdeskInstallState: cd?.installState,
+                crossdeskInstallProgress: cd?.installProgress,
+                crossdeskInstallError: cd?.installError,
                 crossdeskDeviceId: cd?.deviceId,
                 crossdeskServerHost: cd?.serverHost,
                 screenRecordingGranted: screenRecording,
@@ -576,6 +587,21 @@ public final class MenuBarStore: ObservableObject {
     public func configureDesktop(installIfMissing: Bool = true, elevatePassword: Bool = true) {
         mutate {
             try await self.client.configureDesktop(installIfMissing: installIfMissing, elevatePassword: elevatePassword)
+        }
+    }
+
+    public func enableCrossDesk() {
+        mutate {
+            if self.status == nil {
+                try await HostProcessSupervisor.ensureDaemonRunning(client: self.client)
+            }
+            try await self.client.startCrossDesk(asyncInstall: true)
+        }
+    }
+
+    public func disableCrossDesk() {
+        mutate {
+            try await self.client.stopCrossDesk()
         }
     }
 

@@ -1203,6 +1203,9 @@ public struct LinkDesktopControlSummary: Codable, Equatable, Sendable {
     public var crossdeskRunning: Bool
     public var crossdeskConnected: Bool
     public var crossdeskLegacyPreserved: Bool
+    public var crossdeskInstallState: String?
+    public var crossdeskInstallProgress: Int?
+    public var crossdeskInstallError: String?
     public var crossdeskDeviceId: String?
     public var crossdeskServerHost: String?
     public var screenRecordingGranted: Bool?
@@ -1217,6 +1220,9 @@ public struct LinkDesktopControlSummary: Codable, Equatable, Sendable {
         crossdeskRunning: Bool = false,
         crossdeskConnected: Bool = false,
         crossdeskLegacyPreserved: Bool = false,
+        crossdeskInstallState: String? = nil,
+        crossdeskInstallProgress: Int? = nil,
+        crossdeskInstallError: String? = nil,
         crossdeskDeviceId: String? = nil,
         crossdeskServerHost: String? = nil,
         screenRecordingGranted: Bool? = nil,
@@ -1230,6 +1236,9 @@ public struct LinkDesktopControlSummary: Codable, Equatable, Sendable {
         self.crossdeskRunning = crossdeskRunning
         self.crossdeskConnected = crossdeskConnected
         self.crossdeskLegacyPreserved = crossdeskLegacyPreserved
+        self.crossdeskInstallState = crossdeskInstallState
+        self.crossdeskInstallProgress = crossdeskInstallProgress
+        self.crossdeskInstallError = crossdeskInstallError
         self.crossdeskDeviceId = crossdeskDeviceId
         self.crossdeskServerHost = crossdeskServerHost
         self.screenRecordingGranted = screenRecordingGranted

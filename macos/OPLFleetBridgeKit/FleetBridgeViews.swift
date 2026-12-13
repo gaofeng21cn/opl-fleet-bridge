@@ -2628,14 +2628,24 @@ public struct FleetLinkWorkbenchTabView: View {
     private func desktopControlSection(_ link: FleetLinkSlotPayload) -> some View {
         let isDark = colorScheme == .dark
         let desktop = link.desktop
-        let needsScreenRec = desktop?.crossdeskInstalled == true && desktop?.screenRecordingGranted == false
-        let needsAccessibility = desktop?.crossdeskInstalled == true && desktop?.accessibilityGranted == false
+        let installState = desktop?.crossdeskInstallState ?? (desktop?.crossdeskInstalled == true ? "installed" : "not_installed")
+        let isInstalling = installState == "downloading" || installState == "verifying"
+        let isFailed = installState == "failed"
+        let needsScreenRec = desktop?.crossdeskInstalled == true && desktop?.crossdeskRunning == true && desktop?.screenRecordingGranted == false
+        let needsAccessibility = desktop?.crossdeskInstalled == true && desktop?.crossdeskRunning == true && desktop?.accessibilityGranted == false
         let crossdeskReady = desktop?.crossdeskInstalled == true && desktop?.crossdeskConnected == true && !needsScreenRec && !needsAccessibility
 
         let summaryText: String = {
             guard let desktop else { return "加载中" }
+            if isInstalling {
+                if installState == "verifying" { return "校验组件中" }
+                return desktop.crossdeskInstallProgress.map { "下载中 \($0)%" } ?? "下载组件中"
+            }
+            if isFailed {
+                return "下载失败"
+            }
             if !desktop.crossdeskInstalled && !desktop.rustdeskAvailable {
-                return "未启用"
+                return "按需开启"
             }
             if needsScreenRec {
                 return "需授予屏幕录制"
@@ -2647,14 +2657,15 @@ public struct FleetLinkWorkbenchTabView: View {
                 return desktop.crossdeskDeviceId.map { "CrossDesk \($0)" } ?? "CrossDesk 已在线"
             }
             if desktop.crossdeskInstalled {
-                return desktop.crossdeskLegacyPreserved ? "独立版已保留" : "CrossDesk 连接中"
+                if desktop.crossdeskLegacyPreserved { return "独立版已保留" }
+                return desktop.crossdeskRunning ? "CrossDesk 连接中" : "已就绪 · 待开启"
             }
-            return desktop.rustdeskDeviceId.map { "RustDesk \($0)" } ?? "RustDesk 待接入"
+            return desktop.rustdeskDeviceId.map { "RustDesk \($0)" } ?? "按需开启"
         }()
 
-        let statusTint: Color = if needsScreenRec || needsAccessibility {
+        let statusTint: Color = if needsScreenRec || needsAccessibility || isFailed {
             .orange
-        } else if crossdeskReady {
+        } else if crossdeskReady || isInstalling {
             linkSwissAccent
         } else {
             .secondary
@@ -2683,12 +2694,30 @@ public struct FleetLinkWorkbenchTabView: View {
                     }
                     if let desktop {
                         let hostText = desktop.crossdeskServerHost ?? "desk.medopl.com"
-                        Text(desktop.crossdeskConnected
-                            ? "CrossDesk 在线 · \(hostText)"
-                            : (desktop.crossdeskLegacyPreserved ? "检测到独立 CrossDesk · 保持不覆盖" : (desktop.crossdeskInstalled ? "CrossDesk 正在连接 \(hostText)…" : "可在下方接入 RustDesk")))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if isInstalling {
+                            Text(installState == "verifying"
+                                ? "正在校验 CrossDesk 组件 SHA-256 与执行签名…"
+                                : "正在从官方镜像按需下载 CrossDesk 组件…")
+                                .font(.caption2)
+                                .foregroundStyle(linkSwissAccent)
+                                .lineLimit(1)
+                        } else if isFailed {
+                            Text(desktop.crossdeskInstallError ?? "远程桌面组件下载失败，请点击重试")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .lineLimit(1)
+                        } else {
+                            Text(desktop.crossdeskConnected
+                                ? "CrossDesk 在线 · \(hostText)"
+                                : (desktop.crossdeskLegacyPreserved
+                                    ? "检测到独立 CrossDesk · 保持不覆盖"
+                                    : (desktop.crossdeskInstalled
+                                        ? (desktop.crossdeskRunning ? "CrossDesk 正在连接 \(hostText)…" : "CrossDesk 组件已缓存 · 点击即可启动")
+                                        : "首次开启时从 dl.medopl.com 按需校验下载")))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     } else {
                         Text("正在读取远程桌面组件状态…")
                             .font(.caption2)
@@ -2698,12 +2727,53 @@ public struct FleetLinkWorkbenchTabView: View {
 
                 Spacer(minLength: 4)
 
-                Text(summaryText)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(statusTint)
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 2)
-                    .background(statusTint.opacity(isDark ? 0.16 : 0.10), in: Capsule())
+                if let desktop {
+                    if isInstalling {
+                        Button("取消") {
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "disable_crossdesk"))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(link.isMutating)
+                    } else if !desktop.crossdeskLegacyPreserved && (!desktop.crossdeskInstalled || !desktop.crossdeskRunning) {
+                        Button(isFailed ? "重试下载" : (desktop.crossdeskInstalled ? "启动远程桌面" : "开启远程桌面")) {
+                            onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "enable_crossdesk"))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(isFailed ? .orange : linkSwissAccent)
+                        .controlSize(.mini)
+                        .disabled(link.isMutating)
+                    } else {
+                        Text(summaryText)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(statusTint)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(statusTint.opacity(isDark ? 0.16 : 0.10), in: Capsule())
+
+                        if !desktop.crossdeskLegacyPreserved && desktop.crossdeskRunning {
+                            Button("关闭") {
+                                onSendAction(FleetBridgeActionCommand(targetSlot: .link, action: "disable_crossdesk"))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(link.isMutating)
+                        }
+                    }
+                } else {
+                    Text(summaryText)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(statusTint)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(statusTint.opacity(isDark ? 0.16 : 0.10), in: Capsule())
+                }
+            }
+
+            if isInstalling, let pct = desktop?.crossdeskInstallProgress {
+                ProgressView(value: Double(min(100, max(0, pct))), total: 100.0)
+                    .progressViewStyle(.linear)
+                    .tint(linkSwissAccent)
             }
 
             if needsScreenRec || needsAccessibility {

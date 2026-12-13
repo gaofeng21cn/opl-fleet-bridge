@@ -17,7 +17,118 @@ if (-not $IdentityPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Ad
 
 $ScriptDir = $PSScriptRoot
 $RootDir = Split-Path -Parent $ScriptDir
-$ResolvedSource = if ($SourceDir) { $SourceDir } else { Join-Path $RootDir "helpers\crossdesk-host" }
+$TempDownloadExtractDir = ""
+
+function Resolve-CrossDeskRuntimeFromReceipt([string]$ReceiptPath) {
+    if (-not (Test-Path $ReceiptPath)) { return "" }
+    try {
+        $Receipt = Get-Content $ReceiptPath -Raw | ConvertFrom-Json
+        if ($Receipt.slotId) {
+            $SidecarDir = Split-Path -Parent $ReceiptPath
+            $SlotDir = Join-Path (Join-Path $SidecarDir "runtime") ([string]$Receipt.slotId)
+            if (Test-Path (Join-Path $SlotDir "opl-crossdesk-host.exe")) {
+                return $SlotDir
+            }
+            $Found = Get-ChildItem -LiteralPath $SlotDir -Recurse -Filter "opl-crossdesk-host.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($Found) { return (Split-Path -Parent $Found.FullName) }
+        }
+    } catch {}
+    return ""
+}
+
+$ResolvedSource = ""
+if ($SourceDir) {
+    $ResolvedSource = $SourceDir
+} else {
+    $BundledHelperDir = Join-Path $RootDir "helpers\crossdesk-host"
+    if (Test-Path (Join-Path $BundledHelperDir "opl-crossdesk-host.exe")) {
+        $ResolvedSource = $BundledHelperDir
+    } else {
+        $ReceiptCandidates = @()
+        if ($env:OPL_LINK_HOST_DATA_DIR) {
+            $ReceiptCandidates += (Join-Path $env:OPL_LINK_HOST_DATA_DIR "crossdesk-host\install-receipt.json")
+        }
+        if ($env:USERPROFILE) {
+            $ReceiptCandidates += (Join-Path $env:USERPROFILE ".opl-link-host\crossdesk-host\install-receipt.json")
+        }
+        $ReceiptCandidates += "\\wsl.localhost\OPL-Linux\home\opl\.opl-link-host\crossdesk-host\install-receipt.json"
+        foreach ($CandidateReceipt in $ReceiptCandidates) {
+            $FoundSlot = Resolve-CrossDeskRuntimeFromReceipt $CandidateReceipt
+            if ($FoundSlot) {
+                $ResolvedSource = $FoundSlot
+                break
+            }
+        }
+    }
+}
+
+if (-not $ResolvedSource) {
+    $RuntimeManifestCandidates = @(
+        (Join-Path $RootDir "modules\fleet-link\host\crossdesk-runtime-manifest.json"),
+        (Join-Path $RootDir "scripts\crossdesk-host-manifest.json")
+    )
+    $DownloadUrls = @()
+    $ExpectedSha256 = ""
+    foreach ($ManifestFile in $RuntimeManifestCandidates) {
+        if (-not (Test-Path $ManifestFile)) { continue }
+        try {
+            $MObj = Get-Content $ManifestFile -Raw | ConvertFrom-Json
+            $WinEntry = if ($MObj.platforms."win32-x64") { $MObj.platforms."win32-x64" } else { $MObj.platforms."windows-x64" }
+            if ($WinEntry -and $WinEntry.sha256) {
+                $ExpectedSha256 = ([string]$WinEntry.sha256).Trim().ToLowerInvariant()
+                if ($WinEntry.urls) {
+                    $DownloadUrls = @($WinEntry.urls | ForEach-Object { [string]$_ })
+                } elseif ($WinEntry.url) {
+                    $MirrorOrigin = ("https:", "", "dl.medopl.com") -join "/"
+                    $AssetName = if ($WinEntry.asset) { [string]$WinEntry.asset } else { "opl-crossdesk-host-windows-x64.zip" }
+                    $TagName = if ($WinEntry.tag) { [string]$WinEntry.tag } else { "v0.2.0" }
+                    $DownloadUrls = @(
+                        "$MirrorOrigin/crossdesk-host-releases/$TagName/$AssetName",
+                        [string]$WinEntry.url
+                    )
+                }
+                if ($DownloadUrls.Count -gt 0) { break }
+            }
+        } catch {}
+    }
+
+    if ($DownloadUrls.Count -gt 0 -and $ExpectedSha256) {
+        $TempDownloadExtractDir = Join-Path ([System.IO.Path]::GetTempPath()) ("opl-crossdesk-svc-" + [Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force -Path $TempDownloadExtractDir | Out-Null
+        $ZipFile = Join-Path $TempDownloadExtractDir "crossdesk-host.zip"
+        $Downloaded = $false
+        foreach ($Url in $DownloadUrls) {
+            try {
+                Write-Output "Downloading verified CrossDesk Windows runtime from $Url ..."
+                Invoke-WebRequest -Uri $Url -OutFile $ZipFile -TimeoutSec 120 -UseBasicParsing
+                $ActualSha = (Get-FileHash -Algorithm SHA256 $ZipFile).Hash.ToLowerInvariant()
+                if ($ActualSha -ne $ExpectedSha256) {
+                    Remove-Item -Force $ZipFile -ErrorAction SilentlyContinue
+                    throw "SHA-256 mismatch from ${Url}: expected $ExpectedSha256 got $ActualSha"
+                }
+                $Downloaded = $true
+                break
+            } catch {
+                Write-Warning "Mirror attempt failed ($Url): $($_.Exception.Message)"
+            }
+        }
+        if (-not $Downloaded) {
+            Remove-Item -Recurse -Force $TempDownloadExtractDir -ErrorAction SilentlyContinue
+            throw "Failed to download verified CrossDesk runtime from all configured mirrors."
+        }
+        $ExtractTarget = Join-Path $TempDownloadExtractDir "extracted"
+        Expand-Archive -Path $ZipFile -DestinationPath $ExtractTarget -Force
+        $ExeFound = Get-ChildItem -LiteralPath $ExtractTarget -Recurse -Filter "opl-crossdesk-host.exe" -File | Select-Object -First 1
+        if (-not $ExeFound) {
+            Remove-Item -Recurse -Force $TempDownloadExtractDir -ErrorAction SilentlyContinue
+            throw "Downloaded archive did not contain opl-crossdesk-host.exe"
+        }
+        $ResolvedSource = Split-Path -Parent $ExeFound.FullName
+    } else {
+        $ResolvedSource = Join-Path $RootDir "helpers\crossdesk-host"
+    }
+}
+
 if (-not (Test-Path (Join-Path $ResolvedSource "opl-crossdesk-host.exe"))) {
     throw "Missing opl-crossdesk-host.exe in source directory: $ResolvedSource"
 }
@@ -209,4 +320,8 @@ while ((Get-Date) -lt $Deadline) {
 
 if (-not $Ready) {
     Write-Warning "CrossDeskService started, but $StatusPath did not report unattendedService=true & running=true within ${WaitSeconds}s."
+}
+
+if ($TempDownloadExtractDir -and (Test-Path $TempDownloadExtractDir)) {
+    Remove-Item -Recurse -Force $TempDownloadExtractDir -ErrorAction SilentlyContinue
 }

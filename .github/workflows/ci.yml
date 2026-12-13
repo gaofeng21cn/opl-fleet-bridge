@@ -28,10 +28,11 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run typecheck
-      - name: Build and test Fleet Link Host module
+      - name: Build self-contained bundle and test Fleet Link Host module
         working-directory: modules/fleet-link/host
         run: |
           npm ci --no-audit --no-fund
+          npm run build:bundle
           npm test
 
   macos-swift:

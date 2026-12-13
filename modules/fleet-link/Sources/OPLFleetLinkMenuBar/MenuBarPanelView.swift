@@ -392,37 +392,89 @@ struct MenuBarPanelView: View {
             "一键配置"
         }
 
+        let crossdeskInstallState = crossdesk?.installState ?? (crossdesk?.installed == true ? "installed" : "not_installed")
+        let isInstallingCrossDesk = crossdeskInstallState == "downloading" || crossdeskInstallState == "verifying"
+
         return VStack(alignment: .leading, spacing: 8) {
-            if let crossdesk, crossdesk.installed {
+            if store.status != nil {
                 HStack(spacing: 8) {
                     Image(systemName: "macwindow.on.rectangle")
-                        .foregroundStyle(needsScreenRec || needsAccessibility ? .orange : (crossdesk.connected == true ? MacLinkTheme.accent : .secondary))
+                        .foregroundStyle(
+                            needsScreenRec || needsAccessibility || crossdeskInstallState == "failed"
+                                ? .orange
+                                : (crossdesk?.connected == true || isInstallingCrossDesk ? MacLinkTheme.accent : .secondary)
+                        )
                     VStack(alignment: .leading, spacing: 2) {
                         Text("CrossDesk 远程桌面")
                             .font(.subheadline.weight(.semibold))
-                        Text([
-                            crossdesk.deviceId.map { "ID \($0)" },
-                            crossdesk.serverHost,
-                            needsScreenRec ? "缺屏幕录制" : (needsAccessibility ? "缺辅助功能" : (crossdesk.connected == true ? "已在线" : "连接中")),
-                        ].compactMap { $0 }.joined(separator: " · "))
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if isInstallingCrossDesk {
+                            let pct = crossdesk?.installProgress
+                            Text(crossdeskInstallState == "verifying"
+                                ? "正在校验签名与完整性…"
+                                : (pct.map { "正在按需下载组件（\($0)%）…" } ?? "正在按需下载组件…"))
+                                .font(.caption2)
+                                .foregroundStyle(MacLinkTheme.accent)
+                                .lineLimit(1)
+                        } else if crossdeskInstallState == "failed" {
+                            Text(crossdesk?.installError ?? "组件下载失败，请点击重试")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                                .lineLimit(1)
+                        } else if let crossdesk, crossdesk.installed {
+                            Text([
+                                crossdesk.deviceId.map { "ID \($0)" },
+                                crossdesk.serverHost,
+                                crossdesk.legacyPreserved == true
+                                    ? "独立版已保留"
+                                    : (needsScreenRec ? "缺屏幕录制" : (needsAccessibility ? "缺辅助功能" : (crossdesk.connected == true ? "已在线" : (crossdesk.running == true ? "连接中" : "已停用")))),
+                            ].compactMap { $0 }.joined(separator: " · "))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text("首次开启时从 dl.medopl.com 按需校验下载")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                     Spacer()
-                    if needsScreenRec {
-                        Button("授权录屏") {
-                            store.promptScreenRecordingPermission()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
-                    } else if needsAccessibility {
-                        Button("授权控制") {
-                            store.promptAccessibilityPermission()
+                    if isInstallingCrossDesk {
+                        Button("取消") {
+                            store.disableCrossDesk()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .disabled(store.isMutating)
+                    } else if let crossdesk, crossdesk.installed && (crossdesk.running == true || crossdesk.legacyPreserved == true) {
+                        if needsScreenRec {
+                            Button("授权录屏") {
+                                store.promptScreenRecordingPermission()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                        } else if needsAccessibility {
+                            Button("授权控制") {
+                                store.promptAccessibilityPermission()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        } else if crossdesk.legacyPreserved != true {
+                            Button("停用") {
+                                store.disableCrossDesk()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(store.isMutating)
+                        }
+                    } else {
+                        Button(crossdeskInstallState == "failed" ? "重试下载" : (crossdesk?.installed == true ? "启动" : "开启")) {
+                            store.enableCrossDesk()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(store.isMutating)
                     }
                 }
             }
