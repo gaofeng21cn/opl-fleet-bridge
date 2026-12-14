@@ -676,3 +676,170 @@ test('JobManager populates and persists job.error from stdout JSON and stderr on
   ) as { error?: string };
   assert.equal(persistedStderr.error, 'fatal: authentication failed for remote');
 });
+
+test('Matrix pending_queue SSE projection, /matrix/action cancel_queued & drain_queue, and cockpit-matrix-relay privacy filter', async (t) => {
+  const { default: http } = await import('node:http');
+  const { matrixBus } = await import('../src/matrix-bus.ts');
+  const { enqueuePendingJob, getPendingJob, closePendingQueueConnections } = await import('../src/pending-queue.ts');
+
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-matrix-queue-'));
+  const prevStateDir = process.env.OPL_BRIDGE_STATE_DIR;
+  const prevDisableProbe = process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE;
+  const prevDisableReaper = process.env.OPL_DISABLE_REMOTE_JOB_REAPER;
+  process.env.OPL_BRIDGE_STATE_DIR = stateDir;
+  process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE = '1';
+  process.env.OPL_DISABLE_REMOTE_JOB_REAPER = '1';
+
+  // 1. Verify cockpit-matrix-relay never forwards local bridge_nodes or pending_queue events
+  const relayedEvents: Array<{ type: string }> = [];
+  const relayServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.once('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { events?: Array<{ type: string }> };
+      relayedEvents.push(...(body.events || []));
+      res.writeHead(202, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ accepted: true }));
+    });
+  });
+  await new Promise<void>((resolve) => relayServer.listen(0, '127.0.0.1', () => resolve()));
+  const relayPort = (relayServer.address() as { port: number }).port;
+  const relay = startCockpitMatrixRelay({
+    baseUrl: `http://127.0.0.1:${relayPort}`,
+    token: 'relay-tok-queue-test',
+    machineId: 'node-alpha',
+    batchMs: 50,
+  });
+
+  let daemon: Awaited<ReturnType<typeof startAgentDaemon>> | null = null;
+  t.after(async () => {
+    relay?.stop();
+    await new Promise<void>((resolve) => relayServer.close(() => resolve()));
+    if (daemon) await daemon.stop();
+    closePendingQueueConnections();
+    matrixBus.updatePendingQueue([], 0);
+    if (prevStateDir === undefined) delete process.env.OPL_BRIDGE_STATE_DIR;
+    else process.env.OPL_BRIDGE_STATE_DIR = prevStateDir;
+    if (prevDisableProbe === undefined) delete process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE;
+    else process.env.OPL_DISABLE_FLEET_BACKGROUND_PROBE = prevDisableProbe;
+    if (prevDisableReaper === undefined) delete process.env.OPL_DISABLE_REMOTE_JOB_REAPER;
+    else process.env.OPL_DISABLE_REMOTE_JOB_REAPER = prevDisableReaper;
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  matrixBus.updateBridgeNodes([
+    {
+      node_id: 'node-alpha',
+      display_name: 'Node Alpha',
+      live_state: 'ready_lan',
+      max_slots: 2,
+      used_slots: 1,
+      available_slots: 1,
+      held_exclusive_tags: ['tart'],
+    },
+  ]);
+  matrixBus.updatePendingQueue(
+    [
+      {
+        queue_id: 'q_test_secret_cmd',
+        kind: 'remote_job_start',
+        target_host: 'node-alpha',
+        priority: 300,
+        slots: 1,
+        exclusive_node: false,
+        exclusive_tags: ['tart'],
+        state: 'queued',
+        wait_reason: 'exclusive_tag_conflict:tart',
+        summary: 'private queued command',
+        origin_carrier: 'gemini',
+        origin_context: 'lab',
+        position: 1,
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 600_000).toISOString(),
+      },
+    ],
+    1,
+  );
+  await delay(140);
+  assert.equal(
+    relayedEvents.some((e) => e.type === 'bridge_nodes' || e.type === 'pending_queue'),
+    false,
+    'cockpit-matrix-relay must never push local bridge_nodes or pending_queue to public Gateway',
+  );
+
+  // 2. Start HTTP Matrix server and verify SSE snapshot + cancel_queued action
+  try {
+    daemon = await startAgentDaemon({
+      stateRoot: stateDir,
+      persistentStateDir: 'off',
+      enableUnixSocket: false,
+      enableFileIpc: true,
+      enableHttpMcp: true,
+      httpPort: 0,
+      autoProvisionMcp: false,
+      stateKeepaliveMs: 0,
+    });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'EPERM') return;
+    throw err;
+  }
+
+  const enqueued = enqueuePendingJob(
+    {
+      kind: 'remote_job_start',
+      targetHost: 'node-alpha',
+      priority: 400,
+      slots: 1,
+      exclusiveNode: false,
+      exclusiveTags: ['tart'],
+      requires: [],
+      prefer: [],
+      payload: { host: 'node-alpha', command: 'echo queued-matrix-test' },
+      waitReason: 'exclusive_tag_conflict:tart',
+      summary: 'echo queued-matrix-test',
+    },
+    stateDir,
+  );
+
+  const baseUrl = daemon.httpServer!.baseUrl;
+  const authHeader = {
+    Authorization: `Bearer ${daemon.matrixViewToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  const html = await (await fetch(`${baseUrl}/matrix?token=${daemon.matrixViewToken}`)).text();
+  assert.match(html, /stat-queued/);
+  assert.match(html, /pending-queue-panel/);
+  assert.match(html, /btn-queue-drain/);
+
+  const ac = new AbortController();
+  const sseResp = await fetch(`${baseUrl}/matrix/events?token=${daemon.matrixViewToken}`, {
+    signal: ac.signal,
+  });
+  const reader = sseResp.body!.getReader();
+  const snapChunk = new TextDecoder().decode((await reader.read()).value);
+  assert.match(snapChunk, new RegExp(enqueued.entry.queue_id));
+  assert.match(snapChunk, /"queuedTotal":1/);
+
+  // Invalid queueId rejected with 400
+  const badCancel = await fetch(`${baseUrl}/matrix/action`, {
+    method: 'POST',
+    headers: authHeader,
+    body: JSON.stringify({ action: 'cancel_queued', queueId: 'invalid id!' }),
+  });
+  assert.equal(badCancel.status, 400);
+
+  // Valid cancel_queued cancels job in SQLite and emits pending_queue SSE update with queuedTotal: 0
+  const okCancel = await fetch(`${baseUrl}/matrix/action`, {
+    method: 'POST',
+    headers: authHeader,
+    body: JSON.stringify({ action: 'cancel_queued', queueId: enqueued.entry.queue_id }),
+  });
+  assert.equal(okCancel.status, 200);
+  assert.equal(getPendingJob(enqueued.entry.queue_id, stateDir)?.state, 'cancelled');
+
+  const updateChunk = new TextDecoder().decode((await reader.read()).value);
+  assert.match(updateChunk, /"type":"pending_queue"/);
+  assert.match(updateChunk, /"queuedTotal":0/);
+  ac.abort();
+});

@@ -691,6 +691,146 @@ public struct FleetBridgeDispatchItem: Codable, Equatable, Identifiable, Sendabl
     }
 }
 
+public struct FleetNodeSlotStatus: Codable, Equatable, Sendable {
+    public var maxSlots: Int
+    public var usedSlots: Int
+    public var availableSlots: Int
+    public var exclusiveNodeHeld: Bool
+    public var heldExclusiveTags: [String]
+    public var configuredExclusiveTags: [String]
+    public var activeLeaseCount: Int
+
+    public init(
+        maxSlots: Int = 1,
+        usedSlots: Int = 0,
+        availableSlots: Int? = nil,
+        exclusiveNodeHeld: Bool = false,
+        heldExclusiveTags: [String] = [],
+        configuredExclusiveTags: [String] = [],
+        activeLeaseCount: Int = 0
+    ) {
+        let clampedMax = max(1, maxSlots)
+        let clampedUsed = max(0, usedSlots)
+        self.maxSlots = clampedMax
+        self.usedSlots = clampedUsed
+        self.availableSlots = availableSlots ?? (exclusiveNodeHeld ? 0 : max(0, clampedMax - clampedUsed))
+        self.exclusiveNodeHeld = exclusiveNodeHeld
+        self.heldExclusiveTags = heldExclusiveTags
+        self.configuredExclusiveTags = configuredExclusiveTags
+        self.activeLeaseCount = max(0, activeLeaseCount)
+    }
+
+    public var isBusy: Bool {
+        usedSlots > 0 || exclusiveNodeHeld || activeLeaseCount > 0
+    }
+
+    public var isFull: Bool {
+        exclusiveNodeHeld || usedSlots >= max(1, maxSlots)
+    }
+
+    public var shouldDisplayBadge: Bool {
+        maxSlots > 1 || usedSlots > 0 || !heldExclusiveTags.isEmpty
+    }
+
+    public var compactBadgeLabel: String {
+        let base = "\(usedSlots)/\(max(1, maxSlots))"
+        if !heldExclusiveTags.isEmpty {
+            return "\(base) 槽 · 🔒\(heldExclusiveTags.joined(separator: ","))"
+        }
+        return "\(base) 槽位"
+    }
+}
+
+public struct FleetQueuedJobItem: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { queueId }
+    public var queueId: String
+    public var kind: String
+    public var targetHost: String
+    public var priority: Int
+    public var slots: Int
+    public var exclusiveNode: Bool
+    public var exclusiveTags: [String]
+    public var state: String
+    public var waitReason: String?
+    public var summary: String
+    public var originCarrier: String?
+    public var originContext: String?
+    public var position: Int?
+    public var createdAt: String
+    public var expiresAt: String
+
+    public init(
+        queueId: String,
+        kind: String = "remote_job_start",
+        targetHost: String = "auto",
+        priority: Int = 300,
+        slots: Int = 1,
+        exclusiveNode: Bool = false,
+        exclusiveTags: [String] = [],
+        state: String = "queued",
+        waitReason: String? = nil,
+        summary: String,
+        originCarrier: String? = nil,
+        originContext: String? = nil,
+        position: Int? = nil,
+        createdAt: String = "",
+        expiresAt: String = ""
+    ) {
+        self.queueId = queueId
+        self.kind = kind
+        self.targetHost = targetHost
+        self.priority = priority
+        self.slots = max(1, slots)
+        self.exclusiveNode = exclusiveNode
+        self.exclusiveTags = exclusiveTags
+        self.state = state
+        self.waitReason = waitReason
+        self.summary = summary
+        self.originCarrier = originCarrier
+        self.originContext = originContext
+        self.position = position
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+    }
+
+    public static func isValidQueueId(_ raw: String) -> Bool {
+        guard raw.hasPrefix("q_"), raw.count >= 6, raw.count <= 66 else { return false }
+        return raw.unicodeScalars.allSatisfy { scalar in
+            CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "-"
+        }
+    }
+
+    public var humanWaitReasonLabel: String {
+        guard let reason = waitReason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty else {
+            return "等待槽位"
+        }
+        if reason == "slot_capacity_exceeded" {
+            return "槽位已满"
+        }
+        if reason.hasPrefix("exclusive_tag_conflict") {
+            let parts = reason.split(separator: ":", maxSplits: 1).map(String.init)
+            if parts.count == 2, !parts[1].isEmpty {
+                return "互斥锁:\(parts[1])"
+            }
+            return "互斥锁等待"
+        }
+        if reason == "all_candidates_busy" {
+            return "全节点繁忙"
+        }
+        if reason == "active_lease" {
+            return "租约占用"
+        }
+        return "等待槽位"
+    }
+
+    public func targetDisplayLabel(using nodes: [FleetBridgeNodeItem]) -> String {
+        if targetHost.isEmpty || targetHost == "auto" {
+            return "自动选机"
+        }
+        return nodes.first(where: { $0.nodeId == targetHost })?.displayName ?? targetHost
+    }
+}
+
 public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
     public var daemonAlive: Bool
     public var daemonVersion: String?
@@ -706,7 +846,10 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
     public var geminiSandboxExecReady: Bool
     public var localRunningJobs: Int
     public var remoteRunningJobs: Int
+    public var remoteQueuedJobs: Int
     public var nodes: [FleetBridgeNodeItem]
+    public var nodeSlotStatuses: [String: FleetNodeSlotStatus]
+    public var queuedJobs: [FleetQueuedJobItem]
     public var recentDispatches: [FleetBridgeDispatchItem]
     public var flowNeedsActionCount: Int
     public var flowBlockedCount: Int
@@ -743,7 +886,10 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
         geminiSandboxExecReady: Bool = false,
         localRunningJobs: Int = 0,
         remoteRunningJobs: Int = 0,
+        remoteQueuedJobs: Int = 0,
         nodes: [FleetBridgeNodeItem] = [],
+        nodeSlotStatuses: [String: FleetNodeSlotStatus] = [:],
+        queuedJobs: [FleetQueuedJobItem] = [],
         recentDispatches: [FleetBridgeDispatchItem] = [],
         flowNeedsActionCount: Int = 0,
         flowBlockedCount: Int = 0,
@@ -763,7 +909,10 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
         self.geminiSandboxExecReady = geminiSandboxExecReady
         self.localRunningJobs = localRunningJobs
         self.remoteRunningJobs = remoteRunningJobs
+        self.remoteQueuedJobs = max(0, remoteQueuedJobs)
         self.nodes = nodes
+        self.nodeSlotStatuses = nodeSlotStatuses
+        self.queuedJobs = queuedJobs
         self.recentDispatches = recentDispatches
         self.flowNeedsActionCount = flowNeedsActionCount
         self.flowBlockedCount = flowBlockedCount
@@ -774,7 +923,8 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
         case daemonAlive, daemonVersion, fdaGranted
         case accessibilityGranted, screenRecordingGranted, autoApproveEnabled, autoApprovedCount
         case geminiInstalled, geminiMcpConfigured, geminiConnectorsEnabled, geminiSkillInstalled, geminiSandboxExecReady
-        case localRunningJobs, remoteRunningJobs, nodes, recentDispatches
+        case localRunningJobs, remoteRunningJobs, remoteQueuedJobs
+        case nodes, nodeSlotStatuses, queuedJobs, recentDispatches
         case flowNeedsActionCount, flowBlockedCount, lastError
     }
 
@@ -794,11 +944,24 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
         self.geminiSandboxExecReady = try c.decodeIfPresent(Bool.self, forKey: .geminiSandboxExecReady) ?? false
         self.localRunningJobs = try c.decodeIfPresent(Int.self, forKey: .localRunningJobs) ?? 0
         self.remoteRunningJobs = try c.decodeIfPresent(Int.self, forKey: .remoteRunningJobs) ?? 0
+        let decodedQueuedJobs = try c.decodeIfPresent([FleetQueuedJobItem].self, forKey: .queuedJobs) ?? []
+        let decodedQueuedCount = try c.decodeIfPresent(Int.self, forKey: .remoteQueuedJobs) ?? 0
+        self.remoteQueuedJobs = max(0, max(decodedQueuedCount, decodedQueuedJobs.count))
         self.nodes = try c.decodeIfPresent([FleetBridgeNodeItem].self, forKey: .nodes) ?? []
+        self.nodeSlotStatuses = try c.decodeIfPresent([String: FleetNodeSlotStatus].self, forKey: .nodeSlotStatuses) ?? [:]
+        self.queuedJobs = decodedQueuedJobs
         self.recentDispatches = try c.decodeIfPresent([FleetBridgeDispatchItem].self, forKey: .recentDispatches) ?? []
         self.flowNeedsActionCount = try c.decodeIfPresent(Int.self, forKey: .flowNeedsActionCount) ?? 0
         self.flowBlockedCount = try c.decodeIfPresent(Int.self, forKey: .flowBlockedCount) ?? 0
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+    }
+
+    public func slotStatus(for nodeId: String) -> FleetNodeSlotStatus? {
+        nodeSlotStatuses[nodeId]
+    }
+
+    public var effectiveQueuedJobsCount: Int {
+        max(0, max(remoteQueuedJobs, queuedJobs.count))
     }
 
     public var totalActiveTasks: Int {
@@ -814,6 +977,22 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
         let r = runningItems.isEmpty
             ? max(0, remoteRunningJobs)
             : max(0, runningItems.count - l)
+        let q = effectiveQueuedJobsCount
+        if q > 0 {
+            if r > 0 && l > 0 {
+                return "算力 \(r) · 代理 \(l) · 排 \(q)"
+            }
+            if r > 0 {
+                return "算力 \(r) · 排队 \(q)"
+            }
+            if l > 0 {
+                return "代理 \(l) · 排队 \(q)"
+            }
+            if totalActiveTasks > 0 {
+                return "运行中 · 排队 \(q)"
+            }
+            return "排队等待 \(q)"
+        }
         if r > 0 && l > 0 {
             return "算力 \(r) · 代理 \(l)"
         }

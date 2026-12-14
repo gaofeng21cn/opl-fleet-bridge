@@ -537,6 +537,81 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     white-space: nowrap;
   }
   .node-tag.leased { color: var(--warn); }
+  .node-tag.partial { color: var(--accent-2); }
+
+  .queue-panel {
+    border-bottom: 1px solid var(--border);
+    background: rgba(255, 176, 0, 0.05);
+    max-height: 210px;
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+  .queue-panel.hidden { display: none; }
+  .queue-panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 10px;
+    border-bottom: 1px solid rgba(255, 176, 0, 0.2);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.09em;
+    color: var(--warn);
+  }
+  .queue-drain-btn {
+    padding: 2px 7px;
+    font-size: 9.5px;
+    border-color: rgba(255, 176, 0, 0.5);
+    color: var(--warn);
+  }
+  .queue-list {
+    overflow-y: auto;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+  .queue-item {
+    background: rgba(0, 0, 0, 0.36);
+    border: 1px solid rgba(255, 176, 0, 0.22);
+    padding: 5px 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .queue-item-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 10px;
+    color: var(--warn);
+    font-weight: 600;
+  }
+  .queue-item-cmd {
+    font-size: 10px;
+    color: var(--text);
+    opacity: 0.86;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .queue-cancel-btn {
+    background: transparent;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    padding: 0 5px;
+    cursor: pointer;
+  }
+  .queue-cancel-btn:hover {
+    border-color: var(--err);
+    color: var(--err);
+  }
 
   /* Center: Open Radar HUD Corners & Bottom Deck */
   .hud-center {
@@ -826,11 +901,13 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     </div>
     <div class="hud-stats">
       <span>PANES <b id="stat-panes">0</b></span>
+      <span>QUEUED <b id="stat-queued">0</b></span>
       <span>DOCKED <b id="stat-docked">0</b></span>
       <span>STREAM <b id="stat-rate">0</b> lines/s</span>
       <span id="stat-conn">CONNECTING…</span>
     </div>
     <div class="toolbar">
+      <button class="btn" id="btn-top-drain" style="display:none;border-color:var(--warn);color:var(--warn);" title="立即触发等待队列补位投递">⚡ DRAIN QUEUE</button>
       <button class="btn primary" id="btn-demo" title="演示 5 节点并发动态分屏与回收 (S)">▶ SIMULATE SWARM</button>
       <button class="btn" id="btn-radar" title="暂停或恢复战术雷达动效 (P)">⏸ RADAR</button>
       <button class="btn" id="btn-link" title="复制可直接在任意浏览器打开的 Matrix 链接">🔗 LINK</button>
@@ -888,6 +965,13 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
             </div>
             <canvas id="kernel-spark"></canvas>
           </div>
+          <div id="pending-queue-panel" class="queue-panel hidden" aria-label="Pending Queue">
+            <div class="queue-panel-head">
+              <span>PENDING QUEUE (<b id="queue-panel-count">0</b>)</span>
+              <button class="btn queue-drain-btn" id="btn-queue-drain" type="button" title="立即触发空闲槽位补位">⚡ DRAIN</button>
+            </div>
+            <div id="pending-queue-list" class="queue-list"></div>
+          </div>
           <div id="kernel-log"></div>
         </aside>
       </div>
@@ -922,14 +1006,21 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
   const dockEl = document.getElementById('dock');
   const connDot = document.getElementById('conn-dot');
   const statPanes = document.getElementById('stat-panes');
+  const statQueued = document.getElementById('stat-queued');
   const statDocked = document.getElementById('stat-docked');
   const statRate = document.getElementById('stat-rate');
   const statConn = document.getElementById('stat-conn');
+  const queuePanelEl = document.getElementById('pending-queue-panel');
+  const queueCountEl = document.getElementById('queue-panel-count');
+  const queueListEl = document.getElementById('pending-queue-list');
+  const topDrainBtn = document.getElementById('btn-top-drain');
 
   const MAX_DOM_LINES = 500;
   const MAX_KERNEL_LOGS = 42;
   const panes = new Map();
   let bridgeNodes = [];
+  let pendingQueue = [];
+  let queuedTotal = 0;
   let prevNodeStates = new Map();
   let lockedNodeId = null;
   let hoveredNodeId = null;
@@ -1232,6 +1323,12 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
         ctx.stroke();
       }
 
+      const nMaxSlots = typeof node.max_slots === 'number' && node.max_slots >= 1 ? node.max_slots : 1;
+      const nUsedSlots = typeof node.used_slots === 'number' && node.used_slots >= 0 ? node.used_slots : (node.active_lease_owner ? 1 : 0);
+      const nHeldTags = Array.isArray(node.held_exclusive_tags) ? node.held_exclusive_tags : [];
+      const slotHud = (nMaxSlots > 1 || nUsedSlots > 0)
+        ? (' [' + nUsedSlots + '/' + nMaxSlots + (nHeldTags.length ? ' 🔒' + nHeldTags.join(',') : '') + ']')
+        : '';
       ctx.font = (isFocused ? '700 ' : '600 ') + '10.5px "JetBrains Mono", monospace';
       ctx.textAlign = nx >= cx ? 'left' : 'right';
       const labelX = nx >= cx ? nx + 11 : nx - 11;
@@ -1239,7 +1336,7 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
       ctx.fillText(node.node_id, labelX, ny - 2);
       ctx.font = '9.5px "JetBrains Mono", monospace';
       ctx.fillStyle = lineColor;
-      ctx.fillText(String(node.live_state || 'offline').toUpperCase(), labelX, ny + 10);
+      ctx.fillText(String(node.live_state || 'offline').toUpperCase() + slotHud, labelX, ny + 10);
       ctx.restore();
     }
 
@@ -1396,7 +1493,7 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     return out;
   }
 
-  async function postAction(action, paneId) {
+  async function postAction(action, paneId, extra = {}) {
     try {
       await fetch('/matrix/action', {
         method: 'POST',
@@ -1404,9 +1501,74 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
           'Content-Type': 'application/json',
           ...(authToken ? { Authorization: 'Bearer ' + authToken } : {}),
         },
-        body: JSON.stringify({ action, paneId }),
+        body: JSON.stringify({ action, paneId, ...extra }),
       });
     } catch {}
+  }
+
+  function formatQueueWaitReason(reason) {
+    if (!reason) return 'QUEUED';
+    if (reason === 'slot_capacity_exceeded') return 'SLOTS FULL';
+    if (String(reason).startsWith('exclusive_tag_conflict')) {
+      const tagPart = String(reason).split(':')[1];
+      return tagPart ? ('TAG LOCK:' + tagPart.toUpperCase()) : 'TAG LOCK';
+    }
+    if (reason === 'all_candidates_busy') return 'ALL BUSY';
+    if (reason === 'active_lease') return 'LEASE HELD';
+    return String(reason).toUpperCase().slice(0, 22);
+  }
+
+  function renderPendingQueue(emitLog = false) {
+    const count = Math.max(pendingQueue.length, Number(queuedTotal) || 0);
+    if (statQueued) {
+      statQueued.textContent = String(count);
+      statQueued.style.color = count > 0 ? 'var(--warn)' : '';
+    }
+    if (topDrainBtn) {
+      topDrainBtn.style.display = count > 0 ? 'inline-block' : 'none';
+    }
+    if (!queuePanelEl || !queueListEl || !queueCountEl) return;
+    queueCountEl.textContent = String(count);
+    queuePanelEl.classList.toggle('hidden', count === 0);
+    queueListEl.innerHTML = '';
+
+    pendingQueue.forEach((item, idx) => {
+      const card = document.createElement('div');
+      card.className = 'queue-item';
+      const top = document.createElement('div');
+      top.className = 'queue-item-top';
+      const left = document.createElement('span');
+      const pos = typeof item.position === 'number' ? item.position : (idx + 1);
+      const tagsTxt = Array.isArray(item.exclusive_tags) && item.exclusive_tags.length
+        ? (' · 🔒' + item.exclusive_tags.join(','))
+        : '';
+      left.textContent =
+        '#' + pos + ' ' + (item.target_host || 'auto').toUpperCase() +
+        ' · ' + (item.slots || 1) + 'S' + tagsTxt +
+        ' · ' + formatQueueWaitReason(item.wait_reason);
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'queue-cancel-btn';
+      cancelBtn.textContent = '✕';
+      cancelBtn.title = '取消排队任务 ' + item.queue_id;
+      cancelBtn.onclick = () => {
+        pushKernelLog('QUEUE', 'CANCEL ' + item.queue_id, 'warn');
+        postAction('cancel_queued', undefined, { queueId: item.queue_id });
+      };
+      top.append(left, cancelBtn);
+
+      const cmd = document.createElement('div');
+      cmd.className = 'queue-item-cmd';
+      cmd.textContent = item.summary || item.kind || item.queue_id;
+      cmd.title = item.summary || '';
+      card.append(top, cmd);
+      queueListEl.appendChild(card);
+    });
+
+    if (emitLog && count > 0) {
+      pushKernelLog('QUEUE', count + ' PENDING WORKLOAD(S) WAITING FOR SLOTS', 'warn');
+    }
   }
 
   function renderBridgeStandby(emitDiffLog = false) {
@@ -1414,6 +1576,8 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     let onlineCount = 0;
     let lanCount = 0;
     let wolCount = 0;
+    let totalOnlineMaxSlots = 0;
+    let totalUsedSlots = 0;
 
     for (const n of bridgeNodes) {
       const st = n.live_state || 'offline';
@@ -1423,7 +1587,18 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
       }
       prevNodeStates.set(n.node_id, st);
 
-      if (st === 'ready_lan' || st === 'ready_tailscale' || st === 'leased' || n.is_local) onlineCount++;
+      const isOnline = st === 'ready_lan' || st === 'ready_tailscale' || st === 'leased' || n.is_local;
+      const maxSlots = typeof n.max_slots === 'number' && n.max_slots >= 1 ? n.max_slots : 1;
+      const usedSlots = typeof n.used_slots === 'number' && n.used_slots >= 0
+        ? n.used_slots
+        : (n.active_lease_owner ? 1 : 0);
+      const heldTags = Array.isArray(n.held_exclusive_tags) ? n.held_exclusive_tags : [];
+
+      if (isOnline) {
+        onlineCount++;
+        totalOnlineMaxSlots += maxSlots;
+      }
+      totalUsedSlots += usedSlots;
       if (st === 'ready_lan' || n.is_local) lanCount++;
       if (st === 'sleeping_wakeable') wolCount++;
 
@@ -1470,18 +1645,27 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
       const idSpan = document.createElement('span');
       idSpan.className = 'id-code';
       const siteStr = n.site ? String(n.site).toUpperCase() : 'POOL';
-      idSpan.textContent = n.node_id + ' · ' + siteStr;
+      const tagLockStr = heldTags.length ? (' · 🔒' + heldTags.join(',')) : '';
+      idSpan.textContent = n.node_id + ' · ' + siteStr + tagLockStr;
+
+      const isFullyOccupied = st === 'leased' || Boolean(n.exclusive_node_held) || usedSlots >= maxSlots;
       const tagSpan = document.createElement('span');
-      tagSpan.className = 'node-tag' + (n.active_lease_owner ? ' leased' : '');
-      tagSpan.textContent = n.active_lease_owner
-        ? 'LEASED'
-        : st === 'ready_lan'
+      tagSpan.className = 'node-tag' + (isFullyOccupied ? ' leased' : usedSlots > 0 ? ' partial' : '');
+      if (isFullyOccupied && isOnline) {
+        tagSpan.textContent = 'LEASED ' + usedSlots + '/' + maxSlots;
+      } else if (usedSlots > 0) {
+        tagSpan.textContent = usedSlots + '/' + maxSlots + ' BUSY';
+      } else if (isOnline && maxSlots > 1) {
+        tagSpan.textContent = (st === 'ready_tailscale' ? 'TAIL ' : 'LAN ') + '0/' + maxSlots;
+      } else {
+        tagSpan.textContent = st === 'ready_lan'
           ? 'LAN'
           : st === 'ready_tailscale'
             ? 'TAILNET'
             : st === 'sleeping_wakeable'
               ? 'WOL'
               : 'OFF';
+      }
       meta.append(idSpan, tagSpan);
 
       row.append(top, meta);
@@ -1489,11 +1673,12 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     }
 
     hudNodeCountEl.textContent = onlineCount + '/' + bridgeNodes.length + ' READY';
+    const qCount = Math.max(pendingQueue.length, Number(queuedTotal) || 0);
     deckCountsEl.innerHTML =
       '<span>NODES <b>' + bridgeNodes.length + '</b></span>' +
-      '<span>LAN <b>' + lanCount + '</b></span>' +
       '<span>ONLINE <b>' + onlineCount + '</b></span>' +
-      '<span>WOL <b>' + wolCount + '</b></span>';
+      '<span>SLOTS <b>' + totalUsedSlots + '/' + totalOnlineMaxSlots + '</b></span>' +
+      (qCount > 0 ? ('<span>QUEUED <b style="color:var(--warn)">' + qCount + '</b></span>') : ('<span>WOL <b>' + wolCount + '</b></span>'));
     if (!radarRaf) drawRadarFrame(performance.now());
   }
 
@@ -1827,9 +2012,16 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     pushKernelLog('SWARM', 'TRIGGERED 5-NODE DEMO CHOREOGRAPHY');
     postAction('demo_swarm');
   };
+  const triggerQueueDrain = () => {
+    pushKernelLog('QUEUE', 'MANUAL DRAIN REQUESTED');
+    postAction('drain_queue');
+  };
   document.getElementById('btn-demo').onclick = triggerDemo;
   document.getElementById('btn-deck-demo').onclick = triggerDemo;
   document.getElementById('btn-clear').onclick = () => postAction('clear_finished');
+  const queueDrainBtn = document.getElementById('btn-queue-drain');
+  if (queueDrainBtn) queueDrainBtn.onclick = triggerQueueDrain;
+  if (topDrainBtn) topDrainBtn.onclick = triggerQueueDrain;
 
   const radarBtn = document.getElementById('btn-radar');
   function toggleRadarPause() {
@@ -1959,6 +2151,9 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
           }
           for (const p of msg.panes || []) upsertPane(p, true);
           bridgeNodes = msg.bridgeNodes || [];
+          pendingQueue = msg.pendingQueue || [];
+          queuedTotal = typeof msg.queuedTotal === 'number' ? msg.queuedTotal : pendingQueue.length;
+          renderPendingQueue(false);
           renderBridgeStandby(false);
           pushKernelLog('MESH', 'SYNCED ' + bridgeNodes.length + ' FLEET NODES');
           relayout();
@@ -1985,6 +2180,11 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
         } else if (msg.type === 'bridge_nodes') {
           bridgeNodes = msg.bridgeNodes || [];
           renderBridgeStandby(true);
+        } else if (msg.type === 'pending_queue') {
+          pendingQueue = msg.pendingQueue || [];
+          queuedTotal = typeof msg.queuedTotal === 'number' ? msg.queuedTotal : pendingQueue.length;
+          renderPendingQueue(true);
+          renderBridgeStandby(false);
         }
       } catch {}
     };

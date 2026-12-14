@@ -288,3 +288,194 @@ test('serializes bridge state mutations under lock and deduplicates two-phase te
   unregisterInflightRemoteJob('job-2', root);
   assert.equal(readInflightRemoteJobs(root).length, 9);
 });
+
+test('projects multi-slot partial vs full occupancy, held exclusive_tags, lease deduplication, and active pending_queue items without creating sqlite on read-only snapshots', async (t) => {
+  const { enqueuePendingJob, pendingQueueDbPath, closePendingQueueConnections } = await import('../src/pending-queue.ts');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-bridge-multislot-'));
+  const stateDir = path.join(root, 'daemon-state');
+  const fleetState = path.join(root, 'fleet-state');
+  const bin = path.join(root, 'bin');
+  const fleetDir = path.join(root, 'instance', 'fleet');
+  const routes = path.join(root, 'routes.json');
+  const pointer = path.join(root, 'pointer.json');
+  const config = path.join(root, 'config.json');
+  const leasesFile = path.join(root, 'leases.json');
+
+  for (const d of [stateDir, fleetState, bin, fleetDir]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(pointer, JSON.stringify({ path: path.dirname(fleetDir) }), { mode: 0o600 });
+  fs.writeFileSync(
+    path.join(fleetDir, 'nodes.json'),
+    JSON.stringify({
+      nodes: {
+        'node-alpha': {
+          approved: true,
+          local: true,
+          display_name: 'Node Alpha',
+          labels: ['macos', 'tart', 'docker'],
+          scheduling: {
+            site: 'lab',
+            network_tier: 'lan',
+            priority: 920,
+            max_slots: 2,
+            exclusive_tags: ['tart'],
+          },
+        },
+      },
+    }),
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(routes, JSON.stringify({ routes: { 'node-alpha': { local: true } } }), { mode: 0o600 });
+  fs.writeFileSync(config, JSON.stringify({ remote_hosts: {} }), { mode: 0o600 });
+  fs.writeFileSync(leasesFile, JSON.stringify([]), { mode: 0o600 });
+
+  fs.writeFileSync(
+    path.join(bin, 'tailscale'),
+    ['#!/bin/sh', 'printf \'%s\\n\' \'{"Peer":{}}\''].join('\n'),
+    { mode: 0o700 },
+  );
+  fs.writeFileSync(
+    path.join(bin, 'opl-fleet'),
+    [
+      '#!/usr/bin/env python3',
+      'import json, sys',
+      'args = sys.argv[1:]',
+      'if "lease" in args and "show" in args:',
+      `    leases = json.load(open(${JSON.stringify(leasesFile)}))`,
+      '    print(json.dumps({"leases": leases}))',
+      'else:',
+      '    print("{}")',
+    ].join('\n'),
+    { mode: 0o700 },
+  );
+
+  const envVars: Record<string, string | undefined> = {
+    PATH: bin + path.delimiter + process.env.PATH,
+    OPL_BRIDGE_STATE_DIR: stateDir,
+    OPL_FLEET_STATE_ROOT: fleetState,
+    OPL_USER_HOME: root,
+    OPL_FLOW_INSTANCE_POINTER: pointer,
+    OPL_FLEET_INSTANCE_POINTER: pointer,
+    OPL_FLEET_ROUTES_PATH: routes,
+    OPL_COMPANION_CONFIG_PATH: config,
+  };
+  const saved = Object.keys(envVars).map((k) => [k, process.env[k]] as const);
+  for (const [k, v] of Object.entries(envVars)) process.env[k] = v;
+  t.after(() => {
+    closePendingQueueConnections();
+    for (const [k, v] of saved) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  // Read-only snapshot before any queue activity must NOT create pending-queue.sqlite
+  const initialSnap = readFleetHostBridgeSnapshot(stateDir);
+  assert.equal(initialSnap.remote_queued_jobs, 0);
+  assert.deepEqual(initialSnap.queued_jobs, []);
+  assert.equal(fs.existsSync(pendingQueueDbPath(stateDir)), false);
+
+  // 1. Idle 2-slot node reports 0/2 used, 2 available, ready_lan
+  let probed = await probeFleetNodesForBridge(stateDir);
+  assert.equal(probed[0]?.live_state, 'ready_lan');
+  assert.equal(probed[0]?.max_slots, 2);
+  assert.equal(probed[0]?.used_slots, 0);
+  assert.equal(probed[0]?.available_slots, 2);
+  assert.deepEqual(probed[0]?.exclusive_tags, ['tart']);
+
+  // 2. One shared 1-slot lease holding mutex tag 'tart' keeps node ready_lan (1/2 available)
+  fs.writeFileSync(
+    leasesFile,
+    JSON.stringify([
+      {
+        node_id: 'node-alpha',
+        lease_id: 'lease-slot-1',
+        owner_task: 'rc-job-tart-1',
+        state: 'active',
+        slots: 1,
+        exclusive_node: false,
+        exclusive_tags: ['tart'],
+      },
+    ]),
+  );
+  registerInflightRemoteJob(
+    {
+      job_id: 'tart-1',
+      run_id: 'rc-job-tart-1',
+      kind: 'job',
+      host_id: 'node-alpha',
+      started_at: new Date().toISOString(),
+      summary: 'tart run macos-ci',
+      slots: 1,
+      exclusive_node: false,
+      exclusive_tags: ['tart'],
+      lease_id: 'lease-slot-1',
+    },
+    stateDir,
+  );
+  probed = await probeFleetNodesForBridge(stateDir);
+  assert.equal(probed[0]?.live_state, 'ready_lan');
+  assert.equal(probed[0]?.used_slots, 1, 'overlapping lease_id and inflight job must be deduplicated');
+  assert.equal(probed[0]?.available_slots, 1);
+  assert.deepEqual(probed[0]?.held_exclusive_tags, ['tart']);
+  assert.equal(probed[0]?.active_lease_count, 1);
+
+  // 3. Starting a 2nd 1-slot job immediately projects 2/2 full -> live_state='leased' even before next probe
+  registerInflightRemoteJob(
+    {
+      job_id: 'build-2',
+      run_id: 'rc-job-build-2',
+      kind: 'job',
+      host_id: 'node-alpha',
+      started_at: new Date().toISOString(),
+      summary: 'swift test',
+      slots: 1,
+      exclusive_node: false,
+      exclusive_tags: [],
+      lease_id: 'lease-slot-2',
+    },
+    stateDir,
+  );
+  let snap = readFleetHostBridgeSnapshot(stateDir);
+  assert.equal(snap.nodes[0]?.live_state, 'leased');
+  assert.equal(snap.nodes[0]?.used_slots, 2);
+  assert.equal(snap.nodes[0]?.available_slots, 0);
+  assert.equal(snap.nodes[0]?.active_lease_count, 2);
+  assert.match(snap.nodes[0]?.active_lease_owner || '', /\(\+1\)$/);
+
+  // 4. Unregistering tart-1 immediately drops back to 1/2 ready_lan and clears 'tart' mutex tag
+  unregisterInflightRemoteJob('tart-1', stateDir);
+  snap = readFleetHostBridgeSnapshot(stateDir);
+  assert.equal(snap.nodes[0]?.live_state, 'ready_lan');
+  assert.equal(snap.nodes[0]?.used_slots, 1);
+  assert.equal(snap.nodes[0]?.available_slots, 1);
+  assert.deepEqual(snap.nodes[0]?.held_exclusive_tags, []);
+
+  // 5. Enqueued job projects cleanly into queued_jobs brief
+  const enq = enqueuePendingJob(
+    {
+      kind: 'remote_job_start',
+      targetHost: 'node-alpha',
+      priority: 450,
+      slots: 2,
+      exclusiveNode: false,
+      exclusiveTags: ['tart'],
+      requires: ['tart'],
+      prefer: [],
+      payload: { host: 'node-alpha', command: 'tart clone vm-base vm-test' },
+      waitReason: 'slot_capacity_exceeded',
+      summary: 'tart clone vm-base vm-test',
+      originCarrier: 'gemini',
+      originContext: 'ci',
+    },
+    stateDir,
+  );
+  snap = readFleetHostBridgeSnapshot(stateDir);
+  assert.equal(snap.remote_queued_jobs, 1);
+  assert.equal(snap.queued_jobs?.length, 1);
+  assert.equal(snap.queued_jobs?.[0]?.queue_id, enq.entry.queue_id);
+  assert.equal(snap.queued_jobs?.[0]?.slots, 2);
+  assert.deepEqual(snap.queued_jobs?.[0]?.exclusive_tags, ['tart']);
+  assert.equal(snap.queued_jobs?.[0]?.wait_reason, 'slot_capacity_exceeded');
+  assert.equal(snap.queued_jobs?.[0]?.position, 1);
+});

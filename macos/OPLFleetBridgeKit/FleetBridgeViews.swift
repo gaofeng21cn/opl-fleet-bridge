@@ -420,6 +420,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         let isDark = colorScheme == .dark
         let tint = tab.accentTint(for: colorScheme)
         let activeTasks = state.hostPayload?.totalActiveTasks ?? 0
+        let queuedTasks = state.hostPayload?.effectiveQueuedJobsCount ?? 0
         let serviceAlerts = state.servicePlugins.filter { $0.enabled && $0.state.isAttention }.count
 
         return Button {
@@ -434,8 +435,11 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                     .foregroundStyle(selected ? .primary : .secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
-                if tab == .fleet && activeTasks > 0 {
-                    Text("\(activeTasks)")
+                if tab == .fleet && (activeTasks > 0 || queuedTasks > 0) {
+                    let badgeText = activeTasks > 0 && queuedTasks > 0
+                        ? "\(activeTasks)+\(queuedTasks)"
+                        : (activeTasks > 0 ? "\(activeTasks)" : "⏳\(queuedTasks)")
+                    Text(badgeText)
                         .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
                         .foregroundStyle(selected ? .white : .orange)
                         .padding(.horizontal, 5)
@@ -444,7 +448,11 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                             selected ? Color.orange : Color.orange.opacity(isDark ? 0.22 : 0.16),
                             in: Capsule()
                         )
-                        .accessibilityLabel("\(activeTasks) 个运行中任务")
+                        .accessibilityLabel(
+                            queuedTasks > 0
+                                ? "\(activeTasks) 个运行中任务，\(queuedTasks) 个排队任务"
+                                : "\(activeTasks) 个运行中任务"
+                        )
                 } else if tab == .services && serviceAlerts > 0 {
                     Text("\(serviceAlerts)")
                         .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
@@ -724,10 +732,22 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
             }
 
             if let host = state.hostPayload, host.daemonAlive {
+                let queuedTasks = host.effectiveQueuedJobsCount
                 if host.totalActiveTasks > 0 {
                     hudPill(
                         icon: "play.fill",
-                        text: "\(host.totalActiveTasks) 运行中",
+                        text: queuedTasks > 0 ? "\(host.totalActiveTasks) 运行 · \(queuedTasks) 排队" : "\(host.totalActiveTasks) 运行中",
+                        tint: .orange,
+                        action: {
+                            if state.availableTabs.contains(.fleet) {
+                                withAnimation(.snappy(duration: 0.16)) { selectedTab = .fleet }
+                            }
+                        }
+                    )
+                } else if queuedTasks > 0 {
+                    hudPill(
+                        icon: "hourglass",
+                        text: "\(queuedTasks) 排队中",
                         tint: .orange,
                         action: {
                             if state.availableTabs.contains(.fleet) {
@@ -3576,6 +3596,7 @@ public struct FleetDispatchTabView: View {
         let totalCount = host.nodes.count
         let wakeCount = host.sortedInactiveNodes.filter { $0.liveState == .sleepingWakeable || $0.wakeCapable }.count
         let activeTasks = host.totalActiveTasks
+        let queuedTasks = host.effectiveQueuedJobsCount
         let isDark = colorScheme == .dark
 
         return HStack(spacing: 8) {
@@ -3614,16 +3635,16 @@ public struct FleetDispatchTabView: View {
                 }
             } label: {
                 kpiTile(
-                    icon: activeTasks > 0 ? "play.circle.fill" : "sparkles",
-                    title: "活跃任务",
-                    value: "\(activeTasks)",
+                    icon: activeTasks > 0 ? "play.circle.fill" : (queuedTasks > 0 ? "hourglass.circle.fill" : "sparkles"),
+                    title: activeTasks == 0 && queuedTasks > 0 ? "等待队列" : "活跃任务",
+                    value: activeTasks == 0 && queuedTasks > 0 ? "\(queuedTasks)" : "\(activeTasks)",
                     unit: host.activeBreakdownLabel,
-                    tint: activeTasks > 0 ? (isDark ? .cyan : .blue) : .secondary,
-                    highlighted: activeTasks > 0
+                    tint: activeTasks > 0 ? (isDark ? .cyan : .blue) : (queuedTasks > 0 ? .orange : .secondary),
+                    highlighted: activeTasks > 0 || queuedTasks > 0
                 )
             }
             .buttonStyle(.plain)
-            .help("包含远端算力任务（Remote Compute）与本机后台编码代理（Agent Runner）")
+            .help("包含远端算力任务（Remote Compute）、等待队列（pending_queue）与本机后台编码代理（Agent Runner）")
         }
     }
 
@@ -3808,6 +3829,8 @@ public struct FleetDispatchTabView: View {
     private func nodeRowContent(_ node: FleetBridgeNodeItem, tint: Color, isPureOffline: Bool) -> some View {
         let isDark = colorScheme == .dark
         let pendingPower = ui.pendingPowerTransition[node.nodeId]
+        let slotStatus = host?.slotStatus(for: node.nodeId)
+        let hasRunningSlots = (slotStatus?.isBusy == true) || node.liveState == .leased || !(node.activeLeaseOwner ?? "").isEmpty
         return HStack(spacing: 8.5) {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(tint.opacity(node.isLocal ? (isDark ? 0.24 : 0.14) : (isDark ? 0.16 : 0.11)))
@@ -3858,7 +3881,23 @@ public struct FleetDispatchTabView: View {
                 }
 
                 HStack(spacing: 4) {
-                    if let owner = node.activeLeaseOwner, !owner.isEmpty {
+                    if let slotStatus, slotStatus.shouldDisplayBadge, node.liveState.isOnline || slotStatus.isBusy {
+                        let slotTint: Color = slotStatus.isFull
+                            ? .orange
+                            : (slotStatus.usedSlots > 0 ? .indigo : .teal)
+                        let ownerTip = (node.activeLeaseOwner?.isEmpty == false) ? "（占用任务：\(node.activeLeaseOwner!)）" : ""
+                        let tagTip = slotStatus.configuredExclusiveTags.isEmpty
+                            ? ""
+                            : " · 互斥标签：\(slotStatus.configuredExclusiveTags.joined(separator: ", "))"
+                        Text(slotStatus.compactBadgeLabel)
+                            .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(slotTint)
+                            .padding(.horizontal, 5.5)
+                            .frame(height: 17)
+                            .background(slotTint.opacity(isDark ? 0.18 : 0.10), in: Capsule())
+                            .fixedSize()
+                            .help("并发槽位：已用 \(slotStatus.usedSlots) / 共 \(max(1, slotStatus.maxSlots))\(ownerTip)\(tagTip)")
+                    } else if let owner = node.activeLeaseOwner, !owner.isEmpty {
                         Text("占用 · \(owner)")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(.indigo)
@@ -3906,7 +3945,7 @@ public struct FleetDispatchTabView: View {
                         if hovering { ui.hoveredActionHint[node.nodeId] = "点击远程唤醒：通过局域网唤醒包启动这台主机" }
                         else { ui.hoveredActionHint.removeValue(forKey: node.nodeId) }
                     }
-                } else if node.liveState.isOnline && node.liveState != .leased && node.sleepCapable {
+                } else if node.liveState.isOnline && !hasRunningSlots && node.sleepCapable {
                     if pendingPower == "sleeping" {
                         Text("休眠中…")
                             .font(.system(size: 10, weight: .medium))
@@ -3939,7 +3978,7 @@ public struct FleetDispatchTabView: View {
                 }
             }
             Menu {
-                if !node.isLocal && node.liveState.isOnline && node.liveState != .leased && node.sleepCapable {
+                if !node.isLocal && node.liveState.isOnline && !hasRunningSlots && node.sleepCapable {
                     Button {
                         triggerNodePowerTransition(node.nodeId, state: "sleeping", action: "sleep_node")
                     } label: {
@@ -4317,15 +4356,26 @@ public struct FleetDispatchTabView: View {
         let runningItems = ordered.filter { $0.status.isRunning }
         let finishedPrimary = ordered.filter { !$0.status.isRunning && !$0.isRoutineConnectivityProbe }
         let probeItems = ordered.filter(\.isRoutineConnectivityProbe)
-        let summaryText = !runningItems.isEmpty
-            ? "\(runningItems.count) 个正在运行"
-            : (finishedPrimary.isEmpty ? "无近期任务" : "近期 \(finishedPrimary.count) 条")
+        let queuedItems = host.queuedJobs
+        let queuedCount = host.effectiveQueuedJobsCount
+        let summaryText: String = {
+            if !runningItems.isEmpty && queuedCount > 0 {
+                return "\(runningItems.count) 运行 · \(queuedCount) 排队"
+            }
+            if !runningItems.isEmpty {
+                return "\(runningItems.count) 个正在运行"
+            }
+            if queuedCount > 0 {
+                return "\(queuedCount) 个排队等待"
+            }
+            return finishedPrimary.isEmpty ? "无近期任务" : "近期 \(finishedPrimary.count) 条"
+        }()
 
         return OPLMenuBarCollapsibleSection(
             title: "任务投递动态",
             systemImage: "paperplane.fill",
             summary: summaryText,
-            statusColor: !runningItems.isEmpty ? .orange : nil,
+            statusColor: (!runningItems.isEmpty || queuedCount > 0) ? .orange : nil,
             iconTint: .blue,
             cardStyle: true,
             attentionOnlyDot: true,
@@ -4347,11 +4397,15 @@ public struct FleetDispatchTabView: View {
             }
         ) {
             VStack(alignment: .leading, spacing: 7) {
-                if runningItems.isEmpty && finishedPrimary.isEmpty && probeItems.isEmpty {
+                if runningItems.isEmpty && finishedPrimary.isEmpty && probeItems.isEmpty && queuedCount == 0 {
                     Text("近期暂无算力投递或本地代理任务记录。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
+                    if queuedCount > 0 {
+                        pendingQueueSection(host, items: queuedItems, totalCount: queuedCount)
+                    }
+
                     if !runningItems.isEmpty {
                         VStack(alignment: .leading, spacing: 5) {
                             ForEach(runningItems) { item in
@@ -4361,7 +4415,7 @@ public struct FleetDispatchTabView: View {
                     }
 
                     if !finishedPrimary.isEmpty {
-                        if !runningItems.isEmpty {
+                        if !runningItems.isEmpty || queuedCount > 0 {
                             Text("最近完成记录")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(.tertiary)
@@ -4372,7 +4426,7 @@ public struct FleetDispatchTabView: View {
                                 dispatchAnchorCard(item, nodes: host.nodes)
                             }
                         }
-                    } else if runningItems.isEmpty {
+                    } else if runningItems.isEmpty && queuedCount == 0 {
                         HStack(spacing: 6) {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.caption)
@@ -4410,6 +4464,138 @@ public struct FleetDispatchTabView: View {
                 }
             }
         }
+    }
+
+    private func pendingQueueSection(
+        _ host: FleetHostSlotPayload,
+        items: [FleetQueuedJobItem],
+        totalCount: Int
+    ) -> some View {
+        let isDark = colorScheme == .dark
+        return VStack(alignment: .leading, spacing: 5.5) {
+            HStack(spacing: 6) {
+                Image(systemName: "hourglass")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.orange)
+                Text("等待空闲槽位（\(totalCount)）")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 4)
+                if host.daemonAlive {
+                    Button {
+                        onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "drain_pending_queue"))
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 8.5, weight: .bold))
+                            Text("立即补位")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2.5)
+                        .background(Color.orange.opacity(isDark ? 0.18 : 0.11), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("立即扫描空闲并发槽位并触发一次队列补位投递")
+                }
+            }
+
+            if items.isEmpty {
+                Text("当前有 \(totalCount) 项后台任务在守护进程持久化队列中等待空闲槽位。")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(items.prefix(6).enumerated()), id: \.element.id) { index, item in
+                    queuedJobCard(item, fallbackPosition: index + 1, nodes: host.nodes, isDark: isDark)
+                }
+            }
+        }
+        .padding(8)
+        .background(
+            Color.orange.opacity(isDark ? 0.08 : 0.055),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(Color.orange.opacity(isDark ? 0.24 : 0.18), lineWidth: 0.8)
+        }
+    }
+
+    private func queuedJobCard(
+        _ item: FleetQueuedJobItem,
+        fallbackPosition: Int,
+        nodes: [FleetBridgeNodeItem],
+        isDark: Bool
+    ) -> some View {
+        let pos = item.position ?? fallbackPosition
+        let targetText = item.targetDisplayLabel(using: nodes)
+        let slotText = item.exclusiveNode ? "独占整机" : "\(item.slots) 槽"
+        let tagText = item.exclusiveTags.isEmpty ? nil : "🔒\(item.exclusiveTags.joined(separator: ","))"
+
+        return VStack(alignment: .leading, spacing: 3.5) {
+            HStack(spacing: 4.5) {
+                Text("#\(pos)")
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(.orange)
+                Text(targetText)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(slotText)
+                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1)
+                    .background(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05), in: Capsule())
+                if let tagText {
+                    Text(tagText)
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(isDark ? 0.16 : 0.10), in: Capsule())
+                }
+                Text(item.humanWaitReasonLabel)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    onSendAction(
+                        FleetBridgeActionCommand(
+                            targetSlot: .host,
+                            action: "cancel_queued_job",
+                            arguments: ["queue_id": item.queueId]
+                        )
+                    )
+                } label: {
+                    Text("取消")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1.5)
+                        .background(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("从等待队列中取消此任务（\(item.queueId)）")
+            }
+
+            Text(item.summary)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(item.summary)
+        }
+        .padding(.horizontal, 7.5)
+        .padding(.vertical, 5.5)
+        .background(
+            OPLMenuBarStyle.subRowFillColor(isDark: isDark),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
     }
 
     private func carrierTint(for carrier: String?) -> Color {

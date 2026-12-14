@@ -972,7 +972,24 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             identityWriteInProgress = true
             runHostCommand(node, [
                 companion.appendingPathComponent("bin/bridge-node-identity.ts").path, old, new, name, stateDir,
-            ], isIdentityWrite: true)
+            ], isIdentityWrite: true, refreshAfter: true)
+        case "drain_pending_queue":
+            guard let node = bundledNode else {
+                actionError = "找不到 Node.js，请安装 OPL 受管 Node"
+                return
+            }
+            runHostCommand(node, [
+                companion.appendingPathComponent("bin/bridge-pending-queue.ts").path, "drain", stateDir,
+            ], refreshAfter: true)
+        case "cancel_queued_job":
+            guard let qid = command.arguments["queue_id"], FleetQueuedJobItem.isValidQueueId(qid) else { return }
+            guard let node = bundledNode else {
+                actionError = "找不到 Node.js，请安装 OPL 受管 Node"
+                return
+            }
+            runHostCommand(node, [
+                companion.appendingPathComponent("bin/bridge-pending-queue.ts").path, "cancel", qid, stateDir,
+            ], refreshAfter: true)
         default:
             break
         }
@@ -1212,7 +1229,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         }
     }
 
-    private func runHostCommand(_ executable: URL, _ arguments: [String], isIdentityWrite: Bool = false) {
+    private func runHostCommand(_ executable: URL, _ arguments: [String], isIdentityWrite: Bool = false, refreshAfter: Bool = false) {
         let environment = makeProcess(executable, arguments).environment ?? [:]
         hostWork = Task { [weak self] in
             let result = await Task.detached(priority: .utility) {
@@ -1224,6 +1241,8 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             if result.terminationStatus != 0 {
                 self.actionError = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
                     ?? "舰队操作失败（\(result.terminationStatus)）"
+            } else if refreshAfter {
+                self.reconcile(self.bus.readPreferences())
             }
         }
     }

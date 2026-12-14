@@ -5,6 +5,7 @@ import { getRegisteredBackendIds } from './backends.ts';
 import type { DesktopBridgeManager } from './desktop-daemon-bridge.ts';
 import { annotateToolsList, type JsonRpcResponse } from './desktop-mcp-proxy.ts';
 import type { JobManager } from './job-store.ts';
+import { syncMatrixStateFromBridgeSnapshot } from './fleet-bridge-host.ts';
 import { matrixBus, type MatrixActionType } from './matrix-bus.ts';
 import { renderMatrixAuthHtml, renderMatrixHtml } from './matrix-ui.ts';
 import { resolveMcpApprovalPolicy, type McpToolDefinition } from './mcp-policy.ts';
@@ -616,6 +617,7 @@ export async function startMcpHttpServer({
       }
 
       if (req.method === 'GET' && urlObj.pathname === '/matrix/events') {
+        syncMatrixStateFromBridgeSnapshot();
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           Connection: 'keep-alive',
@@ -633,8 +635,34 @@ export async function startMcpHttpServer({
       if (req.method === 'POST' && urlObj.pathname === '/matrix/action') {
         try {
           const buf = await readRequestBody(req);
-          const body = JSON.parse(buf.toString('utf8')) as { action?: string; paneId?: string };
-          const action = String(body.action || '') as MatrixActionType;
+          const body = JSON.parse(buf.toString('utf8')) as {
+            action?: string;
+            paneId?: string;
+            queueId?: string;
+          };
+          const rawAction = String(body.action || '');
+          if (rawAction === 'drain_queue') {
+            const drained = await executeRemoteComputeTool('remote_queue', { action: 'drain' });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, result: drained }));
+            return;
+          }
+          if (rawAction === 'cancel_queued') {
+            const queueId = typeof body.queueId === 'string' ? body.queueId.trim() : '';
+            if (!/^q_[a-z0-9_-]{4,64}$/i.test(queueId)) {
+              res.writeHead(400, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, error: 'Invalid queueId' }));
+              return;
+            }
+            const cancelled = await executeRemoteComputeTool('remote_queue', {
+              action: 'cancel',
+              queue_id: queueId,
+            });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, result: cancelled }));
+            return;
+          }
+          const action = rawAction as MatrixActionType;
           if (!VALID_MATRIX_ACTIONS.has(action)) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: false, error: 'Unsupported Matrix action' }));
@@ -646,9 +674,14 @@ export async function startMcpHttpServer({
           );
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(applied));
-        } catch {
+        } catch (err) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'Invalid action payload' }));
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : 'Invalid action payload',
+            }),
+          );
         }
         return;
       }

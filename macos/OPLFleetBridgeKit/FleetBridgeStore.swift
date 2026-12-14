@@ -235,27 +235,58 @@ public struct FleetBridgeBus: Sendable {
         let nodes: [String: LocalCachedHardwareBrief]?
     }
 
+    private struct LocalFleetNodeSchedulingEntry: Decodable {
+        let max_slots: Int?
+        let exclusive_tags: [String]?
+    }
+
     private struct LocalFleetNodeRegistryEntry: Decodable {
         let labels: [String]?
+        let max_slots: Int?
+        let exclusive_tags: [String]?
+        let scheduling: LocalFleetNodeSchedulingEntry?
     }
 
     private struct LocalFleetNodesRegistryFile: Decodable {
         let nodes: [String: LocalFleetNodeRegistryEntry]?
     }
 
+    private struct LocalInstancePointerFile: Decodable {
+        let path: String?
+    }
+
     private static func enrichHostPayloadFromLocalCache(_ host: FleetHostSlotPayload) -> FleetHostSlotPayload {
-        guard host.nodes.contains(where: { $0.cpuCores == nil || $0.memoryGb == nil || $0.labels.isEmpty }) else {
+        let needsEnrichment = host.nodes.contains(where: {
+            $0.cpuCores == nil || $0.memoryGb == nil || $0.labels.isEmpty || host.nodeSlotStatuses[$0.nodeId] == nil
+        })
+        guard needsEnrichment else {
             return host
         }
-        let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+        let env = ProcessInfo.processInfo.environment
+        let home = env["HOME"] ?? NSHomeDirectory()
         let hwURL = URL(fileURLWithPath: home, isDirectory: true)
             .appendingPathComponent(".local/state/opl-flow/fleet/assets_hardware_cache.json")
-        let regURL = URL(fileURLWithPath: home, isDirectory: true)
-            .appendingPathComponent("workspace/opl-instance-gaofeng/fleet/nodes.json")
+        let pointerPathRaw = env["OPL_FLEET_INSTANCE_POINTER"]
+            ?? env["OPL_FLOW_INSTANCE_POINTER"]
+            ?? URL(fileURLWithPath: home, isDirectory: true)
+                .appendingPathComponent(".config/opl-flow/instance.json")
+                .path
+        let pointerExpanded = pointerPathRaw.hasPrefix("~/")
+            ? home + "/" + pointerPathRaw.dropFirst(2)
+            : pointerPathRaw
+        let pointerURL = URL(fileURLWithPath: pointerExpanded)
+        let resolvedInstanceDir: String? = (try? Data(contentsOf: pointerURL))
+            .flatMap { try? JSONDecoder().decode(LocalInstancePointerFile.self, from: $0).path }
+            .map { raw in
+                raw.hasPrefix("~/") ? home + "/" + raw.dropFirst(2) : raw
+            }
+        let regURL = resolvedInstanceDir
+            .map { URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent("fleet/nodes.json") }
 
         let hwMap: [String: LocalCachedHardwareBrief] = (try? Data(contentsOf: hwURL))
             .flatMap { try? JSONDecoder().decode(LocalCachedHardwareFile.self, from: $0).nodes } ?? [:]
-        let regMap: [String: LocalFleetNodeRegistryEntry] = (try? Data(contentsOf: regURL))
+        let regMap: [String: LocalFleetNodeRegistryEntry] = regURL
+            .flatMap { try? Data(contentsOf: $0) }
             .flatMap { try? JSONDecoder().decode(LocalFleetNodesRegistryFile.self, from: $0).nodes } ?? [:]
 
         guard !hwMap.isEmpty || !regMap.isEmpty else { return host }
@@ -268,8 +299,23 @@ public struct FleetBridgeBus: Sendable {
                 if item.gpuSummary == nil { item.gpuSummary = hw.gpu_summary }
                 if item.cpuModel == nil { item.cpuModel = hw.cpu_model }
             }
-            if item.labels.isEmpty, let labels = regMap[node.nodeId]?.labels, !labels.isEmpty {
-                item.labels = labels
+            if let reg = regMap[node.nodeId] {
+                if item.labels.isEmpty, let labels = reg.labels, !labels.isEmpty {
+                    item.labels = labels
+                }
+                if copy.nodeSlotStatuses[node.nodeId] == nil {
+                    let regMax = reg.scheduling?.max_slots ?? reg.max_slots ?? 1
+                    let regTags = reg.scheduling?.exclusive_tags ?? reg.exclusive_tags ?? []
+                    let hasOwner = !(node.activeLeaseOwner ?? "").isEmpty || node.liveState == .leased
+                    copy.nodeSlotStatuses[node.nodeId] = FleetNodeSlotStatus(
+                        maxSlots: max(1, regMax),
+                        usedSlots: hasOwner ? 1 : 0,
+                        exclusiveNodeHeld: hasOwner && regMax <= 1,
+                        heldExclusiveTags: [],
+                        configuredExclusiveTags: regTags,
+                        activeLeaseCount: hasOwner ? 1 : 0
+                    )
+                }
             }
             return item
         }
@@ -294,10 +340,35 @@ public struct FleetBridgeBus: Sendable {
         let gpu_summary: String?
         let cpu_model: String?
         let active_lease_owner: String?
+        let max_slots: Int?
+        let used_slots: Int?
+        let available_slots: Int?
+        let exclusive_node_held: Bool?
+        let held_exclusive_tags: [String]?
+        let exclusive_tags: [String]?
+        let active_lease_count: Int?
         let wake_capable: Bool?
         let sleep_capable: Bool?
         let is_local: Bool?
         let priority: Int?
+    }
+
+    private struct LocalHostBridgeQueuedJobFile: Decodable {
+        let queue_id: String
+        let kind: String?
+        let target_host: String?
+        let priority: Int?
+        let slots: Int?
+        let exclusive_node: Bool?
+        let exclusive_tags: [String]?
+        let state: String?
+        let wait_reason: String?
+        let summary: String?
+        let origin_carrier: String?
+        let origin_context: String?
+        let position: Int?
+        let created_at: String?
+        let expires_at: String?
     }
 
     private struct LocalHostBridgeDispatchFile: Decodable {
@@ -327,6 +398,8 @@ public struct FleetBridgeBus: Sendable {
 
     private struct LocalHostBridgeDTOFile: Decodable {
         let remote_running_jobs: Int?
+        let remote_queued_jobs: Int?
+        let queued_jobs: [LocalHostBridgeQueuedJobFile]?
         let nodes: [LocalHostBridgeNodeFile]?
         let recent_dispatches: [LocalHostBridgeDispatchFile]?
         let flow_attention: LocalHostFlowAttentionFile?
@@ -366,8 +439,22 @@ public struct FleetBridgeBus: Sendable {
             let dto = (try? Data(contentsOf: dtoURL))
                 .flatMap { try? JSONDecoder().decode(LocalHostBridgeDTOFile.self, from: $0) }
 
+            var slotStatuses: [String: FleetNodeSlotStatus] = [:]
             let nodes: [FleetBridgeNodeItem] = (dto?.nodes ?? []).map { item in
-                FleetBridgeNodeItem(
+                if item.max_slots != nil || item.used_slots != nil || !(item.held_exclusive_tags ?? []).isEmpty || !(item.exclusive_tags ?? []).isEmpty {
+                    let maxS = max(1, item.max_slots ?? 1)
+                    let usedS = max(0, item.used_slots ?? (item.active_lease_owner != nil ? 1 : 0))
+                    slotStatuses[item.node_id] = FleetNodeSlotStatus(
+                        maxSlots: maxS,
+                        usedSlots: usedS,
+                        availableSlots: item.available_slots,
+                        exclusiveNodeHeld: item.exclusive_node_held ?? false,
+                        heldExclusiveTags: item.held_exclusive_tags ?? [],
+                        configuredExclusiveTags: item.exclusive_tags ?? [],
+                        activeLeaseCount: item.active_lease_count ?? (usedS > 0 ? 1 : 0)
+                    )
+                }
+                return FleetBridgeNodeItem(
                     nodeId: item.node_id,
                     displayName: item.display_name,
                     site: item.site,
@@ -384,6 +471,26 @@ public struct FleetBridgeBus: Sendable {
                     sleepCapable: item.sleep_capable ?? false,
                     isLocal: item.is_local ?? false,
                     priority: item.priority ?? 500
+                )
+            }
+
+            let queuedItems: [FleetQueuedJobItem] = (dto?.queued_jobs ?? []).map { q in
+                FleetQueuedJobItem(
+                    queueId: q.queue_id,
+                    kind: q.kind ?? "remote_job_start",
+                    targetHost: q.target_host ?? "auto",
+                    priority: q.priority ?? 300,
+                    slots: q.slots ?? 1,
+                    exclusiveNode: q.exclusive_node ?? false,
+                    exclusiveTags: q.exclusive_tags ?? [],
+                    state: q.state ?? "queued",
+                    waitReason: q.wait_reason,
+                    summary: q.summary ?? q.queue_id,
+                    originCarrier: q.origin_carrier,
+                    originContext: q.origin_context,
+                    position: q.position,
+                    createdAt: q.created_at ?? "",
+                    expiresAt: q.expires_at ?? ""
                 )
             }
 
@@ -415,7 +522,10 @@ public struct FleetBridgeBus: Sendable {
                 fdaGranted: stateDir != nil || FleetBridgeRuntime.hasFullDiskAccess(),
                 localRunningJobs: 0,
                 remoteRunningJobs: dto?.remote_running_jobs ?? 0,
+                remoteQueuedJobs: max(dto?.remote_queued_jobs ?? 0, queuedItems.count),
                 nodes: nodes,
+                nodeSlotStatuses: slotStatuses,
+                queuedJobs: queuedItems,
                 recentDispatches: dispatches,
                 flowNeedsActionCount: dto?.flow_attention?.needs_action_count ?? 0,
                 flowBlockedCount: dto?.flow_attention?.blocked_count ?? 0,
@@ -757,6 +867,7 @@ public enum FleetBridgeElection {
 
         let tpsText = compactThroughputText(agent?.tokensPerSecond)
         let activeTasks = host?.totalActiveTasks ?? 0
+        let queuedTasks = host?.effectiveQueuedJobsCount ?? 0
 
         let fuelBadge: String? = {
             if let primaryProvider = agent?.providers.first {
@@ -779,10 +890,17 @@ public enum FleetBridgeElection {
             case .bridge, .agent:
                 return tpsText
             case .host:
+                var hostParts: [String] = []
                 if let host, !host.nodes.isEmpty {
-                    return activeTasks > 0 ? "\(host.onlineNodeCount)/\(host.nodes.count) · ↻\(activeTasks)" : "\(host.onlineNodeCount)/\(host.nodes.count)"
+                    hostParts.append("\(host.onlineNodeCount)/\(host.nodes.count)")
                 }
-                return activeTasks > 0 ? "↻\(activeTasks)" : ""
+                if activeTasks > 0 {
+                    hostParts.append("↻\(activeTasks)")
+                }
+                if queuedTasks > 0 {
+                    hostParts.append("⏳\(queuedTasks)")
+                }
+                return hostParts.joined(separator: " · ")
             case .link:
                 if let link, link.oplAppRunningCount > 0 {
                     return "↻\(link.oplAppRunningCount)"
@@ -795,8 +913,14 @@ public enum FleetBridgeElection {
 
         switch stripMode {
         case .throughput:
+            if activeTasks > 0 && queuedTasks > 0 {
+                return "\(tpsText) · ↻\(activeTasks) ⏳\(queuedTasks)"
+            }
             if activeTasks > 0 {
                 return "\(tpsText) · ↻\(activeTasks)"
+            }
+            if queuedTasks > 0 {
+                return "\(tpsText) · ⏳\(queuedTasks)"
             }
             return tpsText
         case .throughputAndFleet:
@@ -806,6 +930,9 @@ public enum FleetBridgeElection {
             }
             if activeTasks > 0 {
                 parts.append("↻\(activeTasks)")
+            }
+            if queuedTasks > 0 {
+                parts.append("⏳\(queuedTasks)")
             }
             return parts.joined(separator: " · ")
         case .fuelAndThroughput:
@@ -820,6 +947,9 @@ public enum FleetBridgeElection {
             }
             if activeTasks > 0 {
                 parts.append("↻\(activeTasks)")
+            }
+            if queuedTasks > 0 {
+                parts.append("⏳\(queuedTasks)")
             }
             return parts.joined(separator: " · ")
         case .iconOnly:

@@ -58,6 +58,8 @@ export type MatrixEventEnvelope =
       ts: string;
       panes: MatrixPaneSnapshot[];
       bridgeNodes: MatrixBridgeNodeBrief[];
+      pendingQueue: MatrixPendingQueueBrief[];
+      queuedTotal: number;
     }
   | {
       schema: 'opl_fleet_matrix_event.v1';
@@ -85,6 +87,13 @@ export type MatrixEventEnvelope =
       type: 'bridge_nodes';
       ts: string;
       bridgeNodes: MatrixBridgeNodeBrief[];
+    }
+  | {
+      schema: 'opl_fleet_matrix_event.v1';
+      type: 'pending_queue';
+      ts: string;
+      pendingQueue: MatrixPendingQueueBrief[];
+      queuedTotal: number;
     };
 
 export interface MatrixBridgeNodeBrief {
@@ -95,6 +104,32 @@ export interface MatrixBridgeNodeBrief {
   network_tier?: string | null;
   hardware_summary?: string | null;
   active_lease_owner?: string | null;
+  is_local?: boolean;
+  max_slots?: number | null;
+  used_slots?: number;
+  available_slots?: number | null;
+  exclusive_node_held?: boolean;
+  held_exclusive_tags?: string[];
+  exclusive_tags?: string[];
+  active_lease_count?: number;
+}
+
+export interface MatrixPendingQueueBrief {
+  queue_id: string;
+  kind: 'remote_job_start' | 'remote_repo_job';
+  target_host: string;
+  priority: number;
+  slots: number;
+  exclusive_node: boolean;
+  exclusive_tags: string[];
+  state: 'queued' | 'claiming';
+  wait_reason: string | null;
+  summary: string;
+  origin_carrier: string | null;
+  origin_context: string | null;
+  position?: number | null;
+  created_at: string;
+  expires_at: string;
 }
 
 export type MatrixActionType =
@@ -125,6 +160,8 @@ export class MatrixStreamBus {
   private panes = new Map<string, InternalPane>();
   private subscribers = new Set<(event: MatrixEventEnvelope) => void>();
   private bridgeNodes: MatrixBridgeNodeBrief[] = [];
+  private pendingQueue: MatrixPendingQueueBrief[] = [];
+  private queuedTotal = 0;
   private lingerTimer: ReturnType<typeof setInterval> | null = null;
   private demoTimers = new Set<ReturnType<typeof setTimeout>>();
   private subscriberWakeCallbacks = new Set<(subscriberCount: number) => void>();
@@ -153,6 +190,8 @@ export class MatrixStreamBus {
       ts: new Date().toISOString(),
       panes: this.getSnapshotPanes(),
       bridgeNodes: this.bridgeNodes,
+      pendingQueue: this.pendingQueue,
+      queuedTotal: this.queuedTotal,
     });
     if (wasZero) {
       this.notifySubscriberChange();
@@ -175,6 +214,30 @@ export class MatrixStreamBus {
         bridgeNodes: this.bridgeNodes,
       });
     }
+  }
+
+  updatePendingQueue(items: MatrixPendingQueueBrief[], total?: number): void {
+    this.pendingQueue = items.slice(0, 24);
+    this.queuedTotal =
+      typeof total === 'number' && Number.isFinite(total)
+        ? Math.max(this.pendingQueue.length, Math.round(total))
+        : this.pendingQueue.length;
+    if (this.subscribers.size > 0) {
+      this.broadcast({
+        schema: 'opl_fleet_matrix_event.v1',
+        type: 'pending_queue',
+        ts: new Date().toISOString(),
+        pendingQueue: this.pendingQueue,
+        queuedTotal: this.queuedTotal,
+      });
+    }
+  }
+
+  getSnapshotPendingQueue(): { pendingQueue: MatrixPendingQueueBrief[]; queuedTotal: number } {
+    return {
+      pendingQueue: [...this.pendingQueue],
+      queuedTotal: this.queuedTotal,
+    };
   }
 
   getSnapshotPanes(): MatrixPaneSnapshot[] {

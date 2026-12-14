@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  matrixBus,
+  type MatrixBridgeNodeBrief,
+  type MatrixPendingQueueBrief,
+} from './matrix-bus.ts';
+import { listPendingJobs, pendingQueueDbPath } from './pending-queue.ts';
 import type { TimeoutReason } from './task-telemetry.ts';
 
 export interface BridgeDispatchRecord {
@@ -46,6 +52,18 @@ export interface InflightRemoteJobEntry {
   origin_context?: string;
   route_channel?: string | null;
   woken?: boolean;
+  slots?: number;
+  exclusive_node?: boolean;
+  exclusive_tags?: string[];
+  lease_id?: string;
+}
+
+export interface BridgeNodeLeaseBrief {
+  lease_id: string;
+  owner_task: string;
+  slots: number;
+  exclusive_node: boolean;
+  exclusive_tags: string[];
 }
 
 export interface BridgeNodeSnapshot {
@@ -54,6 +72,7 @@ export interface BridgeNodeSnapshot {
   site: string | null;
   network_tier: string | null;
   live_state: 'ready_lan' | 'ready_tailscale' | 'leased' | 'sleeping_wakeable' | 'drift' | 'offline';
+  online_live_state?: 'ready_lan' | 'ready_tailscale' | null;
   hardware_summary: string | null;
   labels?: string[];
   cpu_cores?: number | null;
@@ -61,6 +80,14 @@ export interface BridgeNodeSnapshot {
   gpu_summary?: string | null;
   cpu_model?: string | null;
   active_lease_owner: StringOrNull;
+  max_slots?: number | null;
+  used_slots?: number;
+  available_slots?: number | null;
+  exclusive_node_held?: boolean;
+  held_exclusive_tags?: string[];
+  exclusive_tags?: string[];
+  active_lease_count?: number;
+  active_leases?: BridgeNodeLeaseBrief[];
   wake_capable: boolean;
   sleep_capable: boolean;
   is_local: boolean;
@@ -69,10 +96,14 @@ export interface BridgeNodeSnapshot {
 
 type StringOrNull = string | null;
 
+export type PendingQueueBrief = MatrixPendingQueueBrief;
+
 export interface FleetHostBridgeSnapshot {
   schema: 'opl_fleet_host_bridge_snapshot.v1';
   updated_at: string;
   remote_running_jobs: number;
+  remote_queued_jobs?: number;
+  queued_jobs?: PendingQueueBrief[];
   nodes: BridgeNodeSnapshot[];
   recent_dispatches: BridgeDispatchRecord[];
   notifications: BridgeNotificationEvent[];
@@ -194,11 +225,201 @@ function canonicalRunId(entry: InflightRemoteJobEntry): string {
   return entry.run_id || `rc-job-${entry.job_id}`;
 }
 
+function readActivePendingQueueProjection(stateRoot: string): {
+  count: number;
+  items: PendingQueueBrief[];
+} {
+  try {
+    if (!fs.existsSync(pendingQueueDbPath(stateRoot))) {
+      return { count: 0, items: [] };
+    }
+    const listed = listPendingJobs({ stateRoot, state: 'active', limit: 24 });
+    const items: PendingQueueBrief[] = listed.items
+      .filter((item): item is typeof item & { state: 'queued' | 'claiming' } =>
+        item.state === 'queued' || item.state === 'claiming',
+      )
+      .map((item) => ({
+        queue_id: item.queue_id,
+        kind: item.kind,
+        target_host: item.target_host,
+        priority: item.priority,
+        slots: item.slots,
+        exclusive_node: item.exclusive_node,
+        exclusive_tags: item.exclusive_tags,
+        state: item.state,
+        wait_reason: item.wait_reason,
+        summary: item.summary,
+        origin_carrier: item.origin_carrier,
+        origin_context: item.origin_context,
+        position: item.position,
+        created_at: item.created_at,
+        expires_at: item.expires_at,
+      }));
+    return {
+      count: listed.counts.queued + listed.counts.claiming,
+      items,
+    };
+  } catch {
+    return { count: 0, items: [] };
+  }
+}
+
+export function overlayLiveNodeOccupancy(
+  nodes: BridgeNodeSnapshot[],
+  activeInflight: InflightRemoteJobEntry[],
+): BridgeNodeSnapshot[] {
+  return nodes.map((node) => {
+    const localJobs = activeInflight.filter((j) => {
+      if (j.host_id !== node.node_id) return false;
+      if (j.kind === 'exec' || j.kind === 'repo_sync') {
+        return Boolean(
+          j.lease_id ||
+            j.slots !== undefined ||
+            j.exclusive_node !== undefined ||
+            (j.exclusive_tags && j.exclusive_tags.length > 0),
+        );
+      }
+      return true;
+    });
+
+    if (!Array.isArray(node.active_leases) && localJobs.length === 0 && node.max_slots === undefined) {
+      return node;
+    }
+
+    const effectiveMax =
+      typeof node.max_slots === 'number' && Number.isSafeInteger(node.max_slots) && node.max_slots >= 1
+        ? node.max_slots
+        : 1;
+    const defaultShared = effectiveMax > 1;
+    const inflightLeaseIds = new Set(
+      localJobs.map((j) => j.lease_id).filter((id): id is string => Boolean(id)),
+    );
+    const externalLeases = (node.active_leases ?? []).filter(
+      (l) => !inflightLeaseIds.has(l.lease_id),
+    );
+
+    const owners: string[] = [];
+    let usedSlots = 0;
+    let exclusiveNodeHeld = false;
+    const heldTags = new Set<string>();
+
+    for (const l of externalLeases) {
+      if (l.owner_task) owners.push(l.owner_task);
+      usedSlots += typeof l.slots === 'number' && l.slots >= 1 ? l.slots : 1;
+      if (l.exclusive_node) exclusiveNodeHeld = true;
+      for (const t of l.exclusive_tags ?? []) {
+        if (typeof t === 'string' && t) heldTags.add(t);
+      }
+    }
+
+    for (const j of localJobs) {
+      owners.push(j.run_id || j.job_id);
+      usedSlots += typeof j.slots === 'number' && j.slots >= 1 ? j.slots : 1;
+      const jobExclusive =
+        j.exclusive_node !== undefined ? j.exclusive_node : !defaultShared;
+      if (jobExclusive) exclusiveNodeHeld = true;
+      for (const t of j.exclusive_tags ?? []) {
+        if (typeof t === 'string' && t) heldTags.add(t);
+      }
+    }
+
+    const onlineBase: 'ready_lan' | 'ready_tailscale' | null =
+      node.online_live_state !== undefined
+        ? node.online_live_state
+        : node.live_state === 'ready_lan' || node.live_state === 'ready_tailscale'
+          ? node.live_state
+          : node.is_local
+            ? 'ready_lan'
+            : node.live_state === 'leased'
+              ? node.network_tier === 'wan'
+                ? 'ready_tailscale'
+                : 'ready_lan'
+              : null;
+
+    const isFullyOccupied = exclusiveNodeHeld || usedSlots >= effectiveMax;
+    const nextLiveState: BridgeNodeSnapshot['live_state'] = isFullyOccupied
+      ? 'leased'
+      : onlineBase ?? node.live_state;
+    const ownerSummary =
+      owners.length === 0
+        ? null
+        : owners.length === 1
+          ? owners[0]
+          : `${owners[0]} (+${owners.length - 1})`;
+
+    return {
+      ...node,
+      live_state: nextLiveState,
+      online_live_state: onlineBase,
+      active_lease_owner: ownerSummary,
+      max_slots: effectiveMax,
+      used_slots: usedSlots,
+      available_slots: exclusiveNodeHeld ? 0 : Math.max(0, effectiveMax - usedSlots),
+      exclusive_node_held: exclusiveNodeHeld,
+      held_exclusive_tags: [...heldTags].sort(),
+      active_lease_count: externalLeases.length + localJobs.length,
+    };
+  });
+}
+
+export function toMatrixBridgeNodeBrief(n: BridgeNodeSnapshot): MatrixBridgeNodeBrief {
+  return {
+    node_id: n.node_id,
+    display_name: n.display_name,
+    live_state: n.live_state,
+    site: n.site,
+    network_tier: n.network_tier,
+    hardware_summary: n.hardware_summary,
+    active_lease_owner: n.active_lease_owner,
+    is_local: n.is_local,
+    max_slots: n.max_slots ?? null,
+    used_slots: n.used_slots ?? 0,
+    available_slots: n.available_slots ?? null,
+    exclusive_node_held: Boolean(n.exclusive_node_held),
+    held_exclusive_tags: Array.isArray(n.held_exclusive_tags) ? n.held_exclusive_tags : [],
+    exclusive_tags: Array.isArray(n.exclusive_tags) ? n.exclusive_tags : [],
+    active_lease_count: n.active_lease_count ?? 0,
+  };
+}
+
+function maybeSyncMatrixFromSnapshot(
+  snap: FleetHostBridgeSnapshot,
+  stateRoot: string,
+  opts: { syncNodes?: boolean; syncQueue?: boolean } = {},
+): void {
+  if (path.resolve(stateRoot) !== path.resolve(defaultStateRoot())) return;
+  if (opts.syncNodes && snap.nodes.length > 0) {
+    matrixBus.updateBridgeNodes(snap.nodes.map(toMatrixBridgeNodeBrief));
+  }
+  if (opts.syncQueue) {
+    matrixBus.updatePendingQueue(snap.queued_jobs ?? [], snap.remote_queued_jobs ?? 0);
+  }
+}
+
+export function syncMatrixStateFromBridgeSnapshot(stateRoot = defaultStateRoot()): void {
+  try {
+    const hasSnap = fs.existsSync(bridgeHostSnapshotPath(stateRoot));
+    const hasQueue = fs.existsSync(pendingQueueDbPath(stateRoot));
+    if (!hasSnap && !hasQueue) return;
+    const snap = readFleetHostBridgeSnapshot(stateRoot);
+    if (hasSnap && snap.nodes.length > 0) {
+      matrixBus.updateBridgeNodes(snap.nodes.map(toMatrixBridgeNodeBrief));
+    }
+    if (hasQueue) {
+      matrixBus.updatePendingQueue(snap.queued_jobs ?? [], snap.remote_queued_jobs ?? 0);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export function readFleetHostBridgeSnapshot(stateRoot = defaultStateRoot()): FleetHostBridgeSnapshot {
   const empty: FleetHostBridgeSnapshot = {
     schema: 'opl_fleet_host_bridge_snapshot.v1',
     updated_at: new Date().toISOString(),
     remote_running_jobs: 0,
+    remote_queued_jobs: 0,
+    queued_jobs: [],
     nodes: [],
     recent_dispatches: [],
     notifications: [],
@@ -258,11 +479,17 @@ export function readFleetHostBridgeSnapshot(stateRoot = defaultStateRoot()): Fle
   }
 
   const mergedDispatches = [...synthesized, ...filteredDispatches];
+  const queueProjection = readActivePendingQueueProjection(stateRoot);
+  const rawNodes = Array.isArray(loaded.nodes) ? loaded.nodes : [];
+  const projectedNodes = overlayLiveNodeOccupancy(rawNodes, activeInflight);
+
   return {
     schema: 'opl_fleet_host_bridge_snapshot.v1',
     updated_at: typeof loaded.updated_at === 'string' ? loaded.updated_at : empty.updated_at,
     remote_running_jobs: activeInflight.length,
-    nodes: Array.isArray(loaded.nodes) ? loaded.nodes : [],
+    remote_queued_jobs: queueProjection.count,
+    queued_jobs: queueProjection.items,
+    nodes: projectedNodes,
     recent_dispatches: mergedDispatches,
     notifications: Array.isArray(loaded.notifications) ? loaded.notifications : [],
   };
@@ -439,6 +666,7 @@ export function registerInflightRemoteJob(entry: InflightRemoteJobEntry, stateRo
       snap.remote_running_jobs = current.length;
       snap.updated_at = new Date().toISOString();
       atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+      maybeSyncMatrixFromSnapshot(snap, stateRoot, { syncNodes: true });
     });
   } catch {
     // ignore
@@ -453,10 +681,27 @@ export function unregisterInflightRemoteJob(jobId: string, stateRoot = defaultSt
       const remaining = current.filter((j) => j.job_id !== jobId);
       if (remaining.length !== current.length) {
         atomicWritePrivateJson(inflightJobsPath(stateRoot), { jobs: remaining });
+        if (matched?.lease_id) {
+          const loaded = readJsonFile<Partial<FleetHostBridgeSnapshot>>(bridgeHostSnapshotPath(stateRoot), {});
+          if (Array.isArray(loaded.nodes)) {
+            const prunedNodes = loaded.nodes.map((node) => {
+              if (node.node_id !== matched.host_id || !Array.isArray(node.active_leases)) return node;
+              return {
+                ...node,
+                active_leases: node.active_leases.filter((l) => l.lease_id !== matched.lease_id),
+              };
+            });
+            atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), {
+              ...loaded,
+              nodes: prunedNodes,
+            });
+          }
+        }
         const snap = readFleetHostBridgeSnapshot(stateRoot);
         snap.remote_running_jobs = remaining.length;
         snap.updated_at = new Date().toISOString();
         atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+        maybeSyncMatrixFromSnapshot(snap, stateRoot, { syncNodes: true });
       }
       return matched;
     });
@@ -470,7 +715,7 @@ export function writeFleetNodesToBridgeSnapshot(
   liveProbesFile: string | undefined,
   liveProbesMap: Record<string, { online: boolean; channel: string | null; tailscale_online: boolean | null; probed_at: string }>,
   stateRoot = defaultStateRoot(),
-): void {
+): FleetHostBridgeSnapshot | null {
   try {
     if (liveProbesFile) {
       atomicWritePrivateJson(liveProbesFile, {
@@ -479,12 +724,29 @@ export function writeFleetNodesToBridgeSnapshot(
         nodes: liveProbesMap,
       });
     }
+    return withBridgeStateLock(stateRoot, () => {
+      const activeInflight = readInflightRemoteJobs(stateRoot);
+      const projectedNodes = overlayLiveNodeOccupancy(nodes, activeInflight);
+      const snap = readFleetHostBridgeSnapshot(stateRoot);
+      snap.nodes = projectedNodes;
+      snap.remote_running_jobs = activeInflight.length;
+      snap.updated_at = new Date().toISOString();
+      atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+      return snap;
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function refreshBridgeQueueCount(stateRoot = defaultStateRoot()): void {
+  try {
     withBridgeStateLock(stateRoot, () => {
       const snap = readFleetHostBridgeSnapshot(stateRoot);
-      snap.nodes = nodes;
       snap.remote_running_jobs = readInflightRemoteJobs(stateRoot).length;
       snap.updated_at = new Date().toISOString();
       atomicWritePrivateJson(bridgeHostSnapshotPath(stateRoot), snap);
+      maybeSyncMatrixFromSnapshot(snap, stateRoot, { syncQueue: true });
     });
   } catch {
     // ignore

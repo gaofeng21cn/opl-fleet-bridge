@@ -376,7 +376,8 @@ test('standalone MCP uses the daemon registry and executes SSH through file IPC'
   const expectedVersion = JSON.parse(fs.readFileSync(path.join(repo, 'package.json'), 'utf8')).version as string;
   assert.deepEqual(messages.find((m) => m.id === 1).result.serverInfo, { name: 'opl-remote-compute', version: expectedVersion });
   const tools = messages.find((m) => m.id === 2).result.tools as Array<{ name: string; inputSchema: { properties: { host?: { enum: string[] } } } }>;
-  assert.equal(tools.length, 13);
+  assert.equal(tools.length, 14);
+  assert.ok(tools.some((tool) => tool.name === 'remote_queue'));
   assert.deepEqual(tools.find((tool) => tool.name === 'remote_exec')?.inputSchema.properties.host?.enum, ['auto', cloudId, 'local-node', 'self-node', fleetId]);
   assert.deepEqual(tools.find((tool) => tool.name === 'remote_repo_run')?.inputSchema.properties.host?.enum, ['auto', cloudId, 'local-node', 'self-node', fleetId]);
   const result = messages.find((m) => m.id === 3).result;
@@ -922,7 +923,7 @@ test('space-free symlink launcher resolves companion repo even across symlinked 
   assert.equal(code, 0, stderr);
   const lines = stdout.trim().split('\n').map((line) => JSON.parse(line));
   assert.equal(lines[0].result.serverInfo.name, 'opl-remote-compute');
-  assert.equal(lines[1].result.tools.length, 13);
+  assert.equal(lines[1].result.tools.length, 14);
 });
 
 test('update_lease applies only when the previous generation and nonce still match', async (t) => {

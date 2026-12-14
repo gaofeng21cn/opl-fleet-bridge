@@ -28,6 +28,11 @@ import {
   type McpApprovalPolicy,
 } from './mcp-policy.ts';
 import {
+  closePendingQueueConnections,
+  recoverPendingQueueOnStartup,
+} from './pending-queue.ts';
+import {
+  drainPendingRemoteQueueOnce,
   executeRemoteComputeTool,
   hasLocalFullDiskAccess,
   probeFleetNodesForBridge,
@@ -389,6 +394,8 @@ export async function startAgentDaemon({
   ipcPollMs = 40,
   stateKeepaliveMs = DEFAULT_STATE_KEEPALIVE_MS,
 }: StartDaemonOptions = {}): Promise<RunningDaemon> {
+  delete process.env.OPL_FLEET_BRIDGE_EMBEDDED;
+  delete process.env.OPL_FLEET_BRIDGE_PARENT_PID;
   const paths = getDaemonPaths(stateRoot, persistentStateDir);
   fs.mkdirSync(paths.stateRoot, { recursive: true, mode: 0o700 });
   assertSafeOwnedDirectory(paths.stateRoot);
@@ -418,6 +425,11 @@ export async function startAgentDaemon({
   }
   sweepStaleIpcFiles(paths.ipcReqDir);
   sweepStaleIpcFiles(paths.ipcResDir);
+  try {
+    recoverPendingQueueOnStartup(paths.stateRoot);
+  } catch {
+    // fail-open if pending queue recovery hits transient filesystem contention
+  }
 
   const token = ensureTokenPair(paths.tokenPath, paths.persistentTokenPath, paths.persistentStateDir);
   const httpToken = ensureTokenPair(
@@ -638,7 +650,7 @@ export async function startAgentDaemon({
         const result = req.action === 'remote_tool'
           ? await executeRemoteComputeTool(String(req.name || ''), req.args || {})
           : await executeRunnerTool(jobManager, String(req.name || ''), req.args || {});
-        if (req.action === 'remote_tool' && (req.name === 'remote_host_power' || req.name === 'remote_job_start' || req.name === 'remote_repo_run')) {
+        if (req.action === 'remote_tool' && (req.name === 'remote_host_power' || req.name === 'remote_job_start' || req.name === 'remote_repo_run' || req.name === 'remote_queue')) {
           void probeFleetNodesForBridge(paths.stateRoot).catch(() => {});
         }
         return { id: req.id ?? null, ok: true, result };
@@ -961,10 +973,21 @@ export async function startAgentDaemon({
     }, 180_000);
     fuelCacheTimer.unref();
   }
+  let reaperCycleInFlight = false;
+  const runReapAndDrainCycle = async () => {
+    if (closed || reaperCycleInFlight) return;
+    reaperCycleInFlight = true;
+    try {
+      await reapInflightRemoteJobsOnce(paths.stateRoot).catch(() => {});
+      await drainPendingRemoteQueueOnce(paths.stateRoot).catch(() => {});
+    } finally {
+      reaperCycleInFlight = false;
+    }
+  };
   if (process.env.OPL_DISABLE_REMOTE_JOB_REAPER !== '1') {
-    void reapInflightRemoteJobsOnce(paths.stateRoot).catch(() => {});
+    void runReapAndDrainCycle();
     remoteReaperTimer = setInterval(() => {
-      void reapInflightRemoteJobsOnce(paths.stateRoot).catch(() => {});
+      void runReapAndDrainCycle();
     }, 5_000);
     remoteReaperTimer.unref();
   }
@@ -1020,6 +1043,7 @@ export async function startAgentDaemon({
       await wolRelay.stop().catch(() => {});
     }
     matrixBus.shutdown();
+    closePendingQueueConnections(paths.stateRoot);
     try {
       await jobManager.shutdown();
     } catch {

@@ -29,15 +29,38 @@ import {
   type WorkerResourceMetrics,
 } from './task-telemetry.ts';
 import {
+  overlayLiveNodeOccupancy,
   readInflightRemoteJobs,
   recordBridgeDispatchAndNotify,
   recordBridgeLeaseConflictNotification,
+  refreshBridgeQueueCount,
   registerInflightRemoteJob,
   resolveOriginProvenance,
+  toMatrixBridgeNodeBrief,
   unregisterInflightRemoteJob,
   writeFleetNodesToBridgeSnapshot,
+  type BridgeNodeLeaseBrief,
   type BridgeNodeSnapshot,
 } from './fleet-bridge-host.ts';
+import {
+  cancelPendingJob,
+  claimNextPendingJob,
+  closePendingQueueConnections,
+  commitClaimedPendingJobDispatched,
+  countActivePendingJobs,
+  DEFAULT_QUEUE_TTL_SEC,
+  enqueuePendingJob,
+  getPendingJob,
+  listPendingJobs,
+  MAX_QUEUE_TTL_SEC,
+  MIN_QUEUE_TTL_SEC,
+  normalizeExclusiveTagsList,
+  pendingQueueDbPath,
+  releaseClaimedPendingJobBusy,
+  releaseClaimedPendingJobError,
+  type PendingQueueEntry,
+  type PendingQueueState,
+} from './pending-queue.ts';
 
 type Fields = Record<string, unknown>;
 type Source = 'opl_fleet' | 'companion_config' | 'merged';
@@ -69,8 +92,79 @@ interface WakeGuardRecord {
 
 const activeWakes = new Map<string, WakeGuardRecord>();
 
+export type SlotConflictKind =
+  | 'active_lease'
+  | 'slot_capacity_exceeded'
+  | 'exclusive_tag_conflict'
+  | 'all_candidates_busy';
+
+export class LeaseConflictError extends Error {
+  readonly conflictKind: SlotConflictKind;
+  readonly waitReason: string;
+  readonly hostId: string | null;
+
+  constructor(opts: {
+    conflictKind: SlotConflictKind;
+    waitReason: string;
+    message: string;
+    hostId?: string | null;
+  }) {
+    super(opts.message);
+    this.name = 'LeaseConflictError';
+    this.conflictKind = opts.conflictKind;
+    this.waitReason = opts.waitReason;
+    this.hostId = opts.hostId ?? null;
+  }
+}
+
+interface HostSlotPolicy {
+  maxSlots: number | null;
+  exclusiveTags: string[];
+}
+
+interface SlotSchedulingRequest {
+  slots: number;
+  slotsExplicit: boolean;
+  exclusiveTags: string[];
+  exclusiveTagsExplicit: boolean;
+  exclusiveNode?: boolean;
+  priority: number;
+  priorityExplicit: boolean;
+  queueIfBusy: boolean;
+  idempotencyKey?: string;
+  queueTtlSec: number;
+}
+
+interface LocalSlotReservation {
+  key: string;
+  token: string;
+  hostId: string;
+  slots: number;
+  exclusiveNode: boolean;
+  exclusiveTags: string[];
+  createdAtMs: number;
+  released: boolean;
+}
+
+const reservedInflightSlots = new Map<string, LocalSlotReservation[]>();
+const STALE_SLOT_RESERVATION_MS = 5 * 60_000;
+
+export type PendingDispatchTestHook = (
+  entry: PendingQueueEntry,
+  phase: 'after_claim' | 'after_spawn',
+) => Promise<void> | void;
+
+let pendingDispatchTestHook: PendingDispatchTestHook | null = null;
+
+export function setPendingDispatchHookForTests(hook: PendingDispatchTestHook | null): void {
+  pendingDispatchTestHook = hook;
+}
+
 export function resetWakeGuardForTests() {
   activeWakes.clear();
+  reservedInflightSlots.clear();
+  pendingDispatchTestHook = null;
+  closePendingQueueConnections();
 }
 
 interface LeaseHandle {
@@ -244,11 +338,372 @@ function loadRegistry() {
   return { hosts, blacklist: object(config.remote_compute).command_blacklist };
 }
 
+function resolveHostSlotPolicy(host: Host): HostSlotPolicy {
+  const scheduling = object(host.metadata.scheduling);
+  const rawMax = scheduling.max_slots ?? host.metadata.max_slots;
+  const maxSlots =
+    typeof rawMax === 'number' && Number.isSafeInteger(rawMax) && rawMax >= 1 && rawMax <= 64
+      ? rawMax
+      : null;
+  const rawTags = scheduling.exclusive_tags ?? host.metadata.exclusive_tags;
+  let exclusiveTags: string[] = [];
+  if (rawTags !== undefined && rawTags !== null) {
+    try {
+      exclusiveTags = normalizeExclusiveTagsList(rawTags);
+    } catch {
+      exclusiveTags = [];
+    }
+  }
+  return { maxSlots, exclusiveTags };
+}
+
+function parseSlotAndQueueArgs(args: Fields, allowQueue: boolean): SlotSchedulingRequest {
+  if (!allowQueue && args.queue_if_busy === true) {
+    throw new Error('queue_if_busy 仅支持后台任务（remote_job_start 或 remote_repo_run mode="job"）。');
+  }
+  const slotsExplicit = args.slots !== undefined;
+  const slots = slotsExplicit ? integer(args.slots, 1, 1, 64, 'slots') : 1;
+  const exclusiveTagsExplicit = args.exclusive_tags !== undefined;
+  const exclusiveTags = normalizeExclusiveTagsList(args.exclusive_tags);
+  let exclusiveNode: boolean | undefined;
+  if (args.exclusive_node !== undefined) {
+    if (typeof args.exclusive_node !== 'boolean') {
+      throw new Error('exclusive_node 必须是布尔值。');
+    }
+    exclusiveNode = args.exclusive_node;
+  }
+  const priorityExplicit = args.priority !== undefined;
+  const priority = priorityExplicit ? integer(args.priority, 300, 0, 1000, 'priority') : 300;
+  if (allowQueue && args.queue_if_busy !== undefined && typeof args.queue_if_busy !== 'boolean') {
+    throw new Error('queue_if_busy 必须是布尔值。');
+  }
+  const queueIfBusy =
+    allowQueue &&
+    (args.queue_if_busy === true ||
+      (args.queue_if_busy === undefined && process.env.OPL_REMOTE_QUEUE_IF_BUSY === '1'));
+  const idempotencyKey = allowQueue ? optionalString(args.idempotency_key, 'idempotency_key') : undefined;
+  if (idempotencyKey !== undefined && (idempotencyKey.length > 160 || /[\r\n\0]/.test(idempotencyKey))) {
+    throw new Error('idempotency_key 长度不能超过 160 且不能包含控制字符。');
+  }
+  const queueTtlSec = allowQueue
+    ? integer(args.queue_ttl_sec, DEFAULT_QUEUE_TTL_SEC, MIN_QUEUE_TTL_SEC, MAX_QUEUE_TTL_SEC, 'queue_ttl_sec')
+    : DEFAULT_QUEUE_TTL_SEC;
+  return {
+    slots,
+    slotsExplicit,
+    exclusiveTags,
+    exclusiveTagsExplicit,
+    exclusiveNode,
+    priority,
+    priorityExplicit,
+    queueIfBusy,
+    idempotencyKey,
+    queueTtlSec,
+  };
+}
+
+function effectiveBridgeStateRoot(stateRoot?: string): string {
+  return path.resolve(stateRoot || process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion');
+}
+
+function shouldGateHostCapacity(
+  host: Host,
+  req: SlotSchedulingRequest,
+  args: Fields,
+  isBackgroundJob: boolean,
+): boolean {
+  const policy = resolveHostSlotPolicy(host);
+  if (
+    req.slotsExplicit ||
+    req.exclusiveTagsExplicit ||
+    req.exclusiveNode !== undefined ||
+    req.queueIfBusy ||
+    args.acquire_lease === true
+  ) {
+    return true;
+  }
+  if (
+    isBackgroundJob &&
+    (policy.maxSlots !== null ||
+      policy.exclusiveTags.length > 0 ||
+      (args.host === 'auto' && args.acquire_lease !== false))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function effectiveExclusiveTagsForHost(
+  host: Host,
+  req: SlotSchedulingRequest,
+  requires: string[],
+): string[] {
+  const policy = resolveHostSlotPolicy(host);
+  const policySet = new Set(policy.exclusiveTags);
+  const merged = new Set<string>(req.exclusiveTags);
+  for (const r of requires) {
+    if (policySet.has(r)) merged.add(r);
+  }
+  return [...merged].sort();
+}
+
+function effectiveExclusiveNodeForHost(host: Host, req: SlotSchedulingRequest): boolean {
+  if (req.exclusiveNode !== undefined) return req.exclusiveNode;
+  const policy = resolveHostSlotPolicy(host);
+  if (
+    (policy.maxSlots !== null && policy.maxSlots > 1) ||
+    req.slotsExplicit ||
+    req.exclusiveTagsExplicit ||
+    policy.exclusiveTags.length > 0 ||
+    req.queueIfBusy
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function assertStaticHostSlotCapacity(host: Host, req: SlotSchedulingRequest): number {
+  const policy = resolveHostSlotPolicy(host);
+  if (policy.maxSlots !== null) {
+    if (req.slots > policy.maxSlots) {
+      throw new Error(
+        `请求的并发槽位数 (${req.slots}) 超过目标主机 ${host.id} 的最大槽位上限 (${policy.maxSlots})。`,
+      );
+    }
+    return policy.maxSlots;
+  }
+  const effExcl = effectiveExclusiveNodeForHost(host, req);
+  if (!effExcl && req.slots > 1) {
+    throw new Error(
+      `目标主机 ${host.id} 未配置多槽位上限（默认 1 槽位），无法分配请求的 ${req.slots} 个共享槽位。`,
+    );
+  }
+  return effExcl ? Math.max(1, req.slots) : 1;
+}
+
+function collectActiveLocalHostAllocations(
+  host: Host,
+  stateRoot?: string,
+): {
+  persistedCount: number;
+  allocations: Array<{ slots: number; exclusiveNode: boolean; exclusiveTags: string[] }>;
+} {
+  const resolvedRoot = effectiveBridgeStateRoot(stateRoot);
+  const resKey = `${resolvedRoot}::${host.id}`;
+  const nowMs = Date.now();
+  const policy = resolveHostSlotPolicy(host);
+  const defaultShared = policy.maxSlots !== null && policy.maxSlots > 1;
+
+  const existingMem = reservedInflightSlots.get(resKey) ?? [];
+  const liveMem = existingMem.filter(
+    (item) => !item.released && nowMs - item.createdAtMs < STALE_SLOT_RESERVATION_MS,
+  );
+  if (liveMem.length !== existingMem.length) {
+    if (liveMem.length) reservedInflightSlots.set(resKey, liveMem);
+    else reservedInflightSlots.delete(resKey);
+  }
+
+  const persistedJobs = readInflightRemoteJobs(resolvedRoot).filter((item) => {
+    if (item.host_id !== host.id) return false;
+    if (item.kind === 'exec' || item.kind === 'repo_sync') {
+      const ageMs = nowMs - Date.parse(item.started_at);
+      if (Number.isFinite(ageMs) && ageMs > 12 * 60_000) return false;
+      return Boolean(
+        item.lease_id ||
+          item.slots !== undefined ||
+          item.exclusive_node !== undefined ||
+          (item.exclusive_tags && item.exclusive_tags.length > 0),
+      );
+    }
+    return true;
+  });
+
+  const allocations: Array<{ slots: number; exclusiveNode: boolean; exclusiveTags: string[] }> = [];
+  for (const job of persistedJobs) {
+    allocations.push({
+      slots: typeof job.slots === 'number' && job.slots >= 1 ? job.slots : 1,
+      exclusiveNode:
+        job.exclusive_node !== undefined
+          ? job.exclusive_node
+          : defaultShared
+            ? false
+            : false,
+      exclusiveTags: Array.isArray(job.exclusive_tags) ? job.exclusive_tags : [],
+    });
+  }
+  for (const mem of liveMem) {
+    allocations.push({
+      slots: mem.slots,
+      exclusiveNode: mem.exclusiveNode,
+      exclusiveTags: mem.exclusiveTags,
+    });
+  }
+  return { persistedCount: persistedJobs.length, allocations };
+}
+
+function evaluateLocalHostAdmission(
+  host: Host,
+  req: SlotSchedulingRequest,
+  requires: string[],
+  stateRoot?: string,
+): {
+  maxSlots: number;
+  effectiveTags: string[];
+  effectiveExclusiveNode: boolean;
+  persistedCount: number;
+  conflict: LeaseConflictError | null;
+} {
+  const maxSlots = assertStaticHostSlotCapacity(host, req);
+  const effectiveTags = effectiveExclusiveTagsForHost(host, req, requires);
+  const effectiveExclusiveNode = effectiveExclusiveNodeForHost(host, req);
+  const { persistedCount, allocations } = collectActiveLocalHostAllocations(host, stateRoot);
+
+  if (allocations.length > 0) {
+    if (effectiveExclusiveNode || allocations.some((a) => a.exclusiveNode)) {
+      return {
+        maxSlots,
+        effectiveTags,
+        effectiveExclusiveNode,
+        persistedCount,
+        conflict: new LeaseConflictError({
+          conflictKind: 'active_lease',
+          waitReason: 'active_lease',
+          hostId: host.id,
+          message: '目标主机存在活动租约，拒绝并发占用。',
+        }),
+      };
+    }
+    const heldTags = new Set<string>();
+    for (const a of allocations) {
+      for (const t of a.exclusiveTags) heldTags.add(t);
+    }
+    const tagConflicts = effectiveTags.filter((t) => heldTags.has(t));
+    if (tagConflicts.length > 0) {
+      const joined = tagConflicts.join(',');
+      return {
+        maxSlots,
+        effectiveTags,
+        effectiveExclusiveNode,
+        persistedCount,
+        conflict: new LeaseConflictError({
+          conflictKind: 'exclusive_tag_conflict',
+          waitReason: `exclusive_tag_conflict:${joined}`,
+          hostId: host.id,
+          message: `目标主机 ${host.id} 存在活动租约互斥标签冲突 (${joined})，拒绝并发占用。`,
+        }),
+      };
+    }
+  }
+
+  const usedSlots = allocations.reduce((acc, a) => acc + Math.max(1, a.slots), 0);
+  if (usedSlots + req.slots > maxSlots) {
+    return {
+      maxSlots,
+      effectiveTags,
+      effectiveExclusiveNode,
+      persistedCount,
+      conflict: new LeaseConflictError({
+        conflictKind: maxSlots === 1 ? 'active_lease' : 'slot_capacity_exceeded',
+        waitReason: 'slot_capacity_exceeded',
+        hostId: host.id,
+        message:
+          maxSlots === 1
+            ? '目标主机存在活动租约，拒绝并发占用。'
+            : `目标主机 ${host.id} 并发槽位已满 (${usedSlots}/${maxSlots}，存在活动租约占用)，拒绝超额并发占用。`,
+      }),
+    };
+  }
+
+  return {
+    maxSlots,
+    effectiveTags,
+    effectiveExclusiveNode,
+    persistedCount,
+    conflict: null,
+  };
+}
+
+function canHostAdmitLocally(
+  host: Host,
+  req: SlotSchedulingRequest,
+  requires: string[],
+  stateRoot?: string,
+): boolean {
+  try {
+    const res = evaluateLocalHostAdmission(host, req, requires, stateRoot);
+    return res.conflict === null;
+  } catch {
+    return false;
+  }
+}
+
+function tryReserveLocalHostCapacitySync(
+  host: Host,
+  req: SlotSchedulingRequest,
+  requires: string[],
+  stateRoot?: string,
+): { reservation: LocalSlotReservation; persistedCount: number } {
+  const evalRes = evaluateLocalHostAdmission(host, req, requires, stateRoot);
+  if (evalRes.conflict) {
+    throw Object.assign(evalRes.conflict, { _persistedCount: evalRes.persistedCount });
+  }
+  const resolvedRoot = effectiveBridgeStateRoot(stateRoot);
+  const resKey = `${resolvedRoot}::${host.id}`;
+  const reservation: LocalSlotReservation = {
+    key: resKey,
+    token: randomBytes(8).toString('hex'),
+    hostId: host.id,
+    slots: req.slots,
+    exclusiveNode: evalRes.effectiveExclusiveNode,
+    exclusiveTags: evalRes.effectiveTags,
+    createdAtMs: Date.now(),
+    released: false,
+  };
+  const list = reservedInflightSlots.get(resKey) ?? [];
+  list.push(reservation);
+  reservedInflightSlots.set(resKey, list);
+  return { reservation, persistedCount: evalRes.persistedCount };
+}
+
+function releaseLocalHostReservation(reservation: LocalSlotReservation | null | undefined): void {
+  if (!reservation || reservation.released) return;
+  reservation.released = true;
+  const list = reservedInflightSlots.get(reservation.key);
+  if (!list) return;
+  const remaining = list.filter((item) => item.token !== reservation.token && !item.released);
+  if (remaining.length > 0) reservedInflightSlots.set(reservation.key, remaining);
+  else reservedInflightSlots.delete(reservation.key);
+}
+
+async function reserveLocalHostCapacity(
+  host: Host,
+  req: SlotSchedulingRequest,
+  requires: string[],
+  stateRoot?: string,
+): Promise<LocalSlotReservation> {
+  try {
+    return tryReserveLocalHostCapacitySync(host, req, requires, stateRoot).reservation;
+  } catch (err) {
+    const persistedCount =
+      err instanceof LeaseConflictError
+        ? Number((err as LeaseConflictError & { _persistedCount?: number })._persistedCount ?? 0)
+        : 0;
+    if (err instanceof LeaseConflictError && persistedCount > 0) {
+      const reaped = await reapInflightRemoteJobsOnce(stateRoot).catch(() => 0);
+      if (reaped > 0) {
+        return tryReserveLocalHostCapacitySync(host, req, requires, stateRoot).reservation;
+      }
+    }
+    throw err;
+  }
+}
+
 function hostSummary(host: Host) {
   const { id, source, isLocal, metadata, powerKind } = host;
   const scheduling = object(metadata.scheduling);
   const rawPriority = metadata.priority ?? scheduling.priority;
   const priority = typeof rawPriority === 'number' ? rawPriority : null;
+  const slotPolicy = resolveHostSlotPolicy(host);
   return {
     host_id: id,
     source,
@@ -263,6 +718,8 @@ function hostSummary(host: Host) {
     priority,
     power_kind: powerKind,
     sleep_configured: host.fleetSleep && (powerKind === 'wol' || powerKind === 'opl_fleet'),
+    ...(slotPolicy.maxSlots !== null ? { max_slots: slotPolicy.maxSlots } : {}),
+    ...(slotPolicy.exclusiveTags.length > 0 ? { exclusive_tags: slotPolicy.exclusiveTags } : {}),
   };
 }
 
@@ -448,14 +905,30 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
   if (name === 'select_remote_host') {
     return selectRemoteHost(hosts, args);
   }
+  if (name === 'remote_queue') {
+    return executeRemoteQueueTool(args, hosts);
+  }
   if (name === 'discover_fleet_nodes') {
     return executeFleetDiscoverTool(args);
   }
   if (name === 'fleet_dispatch_analytics') {
     return executeFleetAnalyticsTool(args);
   }
+  if (name === 'remote_job_start') {
+    const res = await dispatchRemoteJobStartWithQueue(hosts, args, blacklist);
+    delete res._internal_host;
+    delete res._internal_lease_handle;
+    return res;
+  }
+  if (name === 'remote_repo_run') {
+    const res = await dispatchRemoteRepoRunWithQueue(hosts, args, blacklist);
+    delete res._internal_host;
+    delete res._internal_lease_handle;
+    return res;
+  }
   const execRuntime: ExecRuntime = name === 'remote_exec' ? parseExecRuntime(args.runtime) : 'wsl';
-  const allowAuto = name === 'remote_exec' || name === 'remote_job_start' || name === 'remote_repo_run';
+  const execSlotReq = name === 'remote_exec' ? parseSlotAndQueueArgs(args, false) : undefined;
+  const allowAuto = name === 'remote_exec';
   const targetLookupArgs: Fields =
     name === 'remote_exec' && execRuntime === 'windows' && args.host === 'auto'
       ? {
@@ -469,7 +942,7 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
           ),
         }
       : args;
-  const { host, selection } = await resolveTargetHost(hosts, targetLookupArgs, allowAuto);
+  const { host, selection } = await resolveTargetHost(hosts, targetLookupArgs, allowAuto, execSlotReq);
   if (name === 'remote_host_power') return hostPower(host, args, hosts);
 
   const cwd = optionalString(args.cwd, 'cwd');
@@ -529,18 +1002,37 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
     const promotedJobTimeout =
       hasExplicitTimeout && timeout > promoteAfterSec ? timeout : undefined;
     const limit = integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
-    const leaseDefaultTtl = autoPromote
-      ? Math.max(3600, (promotedJobTimeout ?? timeout) + 300)
-      : Math.max(300, timeout + 120);
-    const leaseSetup = await maybeAcquireLease(
-      host,
-      args,
-      leaseDefaultTtl,
-      execRuntime === 'windows' ? 'rc-win-exec' : 'rc-exec',
-      autoPromote && Boolean(selection),
-    );
+    const slotReq = execSlotReq ?? parseSlotAndQueueArgs(args, false);
+    const gatedExecCapacity = shouldGateHostCapacity(host, slotReq, args, false);
+    if (gatedExecCapacity) {
+      assertStaticHostSlotCapacity(host, slotReq);
+    }
+    const localExecReservation = gatedExecCapacity
+      ? await reserveLocalHostCapacity(host, slotReq, requires)
+      : null;
+    let leaseSetup: { lease?: LeaseHandle; skippedReason?: string } = {};
     let leaseReleased: boolean | undefined;
     let leaseRetainedByJob = false;
+    try {
+      const leaseDefaultTtl = autoPromote
+        ? Math.max(3600, (promotedJobTimeout ?? timeout) + 300)
+        : Math.max(300, timeout + 120);
+      leaseSetup = await maybeAcquireLease(
+        host,
+        args,
+        leaseDefaultTtl,
+        execRuntime === 'windows' ? 'rc-win-exec' : 'rc-exec',
+        autoPromote && Boolean(selection),
+        slotReq,
+        requires,
+      );
+    } catch (err) {
+      releaseLocalHostReservation(localExecReservation);
+      throw err;
+    }
+    const recordExecCapacity = gatedExecCapacity || Boolean(leaseSetup.lease);
+    const execEffectiveExclNode = effectiveExclusiveNodeForHost(host, slotReq);
+    const execEffectiveTags = effectiveExclusiveTagsForHost(host, slotReq, requires);
     const startedAt = new Date().toISOString();
     const execRunId = 'rc-exec-' + randomBytes(6).toString('hex');
     const prov = resolveOriginProvenance(args);
@@ -578,7 +1070,18 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
         origin_context: prov.originContext ?? undefined,
         route_channel: host.isLocal ? 'local' : null,
         woken: selection?.woken === true,
+        ...(recordExecCapacity
+          ? {
+              slots: slotReq.slots,
+              exclusive_node: execEffectiveExclNode,
+              exclusive_tags: execEffectiveTags,
+              ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
+            }
+          : {}),
       });
+      if (recordExecCapacity) {
+        releaseLocalHostReservation(localExecReservation);
+      }
       recordBridgeDispatchAndNotify(
         {
           run_id: execRunId,
@@ -691,7 +1194,16 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
             origin_context: prov.originContext ?? undefined,
             route_channel: channel,
             woken: selection?.woken === true,
+            ...(recordExecCapacity
+              ? {
+                  slots: slotReq.slots,
+                  exclusive_node: execEffectiveExclNode,
+                  exclusive_tags: execEffectiveTags,
+                }
+              : {}),
+            ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
           });
+          releaseLocalHostReservation(localExecReservation);
           recordedTerminal = true;
           await recordFleetRunHistory(host, {
             runId: 'rc-job-' + jobId,
@@ -966,111 +1478,14 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
           { isBackgroundOrRepoJob: false },
         );
       }
+      releaseLocalHostReservation(localExecReservation);
       if (leaseSetup.lease && !leaseRetainedByJob && leaseReleased === undefined) {
         await releaseFleetLease(leaseSetup.lease);
       }
+      if (recordExecCapacity && !leaseRetainedByJob) {
+        scheduleImmediatePendingQueueDrain();
+      }
     }
-  }
-  if (name === 'remote_job_start') {
-    const argv = commandArguments(args, blacklist, false);
-    const id = Date.now() + '-' + randomBytes(8).toString('hex');
-    const startedAt = new Date().toISOString();
-    const summary = redactRouteText(host, summarizeCommand(args));
-    const taskCategory = classifyTaskCategory(summary, { argv, cwd, prefer, requires });
-    const jobTimeoutSec =
-      args.timeout_sec === undefined
-        ? undefined
-        : integer(args.timeout_sec, 3600, 1, 86_400, 'timeout_sec');
-    const jobIdleTimeoutSec =
-      args.idle_timeout_sec === undefined
-        ? undefined
-        : integer(args.idle_timeout_sec, 600, 5, 86_400, 'idle_timeout_sec');
-    const defaultLeaseTtl = jobTimeoutSec ? Math.min(86_400, Math.max(3600, jobTimeoutSec + 300)) : 3600;
-    const leaseSetup = await maybeAcquireLease(host, args, defaultLeaseTtl, 'rc-job-' + id, Boolean(selection));
-    let response: Fields;
-    let channel: 'local' | 'lan' | 'tailscale_or_ssh' | null = host.isLocal ? 'local' : null;
-    try {
-      const started = await workerJsonWithChannel(host, 'start', {
-        id,
-        argv,
-        cwd,
-        started_at: startedAt,
-        summary,
-        ...(leaseSetup.lease ? { lease: leaseSetup.lease } : {}),
-        ...(jobTimeoutSec !== undefined ? { timeout: jobTimeoutSec } : {}),
-        ...(jobIdleTimeoutSec !== undefined ? { idle_timeout: jobIdleTimeoutSec } : {}),
-      });
-      response = started.value;
-      channel = started.channel;
-    } catch (err) {
-      if (leaseSetup.lease) await releaseFleetLease(leaseSetup.lease);
-      throw err;
-    }
-    const prov = resolveOriginProvenance(args);
-    matrixBus.startPane(
-      {
-        paneId: 'rc-job-' + id,
-        executedOn: host.id,
-        routeChannel: host.isLocal ? 'local' : 'job',
-        originCarrier: prov.originCarrier,
-        originContext: prov.originContext || (cwd ? path.basename(cwd) : null),
-        taskCategory,
-        commandSummary: summary,
-        startedAt,
-        woken: selection?.woken === true,
-      },
-      hostSecrets,
-    );
-    trackMatrixBackgroundJob(id, host.id);
-    registerInflightRemoteJob({
-      job_id: id,
-      run_id: 'rc-job-' + id,
-      kind: 'job',
-      host_id: host.id,
-      started_at: startedAt,
-      summary,
-      cwd,
-      origin_node: prov.originNode,
-      origin_carrier: prov.originCarrier,
-      origin_context: prov.originContext ?? undefined,
-      route_channel: channel,
-      woken: selection?.woken === true,
-    });
-    await recordFleetRunHistory(host, {
-      runId: 'rc-job-' + id,
-      status: 'started',
-      summary,
-      cwd,
-      exitCode: null,
-      timedOut: false,
-      startedAt,
-      finishedAt: startedAt,
-      dispatchId: leaseSetup.lease?.lease_id,
-      score: selection?.score,
-      requires,
-      prefer,
-      autoPreferApplied,
-      taskCategory,
-      originNode: prov.originNode,
-      originCarrier: prov.originCarrier,
-      originContext: prov.originContext ?? undefined,
-      routeChannel: channel,
-      woken: selection?.woken === true,
-      wakeMs: selection?.wake_ms,
-      isBackgroundOrRepoJob: true,
-    });
-    return {
-      ...response,
-      host_id: host.id,
-      ...(jobTimeoutSec !== undefined ? { timeout_sec: jobTimeoutSec } : {}),
-      ...(jobIdleTimeoutSec !== undefined ? { idle_timeout_sec: jobIdleTimeoutSec } : {}),
-      ...(selection ? { selection } : {}),
-      ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
-      ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
-    };
-  }
-  if (name === 'remote_repo_run') {
-    return executeRepoRun(host, args, blacklist, selection);
   }
   if (name === 'remote_job_list') {
     return workerJson(host, 'list', { limit: integer(args.limit, 20, 1, 100, 'limit') });
@@ -1642,9 +2057,15 @@ async function acquireFleetLease(host: Host, opts: {
   ownerTask: string;
   ownerRun: string;
   ttlSec: number;
+  slotReq?: SlotSchedulingRequest;
+  requires?: string[];
 }): Promise<LeaseHandle> {
   const executable = fleetExecutable();
   if (!executable) throw new Error('宿主机未安装 opl-fleet，无法申请租约。');
+  const slotReq = opts.slotReq;
+  const policy = resolveHostSlotPolicy(host);
+  const requires = opts.requires ?? [];
+  const priority = slotReq?.priority ?? 300;
   const cliArgs = [
     ...fleetBaseArgs(),
     'lease', 'acquire', host.id,
@@ -1652,11 +2073,36 @@ async function acquireFleetLease(host: Host, opts: {
     '--owner-thread', opts.ownerTask,
     '--owner-run', opts.ownerRun,
     '--workload-class', 'job',
-    '--priority', '300',
+    '--priority', String(priority),
     '--ttl-seconds', String(opts.ttlSec),
     '--allow-drifted',
     '--allow-interactive',
   ];
+  const useSlotFlags =
+    Boolean(slotReq) &&
+    (slotReq!.slotsExplicit ||
+      slotReq!.exclusiveTagsExplicit ||
+      slotReq!.exclusiveNode !== undefined ||
+      (policy.maxSlots !== null && policy.maxSlots > 1) ||
+      policy.exclusiveTags.length > 0);
+  if (useSlotFlags && slotReq) {
+    if (slotReq.slotsExplicit || slotReq.slots > 1) {
+      cliArgs.push('--slots', String(slotReq.slots));
+    }
+    const effExcl = effectiveExclusiveNodeForHost(host, slotReq);
+    if (slotReq.exclusiveNode === true) {
+      cliArgs.push('--exclusive-node');
+    } else if (!effExcl) {
+      cliArgs.push('--shared-node');
+    }
+    const effTags = effectiveExclusiveTagsForHost(host, slotReq, requires);
+    if (effTags.length > 0) {
+      cliArgs.push('--exclusive-tags', effTags.join(','));
+    }
+    if (requires.length > 0 && policy.exclusiveTags.length > 0) {
+      cliArgs.push('--requires', requires.join(','));
+    }
+  }
   const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
   const result = await run(executable, cliArgs, 35_000, 65_536, undefined, env);
   if (result.timedOut) {
@@ -1675,9 +2121,32 @@ async function acquireFleetLease(host: Host, opts: {
     }
   }
   const detail = redactRouteText(host, (result.stderr.toString() + '\n' + result.stdout.toString()).trim());
-  if (/active lease/i.test(detail)) {
+  if (/exclusive tag conflict|exclusive_tag_conflict/i.test(detail)) {
+    recordBridgeLeaseConflictNotification(host.id, '目标主机存在互斥标签租约冲突，已拦截并发占用。');
+    throw new LeaseConflictError({
+      conflictKind: 'exclusive_tag_conflict',
+      waitReason: 'exclusive_tag_conflict',
+      hostId: host.id,
+      message: `目标主机 ${host.id} 存在活动租约互斥标签冲突，拒绝并发占用。`,
+    });
+  }
+  if (/slot capacity exceeded|slot_capacity_exceeded/i.test(detail)) {
+    recordBridgeLeaseConflictNotification(host.id, '目标主机并发槽位已满，已拦截并发占用。');
+    throw new LeaseConflictError({
+      conflictKind: 'slot_capacity_exceeded',
+      waitReason: 'slot_capacity_exceeded',
+      hostId: host.id,
+      message: `目标主机 ${host.id} 并发槽位已满（存在活动租约），拒绝并发占用。`,
+    });
+  }
+  if (/active lease|active_lease/i.test(detail)) {
     recordBridgeLeaseConflictNotification(host.id, '目标主机存在活动租约，已拦截并发占用。');
-    throw new Error('目标主机存在活动租约，拒绝并发占用。');
+    throw new LeaseConflictError({
+      conflictKind: 'active_lease',
+      waitReason: 'active_lease',
+      hostId: host.id,
+      message: '目标主机存在活动租约，拒绝并发占用。',
+    });
   }
   if (/lease admission rejected/i.test(detail)) {
     throw new Error('Fleet 租约准入未通过：' + detail);
@@ -1691,6 +2160,8 @@ async function maybeAcquireLease(
   defaultTtlSec: number,
   prefix: string,
   autoDefaultLease = false,
+  slotReq?: SlotSchedulingRequest,
+  requires?: string[],
 ): Promise<{ lease?: LeaseHandle; skippedReason?: string }> {
   if (args.acquire_lease !== undefined && typeof args.acquire_lease !== 'boolean') {
     throw new Error('acquire_lease 必须是布尔值。');
@@ -1703,11 +2174,17 @@ async function maybeAcquireLease(
   if (autoDefault && !fleetExecutable()) return { skippedReason: 'opl_fleet_unavailable' };
   const ownerTask = `${prefix}-${randomBytes(4).toString('hex')}`;
   try {
-    const lease = await acquireFleetLease(host, { ownerTask, ownerRun: ownerTask, ttlSec: ttl });
+    const lease = await acquireFleetLease(host, {
+      ownerTask,
+      ownerRun: ownerTask,
+      ttlSec: ttl,
+      slotReq,
+      requires,
+    });
     return { lease };
   } catch (err) {
     const message = err instanceof Error ? err.message : '';
-    if (explicit || /存在活动租约/.test(message)) throw err;
+    if (err instanceof LeaseConflictError || explicit || /存在活动租约/.test(message)) throw err;
     return { skippedReason: 'auto_lease_skipped' };
   }
 }
@@ -1910,6 +2387,7 @@ export async function finalizeJobTerminalResponse(
     rememberFinalizedTerminalJob(dedupeKey);
     const ackFn = ackWorkerFn ?? ((targetHost: Host, jobId: string) => workerJson(targetHost, 'ack_terminal', { id: jobId }, 8_000));
     await ackFn(host, id).catch(() => null);
+    scheduleImmediatePendingQueueDrain(stateRoot);
     return response;
   })();
 
@@ -1922,10 +2400,634 @@ export async function finalizeJobTerminalResponse(
 }
 
 
+const ALLOWED_QUEUE_LIST_STATES: ReadonlySet<string> = new Set([
+  'active',
+  'queued',
+  'claiming',
+  'dispatched',
+  'cancelled',
+  'expired',
+  'failed',
+  'all',
+]);
+
+async function executeRemoteQueueTool(
+  args: Fields,
+  _hosts: Map<string, Host>,
+  stateRoot?: string,
+): Promise<Fields> {
+  const action = requiredString(args.action, 'action');
+  if (action === 'list') {
+    const rawState = optionalString(args.state, 'state') ?? 'active';
+    if (!ALLOWED_QUEUE_LIST_STATES.has(rawState)) {
+      throw new Error(
+        'state 必须是 active、queued、claiming、dispatched、cancelled、expired、failed 或 all。',
+      );
+    }
+    const host = optionalString(args.host, 'host');
+    const limit = integer(args.limit, 50, 1, 200, 'limit');
+    const listed = listPendingJobs({
+      stateRoot,
+      state: rawState as PendingQueueState | 'active' | 'all',
+      host,
+      limit,
+    });
+    return { action: 'list', ...listed };
+  }
+  if (action === 'status') {
+    const queueId = requiredString(args.queue_id, 'queue_id');
+    const item = getPendingJob(queueId, stateRoot);
+    if (!item) {
+      throw new Error(`未找到排队任务: ${queueId}`);
+    }
+    let remoteJobInflight: boolean | undefined;
+    if (item.dispatched_job_id) {
+      remoteJobInflight = readInflightRemoteJobs(stateRoot).some(
+        (j) => j.job_id === item.dispatched_job_id,
+      );
+    }
+    return {
+      action: 'status',
+      item,
+      ...(remoteJobInflight !== undefined ? { remote_job_inflight: remoteJobInflight } : {}),
+    };
+  }
+  if (action === 'cancel') {
+    const queueId = requiredString(args.queue_id, 'queue_id');
+    const cancelled = cancelPendingJob(queueId, stateRoot);
+    refreshBridgeQueueCount(stateRoot);
+    return { action: 'cancel', ...cancelled };
+  }
+  if (action === 'drain') {
+    const maxDispatches = integer(args.max_dispatches, 16, 1, 64, 'max_dispatches');
+    const drained = await drainPendingRemoteQueueOnce(stateRoot, maxDispatches);
+    const counts = listPendingJobs({ stateRoot, state: 'active', limit: 1 }).counts;
+    return { action: 'drain', ...drained, counts };
+  }
+  throw new Error('action 必须是 list、status、cancel 或 drain。');
+}
+
+async function hasAnyStaticCapableOnlineHost(
+  hosts: Map<string, Host>,
+  args: Fields,
+  slotReq: SlotSchedulingRequest,
+): Promise<boolean> {
+  const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
+  const gpuApi = optionalString(args.gpu_api, 'gpu_api') ?? 'any';
+  const minGpuMem = integer(args.min_gpu_memory_gb, 0, 0, 1024, 'min_gpu_memory_gb');
+  const gpuModel = optionalString(args.gpu_model, 'gpu_model');
+  const includeOnDemand = args.include_on_demand !== false;
+  const includeCloud = args.include_cloud !== false;
+  const allowWake = args.allow_wake === true;
+
+  for (const host of hosts.values()) {
+    if (!includeCloud && host.source === 'companion_config') continue;
+    if (!includeOnDemand && host.metadata.availability_policy === 'on_demand') continue;
+    if (!cloudMatchesRequirements(host, requires, gpuApi, minGpuMem, gpuModel)) continue;
+    try {
+      assertStaticHostSlotCapacity(host, slotReq);
+    } catch {
+      continue;
+    }
+    if (host.isLocal) return true;
+    if ((await probeSsh(host, 2500)).online) return true;
+    if (allowWake && ['wol', 'gcp_instance'].includes(host.powerKind)) return true;
+  }
+  return false;
+}
+
+async function* resolveCandidateHostsForWorkload(
+  hosts: Map<string, Host>,
+  args: Fields,
+  slotReq: SlotSchedulingRequest,
+): AsyncGenerator<{ host: Host; selection?: HostSelectionInfo }> {
+  const id = string(args.host);
+  if (id !== 'auto') {
+    yield await resolveTargetHost(hosts, args, true, slotReq);
+    return;
+  }
+  if (args.allow_wake !== undefined && typeof args.allow_wake !== 'boolean') {
+    throw new Error('allow_wake 必须是布尔值。');
+  }
+  const allowWake = args.allow_wake === true;
+  const hasExplicitWakeWait = args.wake_wait_sec !== undefined;
+  const requestedWakeWait = hasExplicitWakeWait
+    ? integer(args.wake_wait_sec, 90, 0, 600, 'wake_wait_sec')
+    : undefined;
+  const ranked = await selectRemoteHost(hosts, {
+    ...args,
+    include_wakeable: allowWake || args.include_wakeable === true,
+  });
+  if (!ranked.candidates.length) {
+    if (await hasAnyStaticCapableOnlineHost(hosts, args, slotReq)) {
+      throw new LeaseConflictError({
+        conflictKind: 'all_candidates_busy',
+        waitReason: 'all_candidates_busy',
+        message: '所有符合筛选条件的在线算力节点当前存在活动租约或并发槽位已满，拒绝并发占用。',
+      });
+    }
+    throw new Error('没有符合筛选条件的可选远端主机。');
+  }
+  let yieldedOnline = false;
+  for (const candidate of ranked.candidates) {
+    const host = hosts.get(candidate.host_id);
+    if (!host) continue;
+    const probe = await probeSsh(host, 4000);
+    if (probe.online) {
+      yieldedOnline = true;
+      yield {
+        host,
+        selection: {
+          selected_by: ranked.source,
+          score: candidate.score,
+          selection_status: string(candidate.selection_status) ?? 'online',
+          woken: false,
+          ...(ranked.auto_prefer_applied
+            ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer }
+            : {}),
+        },
+      };
+    }
+  }
+  if (yieldedOnline) {
+    return;
+  }
+  if (allowWake) {
+    for (const candidate of ranked.candidates) {
+      const host = hosts.get(candidate.host_id);
+      if (!host || !['wol', 'gcp_instance'].includes(host.powerKind)) continue;
+      const effectiveWait = requestedWakeWait ?? host.wakeTimeoutSec;
+      let stopCascadeError: string | null = null;
+      try {
+        const wakeStartMs = Date.now();
+        const woken = await hostPower(
+          host,
+          { action: 'wake', wait_sec: effectiveWait, ...(args.force !== undefined ? { force: args.force } : {}) },
+          hosts,
+        );
+        const wokenOnline =
+          ('online' in woken && woken.online === true) ||
+          (effectiveWait === 0 && (await probeSsh(host, 4000)).online);
+        if (wokenOnline) {
+          yield {
+            host,
+            selection: {
+              selected_by: ranked.source,
+              score: candidate.score,
+              selection_status: string(candidate.selection_status) ?? 'wakeable',
+              woken: true,
+              wake_ms: Math.max(0, Date.now() - wakeStartMs),
+              ...(ranked.auto_prefer_applied
+                ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer }
+                : {}),
+            },
+          };
+          return;
+        }
+        if (woken.skipped_reason) {
+          stopCascadeError =
+            string(woken.message) || `已阻止自动唤醒备用机 ${host.id}（${String(woken.skipped_reason)}）。`;
+        } else if (woken.still_booting_possible === true) {
+          stopCascadeError =
+            string(woken.hint) ||
+            `主机 ${host.id} 已发送 WoL 魔术包，可能仍在冷启动窗口内，请用 remote_host_power(action="status") 复查后再决定是否切换备用机。`;
+        } else if ((await probeSsh(host, 3000)).online) {
+          yield {
+            host,
+            selection: {
+              selected_by: ranked.source,
+              score: candidate.score,
+              selection_status: string(candidate.selection_status) ?? 'wakeable',
+              woken: true,
+              wake_ms: Math.max(0, Date.now() - wakeStartMs),
+              ...(ranked.auto_prefer_applied
+                ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer }
+                : {}),
+            },
+          };
+          return;
+        }
+      } catch {
+        // Try next wakeable candidate.
+      }
+      if (stopCascadeError) {
+        throw new Error(stopCascadeError);
+      }
+    }
+    throw new Error('自动选机未能唤醒在线的远端主机。');
+  }
+  throw new Error('所有候选远端主机当前离线（如需自动唤醒可传 allow_wake: true）。');
+}
+
+async function startSingleRemoteJobOnHost(opts: {
+  host: Host;
+  selection?: HostSelectionInfo;
+  args: Fields;
+  slotReq: SlotSchedulingRequest;
+  argv: string[];
+  cwd?: string;
+  requires: string[];
+  explicitPrefer: string[];
+  jobTimeoutSec?: number;
+  jobIdleTimeoutSec?: number;
+  stateRoot?: string;
+}): Promise<Fields> {
+  const { host, selection, args, slotReq, argv, cwd, requires, explicitPrefer, jobTimeoutSec, jobIdleTimeoutSec, stateRoot } = opts;
+  const gatedCapacity = shouldGateHostCapacity(host, slotReq, args, true);
+  if (gatedCapacity) {
+    assertStaticHostSlotCapacity(host, slotReq);
+  }
+  const localReservation = gatedCapacity
+    ? await reserveLocalHostCapacity(host, slotReq, requires, stateRoot)
+    : null;
+  try {
+    const id = Date.now() + '-' + randomBytes(8).toString('hex');
+    const startedAt = new Date().toISOString();
+    const summary = redactRouteText(host, summarizeCommand(args));
+    const prefer = explicitPrefer.length ? explicitPrefer : (selection?.effective_prefer ?? []);
+    const autoPreferApplied = explicitPrefer.length === 0 && Boolean(selection?.auto_prefer_applied);
+    const taskCategory = classifyTaskCategory(summary, { argv, cwd, prefer, requires });
+    const defaultLeaseTtl = jobTimeoutSec ? Math.min(86_400, Math.max(3600, jobTimeoutSec + 300)) : 3600;
+    const policy = resolveHostSlotPolicy(host);
+    const autoDefaultLease =
+      Boolean(selection) ||
+      policy.maxSlots !== null ||
+      policy.exclusiveTags.length > 0 ||
+      slotReq.slotsExplicit ||
+      slotReq.exclusiveTagsExplicit ||
+      slotReq.exclusiveNode !== undefined;
+    const leaseSetup = await maybeAcquireLease(
+      host,
+      args,
+      defaultLeaseTtl,
+      'rc-job-' + id,
+      autoDefaultLease,
+      slotReq,
+      requires,
+    );
+    let response: Fields;
+    let channel: 'local' | 'lan' | 'tailscale_or_ssh' | null = host.isLocal ? 'local' : null;
+    try {
+      const started = await workerJsonWithChannel(host, 'start', {
+        id,
+        argv,
+        cwd,
+        started_at: startedAt,
+        summary,
+        ...(leaseSetup.lease ? { lease: leaseSetup.lease } : {}),
+        ...(jobTimeoutSec !== undefined ? { timeout: jobTimeoutSec } : {}),
+        ...(jobIdleTimeoutSec !== undefined ? { idle_timeout: jobIdleTimeoutSec } : {}),
+      });
+      response = started.value;
+      channel = started.channel;
+    } catch (err) {
+      if (leaseSetup.lease) await releaseFleetLease(leaseSetup.lease);
+      throw err;
+    }
+    const recordCapacity = gatedCapacity || Boolean(leaseSetup.lease);
+    const effExclNode = effectiveExclusiveNodeForHost(host, slotReq);
+    const effTags = effectiveExclusiveTagsForHost(host, slotReq, requires);
+    const hostSecrets = hostPrivateSecrets(host);
+    const prov = resolveOriginProvenance(args);
+    matrixBus.startPane(
+      {
+        paneId: 'rc-job-' + id,
+        executedOn: host.id,
+        routeChannel: host.isLocal ? 'local' : 'job',
+        originCarrier: prov.originCarrier,
+        originContext: prov.originContext || (cwd ? path.basename(cwd) : null),
+        taskCategory,
+        commandSummary: summary,
+        startedAt,
+        woken: selection?.woken === true,
+      },
+      hostSecrets,
+    );
+    trackMatrixBackgroundJob(id, host.id);
+    registerInflightRemoteJob(
+      {
+        job_id: id,
+        run_id: 'rc-job-' + id,
+        kind: 'job',
+        host_id: host.id,
+        started_at: startedAt,
+        summary,
+        cwd,
+        origin_node: prov.originNode,
+        origin_carrier: prov.originCarrier,
+        origin_context: prov.originContext ?? undefined,
+        route_channel: channel,
+        woken: selection?.woken === true,
+        ...(recordCapacity
+          ? {
+              slots: slotReq.slots,
+              exclusive_node: effExclNode,
+              exclusive_tags: effTags,
+            }
+          : {}),
+        ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
+      },
+      stateRoot,
+    );
+    releaseLocalHostReservation(localReservation);
+    await recordFleetRunHistory(host, {
+      runId: 'rc-job-' + id,
+      status: 'started',
+      summary,
+      cwd,
+      exitCode: null,
+      timedOut: false,
+      stateRoot,
+      startedAt,
+      finishedAt: startedAt,
+      dispatchId: leaseSetup.lease?.lease_id,
+      score: selection?.score,
+      requires,
+      prefer,
+      autoPreferApplied,
+      taskCategory,
+      originNode: prov.originNode,
+      originCarrier: prov.originCarrier,
+      originContext: prov.originContext ?? undefined,
+      routeChannel: channel,
+      woken: selection?.woken === true,
+      wakeMs: selection?.wake_ms,
+      isBackgroundOrRepoJob: true,
+    });
+    return {
+      ...response,
+      host_id: host.id,
+      ...(slotReq.slotsExplicit || policy.maxSlots !== null ? { slots: slotReq.slots } : {}),
+      ...(effTags.length > 0 && (slotReq.exclusiveTagsExplicit || policy.exclusiveTags.length > 0)
+        ? { exclusive_tags: effTags }
+        : {}),
+      ...(jobTimeoutSec !== undefined ? { timeout_sec: jobTimeoutSec } : {}),
+      ...(jobIdleTimeoutSec !== undefined ? { idle_timeout_sec: jobIdleTimeoutSec } : {}),
+      ...(selection ? { selection } : {}),
+      ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
+      ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
+      _internal_host: host,
+      _internal_lease_handle: leaseSetup.lease,
+    };
+  } finally {
+    releaseLocalHostReservation(localReservation);
+  }
+}
+
+function buildQueuedJobResponse(enq: ReturnType<typeof enqueuePendingJob>, waitReason: string, extra: Fields = {}): Fields {
+  return {
+    ...extra,
+    status: enq.entry.state,
+    queued: enq.entry.state === 'queued' || enq.entry.state === 'claiming',
+    deduplicated: enq.deduplicated,
+    queue_id: enq.entry.queue_id,
+    position: enq.position,
+    target_host: enq.entry.target_host,
+    slots: enq.entry.slots,
+    exclusive_node: enq.entry.exclusive_node,
+    exclusive_tags: enq.entry.exclusive_tags,
+    priority: enq.entry.priority,
+    wait_reason: enq.entry.wait_reason ?? waitReason,
+    expires_at: enq.entry.expires_at,
+    ...(enq.entry.dispatched_job_id
+      ? { job_id: enq.entry.dispatched_job_id, host_id: enq.entry.dispatched_host_id }
+      : {}),
+    hint: `目标算力槽位当前繁忙（${enq.entry.wait_reason ?? waitReason}），已进入守护进程持久化队列 ${enq.entry.queue_id}，槽位释放后将自动后台投递；可用 remote_queue(action="status", queue_id="${enq.entry.queue_id}") 查询进度。`,
+  };
+}
+
+async function dispatchRemoteJobStartWithQueue(
+  hosts: Map<string, Host>,
+  args: Fields,
+  blacklist: unknown,
+  stateRoot?: string,
+  skipEnqueue = false,
+): Promise<Fields> {
+  const slotReq = parseSlotAndQueueArgs(args, true);
+  const argv = commandArguments(args, blacklist, false);
+  const cwd = optionalString(args.cwd, 'cwd');
+  const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
+  const explicitPrefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
+  const jobTimeoutSec =
+    args.timeout_sec === undefined
+      ? undefined
+      : integer(args.timeout_sec, 3600, 1, 86_400, 'timeout_sec');
+  const jobIdleTimeoutSec =
+    args.idle_timeout_sec === undefined
+      ? undefined
+      : integer(args.idle_timeout_sec, 600, 5, 86_400, 'idle_timeout_sec');
+
+  const requestedHostId = string(args.host);
+  if (requestedHostId !== 'auto') {
+    const explicitHost =
+      requestedHostId && HOST_ID.test(requestedHostId) && !isIP(requestedHostId)
+        ? hosts.get(requestedHostId) ??
+          (requestedHostId === 'local'
+            ? [...hosts.values()].find((entry) => entry.isLocal)
+            : undefined)
+        : undefined;
+    if (!explicitHost) throw new Error('host 必须是已批准且启用的 host_id。');
+    if (shouldGateHostCapacity(explicitHost, slotReq, args, true)) {
+      assertStaticHostSlotCapacity(explicitHost, slotReq);
+    }
+  }
+
+  let lastConflict: LeaseConflictError | null = null;
+  try {
+    for await (const { host, selection } of resolveCandidateHostsForWorkload(hosts, args, slotReq)) {
+      try {
+        return await startSingleRemoteJobOnHost({
+          host,
+          selection,
+          args,
+          slotReq,
+          argv,
+          cwd,
+          requires,
+          explicitPrefer,
+          jobTimeoutSec,
+          jobIdleTimeoutSec,
+          stateRoot,
+        });
+      } catch (err) {
+        if (err instanceof LeaseConflictError) {
+          lastConflict = err;
+          continue;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    if (err instanceof LeaseConflictError) {
+      lastConflict = err;
+    } else {
+      throw err;
+    }
+  }
+
+  if (lastConflict) {
+    if (slotReq.queueIfBusy && !skipEnqueue) {
+      const prov = resolveOriginProvenance(args);
+      const payload: Fields = { ...args };
+      delete payload.idempotency_key;
+      const enq = enqueuePendingJob(
+        {
+          kind: 'remote_job_start',
+          targetHost: requestedHostId || 'auto',
+          priority: slotReq.priority,
+          slots: slotReq.slots,
+          exclusiveNode: slotReq.exclusiveNode ?? false,
+          exclusiveTags: slotReq.exclusiveTags,
+          requires,
+          prefer: explicitPrefer,
+          payload,
+          waitReason: lastConflict.waitReason,
+          summary: summarizeCommand(args) || 'remote_job_start',
+          idempotencyKey: slotReq.idempotencyKey,
+          queueTtlSec: slotReq.queueTtlSec,
+          originCarrier: prov.originCarrier,
+          originContext: prov.originContext,
+        },
+        stateRoot,
+      );
+      refreshBridgeQueueCount(stateRoot);
+      return buildQueuedJobResponse(enq, lastConflict.waitReason);
+    }
+    throw lastConflict;
+  }
+  throw new Error('没有符合筛选条件的可选远端主机。');
+}
+
+async function dispatchRemoteRepoRunWithQueue(
+  hosts: Map<string, Host>,
+  args: Fields,
+  blacklist: unknown,
+  stateRoot?: string,
+  skipEnqueue = false,
+): Promise<Fields> {
+  const mode = optionalString(args.mode, 'mode') ?? 'sync';
+  if (mode !== 'sync' && mode !== 'job') {
+    throw new Error('mode 必须是 sync 或 job。');
+  }
+  const slotReq = parseSlotAndQueueArgs(args, mode === 'job');
+  const repoName = requiredString(args.repo_name, 'repo_name');
+  if (
+    !/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,120}$/.test(repoName) ||
+    repoName.includes('..') ||
+    repoName.includes('//') ||
+    repoName.endsWith('/')
+  ) {
+    throw new Error('repo_name 格式无效。');
+  }
+  const gitRef = optionalString(args.git_ref, 'git_ref');
+  if (
+    gitRef !== undefined &&
+    (!/^(?!-)[A-Za-z0-9._\/@^~-]{1,120}$/.test(gitRef) || gitRef.includes('..') || /\s/.test(gitRef))
+  ) {
+    throw new Error('git_ref 格式无效。');
+  }
+  const remoteUrl = optionalString(args.remote_url, 'remote_url');
+  if (
+    remoteUrl !== undefined &&
+    !/^(?:https:\/\/|ssh:\/\/|git@[A-Za-z0-9._-]+:)[^\s\0]+$/.test(remoteUrl)
+  ) {
+    throw new Error('remote_url 格式无效。');
+  }
+  if (args.keep_worktree !== undefined && typeof args.keep_worktree !== 'boolean') {
+    throw new Error('keep_worktree 必须是布尔值。');
+  }
+  optionalString(args.cwd, 'cwd');
+  commandArguments(args, blacklist, true);
+  if (mode === 'sync') {
+    integer(args.timeout_sec, 120, 1, 600, 'timeout_sec');
+  } else if (args.timeout_sec !== undefined) {
+    integer(args.timeout_sec, 3600, 1, 86_400, 'timeout_sec');
+  }
+  if (args.idle_timeout_sec !== undefined) {
+    if (mode === 'job') integer(args.idle_timeout_sec, 600, 5, 86_400, 'idle_timeout_sec');
+    else integer(args.idle_timeout_sec, 60, 1, 600, 'idle_timeout_sec');
+  }
+  integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
+  const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
+  const explicitPrefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
+
+  const requestedHostId = string(args.host);
+  if (requestedHostId !== 'auto') {
+    const explicitHost =
+      requestedHostId && HOST_ID.test(requestedHostId) && !isIP(requestedHostId)
+        ? hosts.get(requestedHostId) ??
+          (requestedHostId === 'local'
+            ? [...hosts.values()].find((entry) => entry.isLocal)
+            : undefined)
+        : undefined;
+    if (!explicitHost) throw new Error('host 必须是已批准且启用的 host_id。');
+    if (shouldGateHostCapacity(explicitHost, slotReq, args, mode === 'job')) {
+      assertStaticHostSlotCapacity(explicitHost, slotReq);
+    }
+  }
+
+  let lastConflict: LeaseConflictError | null = null;
+  try {
+    for await (const { host, selection } of resolveCandidateHostsForWorkload(hosts, args, slotReq)) {
+      try {
+        return await executeRepoRun(host, args, blacklist, selection, slotReq, stateRoot);
+      } catch (err) {
+        if (err instanceof LeaseConflictError) {
+          lastConflict = err;
+          continue;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    if (err instanceof LeaseConflictError) {
+      lastConflict = err;
+    } else {
+      throw err;
+    }
+  }
+
+  if (lastConflict) {
+    if (mode === 'job' && slotReq.queueIfBusy && !skipEnqueue) {
+      const prov = resolveOriginProvenance(args, path.basename(repoName));
+      const payload: Fields = { ...args, mode: 'job' };
+      delete payload.idempotency_key;
+      const enq = enqueuePendingJob(
+        {
+          kind: 'remote_repo_job',
+          targetHost: requestedHostId || 'auto',
+          priority: slotReq.priority,
+          slots: slotReq.slots,
+          exclusiveNode: slotReq.exclusiveNode ?? false,
+          exclusiveTags: slotReq.exclusiveTags,
+          requires,
+          prefer: explicitPrefer,
+          payload,
+          waitReason: lastConflict.waitReason,
+          summary: `${repoName}: ${summarizeCommand(args)}`.slice(0, 160),
+          idempotencyKey: slotReq.idempotencyKey,
+          queueTtlSec: slotReq.queueTtlSec,
+          originCarrier: prov.originCarrier,
+          originContext: prov.originContext,
+        },
+        stateRoot,
+      );
+      refreshBridgeQueueCount(stateRoot);
+      return buildQueuedJobResponse(enq, lastConflict.waitReason, {
+        repo_name: repoName,
+        mode: 'job',
+      });
+    }
+    throw lastConflict;
+  }
+  throw new Error('没有符合筛选条件的可选远端主机。');
+}
+
 async function resolveTargetHost(
   hosts: Map<string, Host>,
   args: Fields,
   allowAuto: boolean,
+  slotReq?: SlotSchedulingRequest,
 ): Promise<{ host: Host; selection?: HostSelectionInfo }> {
   const id = string(args.host);
   if (args.allow_wake !== undefined && typeof args.allow_wake !== 'boolean') {
@@ -1941,24 +3043,42 @@ async function resolveTargetHost(
       include_wakeable: allowWake || args.include_wakeable === true,
     });
     if (!ranked.candidates.length) {
+      if (slotReq && (await hasAnyStaticCapableOnlineHost(hosts, args, slotReq))) {
+        throw new LeaseConflictError({
+          conflictKind: 'all_candidates_busy',
+          waitReason: 'all_candidates_busy',
+          message: '目标主机存在活动租约或并发槽位已满，拒绝并发占用。',
+        });
+      }
       throw new Error('没有符合筛选条件的可选远端主机。');
     }
+    const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
+    let firstBusyOnline: { host: Host; selection: HostSelectionInfo } | null = null;
     for (const candidate of ranked.candidates) {
       const host = hosts.get(candidate.host_id);
       if (!host) continue;
       const probe = await probeSsh(host, 4000);
       if (probe.online) {
-        return {
-          host,
-          selection: {
-            selected_by: ranked.source,
-            score: candidate.score,
-            selection_status: string(candidate.selection_status) ?? 'online',
-            woken: false,
-            ...(ranked.auto_prefer_applied ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer } : {}),
-          },
+        const selection: HostSelectionInfo = {
+          selected_by: ranked.source,
+          score: candidate.score,
+          selection_status: string(candidate.selection_status) ?? 'online',
+          woken: false,
+          ...(ranked.auto_prefer_applied ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer } : {}),
         };
+        if (
+          slotReq &&
+          shouldGateHostCapacity(host, slotReq, args, false) &&
+          !canHostAdmitLocally(host, slotReq, requires)
+        ) {
+          if (!firstBusyOnline) firstBusyOnline = { host, selection };
+          continue;
+        }
+        return { host, selection };
       }
+    }
+    if (firstBusyOnline) {
+      return firstBusyOnline;
     }
     if (allowWake) {
       for (const candidate of ranked.candidates) {
@@ -2065,6 +3185,8 @@ async function executeRepoRun(
   args: Fields,
   blacklist: unknown,
   selection?: HostSelectionInfo,
+  providedSlotReq?: SlotSchedulingRequest,
+  stateRoot?: string,
 ): Promise<Fields> {
   const repoName = requiredString(args.repo_name, 'repo_name');
   if (!/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,120}$/.test(repoName) || repoName.includes('..') || repoName.includes('//') || repoName.endsWith('/')) {
@@ -2082,6 +3204,7 @@ async function executeRepoRun(
   if (mode !== 'sync' && mode !== 'job') {
     throw new Error('mode 必须是 sync 或 job。');
   }
+  const slotReq = providedSlotReq ?? parseSlotAndQueueArgs(args, mode === 'job');
   if (args.keep_worktree !== undefined && typeof args.keep_worktree !== 'boolean') {
     throw new Error('keep_worktree 必须是布尔值。');
   }
@@ -2115,7 +3238,40 @@ async function executeRepoRun(
   const autoPreferApplied = explicitPrefer.length === 0 && Boolean(selection?.auto_prefer_applied);
   const taskCategory = classifyTaskCategory(summary, { argv, cwd: repoName, prefer, requires });
   const hostSecrets = hostPrivateSecrets(host);
-  const leaseSetup = await maybeAcquireLease(host, args, defaultTtl, mode === 'job' ? 'rc-repo-job-' + jobId : 'rc-repo', Boolean(selection));
+  const gatedRepoCapacity = shouldGateHostCapacity(host, slotReq, args, mode === 'job');
+  if (gatedRepoCapacity) {
+    assertStaticHostSlotCapacity(host, slotReq);
+  }
+  const localRepoReservation = gatedRepoCapacity
+    ? await reserveLocalHostCapacity(host, slotReq, requires, stateRoot)
+    : null;
+  const policy = resolveHostSlotPolicy(host);
+  const autoDefaultLease =
+    Boolean(selection) ||
+    (mode === 'job' &&
+      (policy.maxSlots !== null ||
+        policy.exclusiveTags.length > 0 ||
+        slotReq.slotsExplicit ||
+        slotReq.exclusiveTagsExplicit ||
+        slotReq.exclusiveNode !== undefined));
+  let leaseSetup: { lease?: LeaseHandle; skippedReason?: string } = {};
+  try {
+    leaseSetup = await maybeAcquireLease(
+      host,
+      args,
+      defaultTtl,
+      mode === 'job' ? 'rc-repo-job-' + jobId : 'rc-repo',
+      autoDefaultLease,
+      slotReq,
+      requires,
+    );
+  } catch (err) {
+    releaseLocalHostReservation(localRepoReservation);
+    throw err;
+  }
+  const recordRepoCapacity = gatedRepoCapacity || Boolean(leaseSetup.lease);
+  const repoEffectiveExclNode = effectiveExclusiveNodeForHost(host, slotReq);
+  const repoEffectiveTags = effectiveExclusiveTagsForHost(host, slotReq, requires);
   const workerTimeout = mode === 'job' ? 90_000 : (timeout + 60) * 1000;
   let leaseReleased: boolean | undefined;
   const syncRepoRunId = 'rc-repo-' + randomBytes(6).toString('hex');
@@ -2136,20 +3292,34 @@ async function executeRepoRun(
       },
       hostSecrets,
     );
-    registerInflightRemoteJob({
-      job_id: syncRepoRunId,
-      run_id: syncRepoRunId,
-      kind: 'repo_sync',
-      host_id: host.id,
-      started_at: startedAt,
-      summary,
-      cwd: repoName,
-      origin_node: provEarly.originNode,
-      origin_carrier: provEarly.originCarrier,
-      origin_context: provEarly.originContext ?? undefined,
-      route_channel: host.isLocal ? 'local' : null,
-      woken: selection?.woken === true,
-    });
+    registerInflightRemoteJob(
+      {
+        job_id: syncRepoRunId,
+        run_id: syncRepoRunId,
+        kind: 'repo_sync',
+        host_id: host.id,
+        started_at: startedAt,
+        summary,
+        cwd: repoName,
+        origin_node: provEarly.originNode,
+        origin_carrier: provEarly.originCarrier,
+        origin_context: provEarly.originContext ?? undefined,
+        route_channel: host.isLocal ? 'local' : null,
+        woken: selection?.woken === true,
+        ...(recordRepoCapacity
+          ? {
+              slots: slotReq.slots,
+              exclusive_node: repoEffectiveExclNode,
+              exclusive_tags: repoEffectiveTags,
+              ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
+            }
+          : {}),
+      },
+      stateRoot,
+    );
+    if (recordRepoCapacity) {
+      releaseLocalHostReservation(localRepoReservation);
+    }
     recordBridgeDispatchAndNotify(
       {
         run_id: syncRepoRunId,
@@ -2167,7 +3337,7 @@ async function executeRepoRun(
         woken: selection?.woken === true,
         fallback: false,
       },
-      { isBackgroundOrRepoJob: true },
+      { stateRoot, isBackgroundOrRepoJob: true },
     );
   }
 
@@ -2215,20 +3385,32 @@ async function executeRepoRun(
         hostSecrets,
       );
       trackMatrixBackgroundJob(jobId, host.id);
-      registerInflightRemoteJob({
-        job_id: jobId,
-        run_id: 'rc-job-' + jobId,
-        kind: 'repo_job',
-        host_id: host.id,
-        started_at: startedAt,
-        summary,
-        cwd: repoName,
-        origin_node: prov.originNode,
-        origin_carrier: prov.originCarrier,
-        origin_context: prov.originContext ?? undefined,
-        route_channel: channel,
-        woken: selection?.woken === true,
-      });
+      registerInflightRemoteJob(
+        {
+          job_id: jobId,
+          run_id: 'rc-job-' + jobId,
+          kind: 'repo_job',
+          host_id: host.id,
+          started_at: startedAt,
+          summary,
+          cwd: repoName,
+          origin_node: prov.originNode,
+          origin_carrier: prov.originCarrier,
+          origin_context: prov.originContext ?? undefined,
+          route_channel: channel,
+          woken: selection?.woken === true,
+          ...(recordRepoCapacity
+            ? {
+                slots: slotReq.slots,
+                exclusive_node: repoEffectiveExclNode,
+                exclusive_tags: repoEffectiveTags,
+              }
+            : {}),
+          ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
+        },
+        stateRoot,
+      );
+      releaseLocalHostReservation(localRepoReservation);
       await recordFleetRunHistory(host, {
         runId: 'rc-job-' + jobId,
         status: 'started',
@@ -2236,6 +3418,7 @@ async function executeRepoRun(
         cwd: repoName,
         exitCode: null,
         timedOut: false,
+        stateRoot,
         startedAt,
         finishedAt: startedAt,
         dispatchId: leaseSetup.lease?.lease_id,
@@ -2257,11 +3440,14 @@ async function executeRepoRun(
         host_id: host.id,
         repo_name: repoName,
         mode,
+        ...(slotReq.slotsExplicit || policy.maxSlots !== null ? { slots: slotReq.slots } : {}),
         ...(jobTimeoutSec !== undefined ? { timeout_sec: jobTimeoutSec } : {}),
         ...(idleTimeout !== undefined ? { idle_timeout_sec: idleTimeout } : {}),
         ...(selection ? { selection } : {}),
         ...(leaseSetup.lease ? { lease_id: leaseSetup.lease.lease_id } : {}),
         ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
+        _internal_host: host,
+        _internal_lease_handle: leaseSetup.lease,
       };
     }
     const timedOut =
@@ -2298,7 +3484,8 @@ async function executeRepoRun(
             typeof response.stdout === 'string' ? response.stdout : '',
             hostSecrets,
           );
-    unregisterInflightRemoteJob(syncRepoRunId);
+    unregisterInflightRemoteJob(syncRepoRunId, stateRoot);
+    releaseLocalHostReservation(localRepoReservation);
     matrixBus.completePane({
       paneId: syncRepoRunId,
       status: finalStatus,
@@ -2316,6 +3503,7 @@ async function executeRepoRun(
       timedOut,
       timeoutReason,
       failureExcerpt,
+      stateRoot,
       startedAt,
       finishedAt,
       dispatchId: leaseSetup.lease?.lease_id,
@@ -2335,6 +3523,9 @@ async function executeRepoRun(
     if (leaseSetup.lease) {
       leaseReleased = await releaseFleetLease(leaseSetup.lease);
     }
+    if (recordRepoCapacity) {
+      scheduleImmediatePendingQueueDrain(stateRoot);
+    }
     return {
       ...response,
       host_id: host.id,
@@ -2346,8 +3537,9 @@ async function executeRepoRun(
       ...(leaseSetup.skippedReason ? { lease_skipped_reason: leaseSetup.skippedReason } : {}),
     };
   } catch (err) {
+    releaseLocalHostReservation(localRepoReservation);
     if (mode === 'sync' && !repoSyncRecorded) {
-      unregisterInflightRemoteJob(syncRepoRunId);
+      unregisterInflightRemoteJob(syncRepoRunId, stateRoot);
       const failAt = new Date().toISOString();
       const errMsg = err instanceof Error ? err.message : String(err);
       const isOuterTimeout = /远端操作超时/.test(errMsg);
@@ -2378,17 +3570,21 @@ async function executeRepoRun(
           ...(failReason ? { timeout_reason: failReason } : {}),
           failure_excerpt: extractFailureExcerpt(errMsg, '', hostSecrets),
         },
-        { isBackgroundOrRepoJob: true },
+        { stateRoot, isBackgroundOrRepoJob: true },
       );
     }
     if (leaseSetup.lease) {
       await releaseFleetLease(leaseSetup.lease);
+    }
+    if (mode === 'sync' && recordRepoCapacity) {
+      scheduleImmediatePendingQueueDrain(stateRoot);
     }
     throw err;
   }
 }
 
 async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
+  const slotReq = parseSlotAndQueueArgs({ ...args, queue_if_busy: undefined }, false);
   const requires = stringList(args.requires, 'requires');
   const explicitPrefer = stringList(args.prefer, 'prefer');
   const cmdHint = summarizeCommand(args);
@@ -2418,6 +3614,11 @@ async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
     if (gpuApi !== 'any') cliArgs.push('--gpu-api', gpuApi);
     if (minGpuMem > 0) cliArgs.push('--min-gpu-memory-gb', String(minGpuMem));
     if (gpuModel) cliArgs.push('--gpu-model', gpuModel);
+    if (slotReq.slotsExplicit) cliArgs.push('--slots', String(slotReq.slots));
+    if (slotReq.exclusiveNode === true) cliArgs.push('--exclusive-node');
+    if (slotReq.exclusiveTagsExplicit && slotReq.exclusiveTags.length > 0) {
+      cliArgs.push('--exclusive-tags', slotReq.exclusiveTags.join(','));
+    }
     if (includeOnDemand) cliArgs.push('--include-on-demand');
     if (includeWakeable) cliArgs.push('--include-wakeable');
     const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
@@ -2431,12 +3632,19 @@ async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
           const id = string(entry.node_id);
           const host = id ? hosts.get(id) : undefined;
           if (!host || host.source === 'companion_config') continue;
+          try {
+            assertStaticHostSlotCapacity(host, slotReq);
+          } catch {
+            continue;
+          }
           fleetIds.add(host.id);
           const summary = hostSummary(host);
+          const rawScore = typeof entry.score === 'number' ? entry.score : 0;
+          const locallyBusy = !canHostAdmitLocally(host, slotReq, requires);
           candidates.push({
             ...summary,
             selection_status: string(entry.selection_status) ?? 'online',
-            score: typeof entry.score === 'number' ? entry.score : 0,
+            score: locallyBusy ? rawScore - 5000 : rawScore,
             score_breakdown: object(entry.score_breakdown),
             network_tier: string(entry.network_tier) ?? summary.network_tier,
             site: string(entry.site) ?? summary.site,
@@ -2451,8 +3659,17 @@ async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
       if (host.source === 'companion_config') continue;
       if (!includeOnDemand && host.metadata.availability_policy === 'on_demand') continue;
       if (!cloudMatchesRequirements(host, requires, gpuApi, minGpuMem, gpuModel)) continue;
+      try {
+        assertStaticHostSlotCapacity(host, slotReq);
+      } catch {
+        continue;
+      }
       const status = host.metadata.availability_policy === 'on_demand' ? 'on_demand_stale' : 'online';
-      candidates.push(fallbackScoreHost(host, prefer, status));
+      const scored = fallbackScoreHost(host, prefer, status);
+      if (!canHostAdmitLocally(host, slotReq, requires)) {
+        scored.score -= 5000;
+      }
+      candidates.push(scored);
     }
   }
 
@@ -2460,7 +3677,16 @@ async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
     for (const host of hosts.values()) {
       if (host.source !== 'companion_config' || fleetIds.has(host.id)) continue;
       if (!cloudMatchesRequirements(host, requires, gpuApi, minGpuMem, gpuModel)) continue;
-      candidates.push(fallbackScoreHost(host, prefer, 'cloud'));
+      try {
+        assertStaticHostSlotCapacity(host, slotReq);
+      } catch {
+        continue;
+      }
+      const scored = fallbackScoreHost(host, prefer, 'cloud');
+      if (!canHostAdmitLocally(host, slotReq, requires)) {
+        scored.score -= 5000;
+      }
+      candidates.push(scored);
     }
   }
 
@@ -2929,6 +4155,48 @@ export function remoteTools(
     default: 'wsl',
     description: '可选执行轨道：默认 "wsl"（POSIX / WSL2 Linux 默认主轨）；对 Windows+WSL2 双轨主机传 "windows" 时经 WSLInterop 安全调用 Windows PowerShell 并共用同一把单机 Fleet 租约。',
   };
+  const slotProps: Fields = {
+    slots: {
+      type: 'integer',
+      minimum: 1,
+      maximum: 64,
+      default: 1,
+      description: '请求的并发资源槽位数（1–64，默认 1；节点按 max_slots 总容量准入）。',
+    },
+    exclusive_tags: {
+      type: 'array',
+      items: text,
+      description: '可选互斥资源标签（如 tart、cuda-exclusive、hyper-v、gui-session；同节点不允许两个活动任务持有相同互斥标签）。',
+    },
+    exclusive_node: {
+      type: 'boolean',
+      description: '设为 true 时要求整机独占（无其他活动槽位才准入）；多槽位主机默认 false 允许共享槽位并发。',
+    },
+    priority: {
+      type: 'integer',
+      minimum: 0,
+      maximum: 1000,
+      default: 300,
+      description: '租约与排队消费优先级（0–1000，数值越大越优先投递，默认 300）。',
+    },
+  };
+  const queueProps: Fields = {
+    queue_if_busy: {
+      type: 'boolean',
+      description: '设为 true 时，若目标主机（或 host="auto" 的所有匹配在线主机）槽位已满或存在互斥标签冲突，不报错退出，而是写入守护进程持久化等待队列并在槽位释放后自动投递。',
+    },
+    idempotency_key: {
+      type: 'string',
+      description: '可选排队幂等键（最长 160 字符）：重复提交相同键时直接返回已有排队/已投递记录，防止重复入队。',
+    },
+    queue_ttl_sec: {
+      type: 'integer',
+      minimum: MIN_QUEUE_TTL_SEC,
+      maximum: MAX_QUEUE_TTL_SEC,
+      default: DEFAULT_QUEUE_TTL_SEC,
+      description: '排队等待最大存活秒数（超时未获得槽位将自动标记为 expired）。',
+    },
+  };
   const selectionProps: Fields = {
     requires: requiresProp,
     prefer: preferProp,
@@ -2944,6 +4212,7 @@ export function remoteTools(
     force: { type: 'boolean', description: '仅在确需同时唤醒多台 WoL 主机时传 true；默认 false 会在前一台 WoL 主机冷启动窗口或刚上线时阻止并行唤醒备用机。' },
     acquire_lease: bool,
     lease_ttl_sec: numeric(60, 86400),
+    ...slotProps,
   };
   function tool(name: string, description: string, readOnlyHint: boolean, destructiveHint: boolean,
     properties: Fields, required: string[] = ['host'], schema: Fields = {}, allowAutoHost = false) {
@@ -2961,7 +4230,7 @@ export function remoteTools(
 
   return [
     tool('list_remote_hosts', '发现已批准的远端及宿主机算力，可选探测连通性与 Tailscale。', true, false, { probe: bool }, []),
-    tool('select_remote_host', '基于能力、专长标签、内存/GPU 需求与网络局部性筛选并排序最佳远端算力节点（优先复用 opl-fleet 评分，不可用时回退本地注册表评分）。', true, false,
+    tool('select_remote_host', '基于能力、专长标签、并发槽位/互斥标签需求、内存/GPU 需求与网络局部性筛选并排序最佳远端算力节点（优先复用 opl-fleet 评分，不可用时回退本地注册表评分）。', true, false,
       {
         requires: requiresProp,
         prefer: preferProp,
@@ -2972,6 +4241,7 @@ export function remoteTools(
         include_on_demand: bool,
         include_wakeable: bool,
         include_cloud: bool,
+        ...slotProps,
       }, []),
     tool('remote_host_power', '查询、唤醒或停止登记主机。stop 会停止 GCP 虚拟机或令 Fleet 主机休眠，先获得用户确认。WoL 主机冷启动一般需 40–90 秒（省略 wait_sec 时默认按节点 wake_timeout_seconds 即 90s 等待）；禁止同轮并发唤醒多台主机，也禁止在原主机冷启动超时后未等 status 复查就直接唤醒备用机（除非显式传 force=true）。',
       false, false, {
@@ -2979,7 +4249,7 @@ export function remoteTools(
         wait_sec: { type: 'integer', minimum: 0, maximum: 600, default: 90, description: '唤醒后等待 SSH 就绪的秒数（省略时优先使用节点 wake_timeout_seconds，WoL 默认 90s）。' },
         force: { type: 'boolean', description: '仅在确需同时唤醒多台 WoL 主机时传 true；默认 false 会在前一台 WoL 主机冷启动窗口或刚上线时阻止并行唤醒备用机。' },
       }, ['host', 'action']),
-    tool('remote_exec', '免弹窗在已批准目标节点或宿主机本机（传 host="local" 或本机 host_id）直接执行命令（含 git fetch/pull/push、gh CLI、联网请求、127.0.0.1 回环/Socket 测试、swift/xcodebuild 编译等，优先替代会触发确认弹窗的联网 Shell 或 git_push；远端经 SSH，本机直接在宿主机执行；Windows+WSL2 主机可通过 runtime="windows" 经 WSLInterop 调用原生 PowerShell 并共享单机租约）。提供 argv（推荐）或 command（二选一），支持自适应超时、idle_timeout_sec 输出保活、auto_promote_to_job 超时自动转后台、host="auto" 一键选机与 allow_wake=true 自动唤醒。',
+    tool('remote_exec', '免弹窗在已批准目标节点或宿主机本机（传 host="local" 或本机 host_id）直接执行命令（含 git fetch/pull/push、gh CLI、联网请求、127.0.0.1 回环/Socket 测试、swift/xcodebuild 编译等，优先替代会触发确认弹窗的联网 Shell 或 git_push；远端经 SSH，本机直接在宿主机执行；Windows+WSL2 主机可通过 runtime="windows" 经 WSLInterop 调用原生 PowerShell 并共享单机租约）。提供 argv（推荐）或 command（二选一），支持自适应超时、idle_timeout_sec 输出保活、auto_promote_to_job 超时自动转后台、多槽位/互斥标签准入、host="auto" 一键选机与 allow_wake=true 自动唤醒。',
       false, true, {
         command: { type: 'string', description: commandDesc },
         argv: argvProp,
@@ -2992,15 +4262,16 @@ export function remoteTools(
         max_output_bytes: numeric(1, MAX_OUTPUT, 32768),
         ...selectionProps,
       }, ['host'], {}, true),
-    tool('remote_job_start', '启动可在断连后继续运行的远端后台任务。支持可选 timeout_sec / idle_timeout_sec、host="auto" 一键选机（默认自动申请并在结束/终止后释放 Fleet 租约）与 allow_wake=true 自动唤醒。', false, true,
+    tool('remote_job_start', '启动可在断连后继续运行的远端后台任务。支持并发槽位 slots / 互斥标签 exclusive_tags、忙时自动排队 queue_if_busy=true、timeout_sec / idle_timeout_sec、host="auto" 一键选机（默认自动申请并在结束/终止后释放 Fleet 租约）与 allow_wake=true 自动唤醒。', false, true,
       {
         command: { type: 'string', description: '要在后台启动的 shell 命令字符串。' },
         cwd: text,
         timeout_sec: { type: 'integer', minimum: 1, maximum: 86400, description: '可选后台任务总墙钟超时秒数（省略则不限总时长）。' },
         idle_timeout_sec: { type: 'integer', minimum: 5, maximum: 86400, description: '可选后台任务静默无输出超时秒数（日志持续增长期间自动续命）。' },
         ...selectionProps,
+        ...queueProps,
       }, ['host', 'command'], {}, true),
-    tool('remote_repo_run', '在远端隔离 git worktree 中执行指定 Git 引用的代码切片任务（fetch + detached worktree + sync 执行并自动清理，或 mode="job" 转后台任务）；提供 argv（推荐）或 command（二选一），host="auto" 时默认自动申请并在完成后释放 Fleet 租约，显式 host 亦支持 allow_wake=true 自动唤醒。',
+    tool('remote_repo_run', '在远端隔离 git worktree 中执行指定 Git 引用的代码切片任务（fetch + detached worktree + sync 执行并自动清理，或 mode="job" 转后台任务并支持 queue_if_busy=true 忙时自动入队）；提供 argv（推荐）或 command（二选一），host="auto" 时默认自动申请并在完成后释放 Fleet 租约，显式 host 亦支持 allow_wake=true 自动唤醒。',
       false, true, {
         repo_name: text,
         git_ref: text,
@@ -3014,10 +4285,35 @@ export function remoteTools(
         idle_timeout_sec: { type: 'integer', minimum: 1, maximum: 86400, description: '可选静默无输出超时秒数（sync 模式 1–600，job 模式 5–86400）。' },
         max_output_bytes: numeric(1, MAX_OUTPUT, 32768),
         ...selectionProps,
+        ...queueProps,
       }, ['host', 'repo_name'], {}, true),
-    tool('remote_job_status', '查看远端任务状态与日志，使用 next_offset 增量读取 stdout。任务终态时自动补录运行历史并释放关联租约。', true, false,
+    tool('remote_queue', '查询、取消或主动触发消费守护进程持久化等待队列（pending_queue，用于 queue_if_busy=true 入队的远端后台任务）。', false, false,
+      {
+        action: {
+          type: 'string',
+          enum: ['list', 'status', 'cancel', 'drain'],
+          description: '队列操作：list 列出排队记录与状态计数；status 查询单条 queue_id 进度及关联 job_id；cancel 取消排队任务；drain 立即触发一次空闲槽位投递。',
+        },
+        queue_id: {
+          type: 'string',
+          description: 'action="status" 或 "cancel" 时的排队任务 ID（如 q_...）。',
+        },
+        state: {
+          type: 'string',
+          enum: ['active', 'queued', 'claiming', 'dispatched', 'cancelled', 'expired', 'failed', 'all'],
+          default: 'active',
+          description: 'action="list" 时的状态过滤（默认 active，即 queued + claiming）。',
+        },
+        host: {
+          type: 'string',
+          description: 'action="list" 时的可选目标主机或已投递主机过滤（如 "auto" 或具体 host_id）。',
+        },
+        limit: numeric(1, 200, 50),
+        max_dispatches: numeric(1, 64, 16),
+      }, ['action']),
+    tool('remote_job_status', '查看远端任务状态与日志，使用 next_offset 增量读取 stdout。任务终态时自动补录运行历史、释放关联租约并触发等待队列自动补位。', true, false,
       { job_id: text, tail_bytes: numeric(1, MAX_OUTPUT, 16384), offset: numeric(0, Number.MAX_SAFE_INTEGER) }, ['host', 'job_id']),
-    tool('remote_job_kill', '先发送 TERM，再在宽限期后清理远端任务进程组，并自动释放关联租约。', false, false,
+    tool('remote_job_kill', '先发送 TERM，再在宽限期后清理远端任务进程组，自动释放关联租约并触发等待队列补位。', false, false,
       { job_id: text }, ['host', 'job_id']),
     tool('remote_job_list', '列出该主机最近的远端后台任务。', true, false, { limit: numeric(1, 100, 20) }),
     tool('remote_read_file', '读取远端 UTF-8 文本，不经过 shell 转义。', true, false,
@@ -3186,8 +4482,12 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
   const nowIso = new Date().toISOString();
   const liveProbesMap: Record<string, { online: boolean; channel: string | null; tailscale_online: boolean | null; probed_at: string }> = {};
 
-  // Read active leases if opl-fleet CLI is available
-  const leaseOwners = new Map<string, string>();
+  // Read active multi-slot leases if opl-fleet CLI is available
+  const hostPolicies = new Map<string, HostSlotPolicy>();
+  for (const host of entries) {
+    hostPolicies.set(host.id, resolveHostSlotPolicy(host));
+  }
+  const leasesByNode = new Map<string, BridgeNodeLeaseBrief[]>();
   const executable = fleetExecutable();
   if (executable) {
     const res = await run(executable, [...fleetBaseArgs(), 'lease', 'show'], 4000, 65_536, undefined, {
@@ -3196,18 +4496,38 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
     if (res && res.code === 0) {
       const parsed = parseObject(res.stdout.toString());
       if (Array.isArray(parsed.leases)) {
-        for (const rawLease of parsed.leases) {
+        parsed.leases.forEach((rawLease, idx) => {
           const l = object(rawLease);
           const nid = string(l.node_id);
           const owner = string(l.owner_task);
-          if (nid && owner && l.state === 'active') leaseOwners.set(nid, owner);
-        }
+          if (!nid || !owner || (l.state !== 'active' && l.state !== 'leased')) return;
+          const policy = hostPolicies.get(nid);
+          const defaultExclusive = !policy || policy.maxSlots === null || policy.maxSlots <= 1;
+          const slots =
+            typeof l.slots === 'number' && Number.isSafeInteger(l.slots) && l.slots >= 1 ? l.slots : 1;
+          const exclusiveNode =
+            typeof l.exclusive_node === 'boolean' ? l.exclusive_node : defaultExclusive;
+          const exclusiveTags = Array.isArray(l.exclusive_tags)
+            ? l.exclusive_tags.filter((item): item is string => typeof item === 'string' && Boolean(item))
+            : [];
+          const list = leasesByNode.get(nid) ?? [];
+          list.push({
+            lease_id: string(l.lease_id) || `${nid}-lease-${idx}`,
+            owner_task: owner,
+            slots,
+            exclusive_node: exclusiveNode,
+            exclusive_tags: exclusiveTags,
+          });
+          leasesByNode.set(nid, list);
+        });
       }
     }
   }
 
-  const snapshots: BridgeNodeSnapshot[] = await Promise.all(entries.map(async (host) => {
+  const rawSnapshots: BridgeNodeSnapshot[] = await Promise.all(entries.map(async (host) => {
     const summary = hostSummary(host);
+    const slotPolicy = hostPolicies.get(host.id) ?? resolveHostSlotPolicy(host);
+    const effectiveMaxSlots = slotPolicy.maxSlots ?? 1;
     const tsPeer = tailscalePeerInfo(host, peers);
     const tsControlOnline = tsPeer.online;
     let lanOnline = false;
@@ -3231,31 +4551,37 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
       tailscale_online: tsVerifiedOnline ? true : (tsControlOnline === null ? null : false),
       probed_at: nowIso,
     };
-    const leaseOwner = leaseOwners.get(host.id) ?? null;
+    const onlineLiveState: 'ready_lan' | 'ready_tailscale' | null = host.isLocal || lanOnline
+      ? 'ready_lan'
+      : tsVerifiedOnline
+        ? 'ready_tailscale'
+        : null;
     const wakeCapable = !host.isLocal && (host.powerKind === 'wol' || host.powerKind === 'gcp_instance');
-    const liveState: BridgeNodeSnapshot['live_state'] = leaseOwner
-      ? 'leased'
-      : host.isLocal || lanOnline
-        ? 'ready_lan'
-        : tsVerifiedOnline
-          ? 'ready_tailscale'
-          : wakeCapable
-            ? 'sleeping_wakeable'
-            : 'offline';
+    const baseLiveState: BridgeNodeSnapshot['live_state'] =
+      onlineLiveState ?? (wakeCapable ? 'sleeping_wakeable' : 'offline');
     const hwBrief = hardwareBriefs.get(host.id) ?? parseInventoryHardwareBrief({ hardware: host.metadata.hardware });
     return {
       node_id: host.id,
       display_name: summary.display_name,
       site: summary.site,
       network_tier: summary.network_tier,
-      live_state: liveState,
+      live_state: baseLiveState,
+      online_live_state: onlineLiveState,
       hardware_summary: summary.labels.join(' · ') || null,
       labels: summary.labels,
       cpu_cores: hwBrief?.cpu_cores ?? null,
       memory_gb: hwBrief?.memory_gb ?? null,
       gpu_summary: hwBrief?.gpu_summary ?? null,
       cpu_model: hwBrief?.cpu_model ?? null,
-      active_lease_owner: leaseOwner,
+      active_lease_owner: null,
+      max_slots: effectiveMaxSlots,
+      used_slots: 0,
+      available_slots: effectiveMaxSlots,
+      exclusive_node_held: false,
+      held_exclusive_tags: [],
+      exclusive_tags: slotPolicy.exclusiveTags,
+      active_lease_count: 0,
+      active_leases: leasesByNode.get(host.id) ?? [],
       wake_capable: wakeCapable,
       sleep_capable: summary.sleep_configured,
       is_local: host.isLocal,
@@ -3263,22 +4589,19 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
     };
   }));
 
+  const activeInflight = readInflightRemoteJobs(stateRoot);
+  const snapshots = overlayLiveNodeOccupancy(rawSnapshots, activeInflight);
+
   const liveProbesFile = entries.some((h) => h.source !== 'companion_config')
     ? path.join(resolvedFleetState, 'live_probes.json')
     : undefined;
-  writeFleetNodesToBridgeSnapshot(snapshots, liveProbesFile, liveProbesMap, stateRoot);
-  matrixBus.updateBridgeNodes(
-    snapshots.map((n) => ({
-      node_id: n.node_id,
-      display_name: n.display_name,
-      live_state: n.live_state,
-      site: n.site,
-      network_tier: n.network_tier,
-      hardware_summary: n.hardware_summary,
-      active_lease_owner: n.active_lease_owner,
-    })),
-  );
-  return snapshots;
+  const savedSnap = writeFleetNodesToBridgeSnapshot(snapshots, liveProbesFile, liveProbesMap, stateRoot);
+  const effectiveNodes = savedSnap?.nodes ?? snapshots;
+  matrixBus.updateBridgeNodes(effectiveNodes.map(toMatrixBridgeNodeBrief));
+  if (savedSnap) {
+    matrixBus.updatePendingQueue(savedSnap.queued_jobs ?? [], savedSnap.remote_queued_jobs ?? 0);
+  }
+  return effectiveNodes;
 }
 
 /**
@@ -3331,14 +4654,15 @@ export async function reapInflightRemoteJobsOnce(stateRoot?: string): Promise<nu
   const lockKey = path.resolve(stateRoot || process.env.OPL_BRIDGE_STATE_DIR || '/tmp/opl-gemini-companion');
   if (activeReaperStateRoots.has(lockKey)) return 0;
   activeReaperStateRoots.add(lockKey);
+  let reaped = 0;
   try {
     const { hosts } = loadRegistry();
-    let reaped = 0;
     const nowMs = Date.now();
     for (const item of jobs) {
       if (item.kind === 'exec' || item.kind === 'repo_sync') {
         if (nowMs - Date.parse(item.started_at) > 12 * 60_000) {
           unregisterInflightRemoteJob(item.job_id, stateRoot);
+          reaped += 1;
         }
         continue;
       }
@@ -3370,7 +4694,189 @@ export async function reapInflightRemoteJobsOnce(stateRoot?: string): Promise<nu
     return reaped;
   } finally {
     activeReaperStateRoots.delete(lockKey);
+    if (reaped > 0) {
+      scheduleImmediatePendingQueueDrain(stateRoot);
+    }
   }
+}
+
+export interface DrainPendingQueueSummary {
+  claimed: number;
+  dispatched: number;
+  requeued_busy: number;
+  failed: number;
+  cancelled_rollbacks: number;
+  dispatched_items: Array<{
+    queue_id: string;
+    host_id: string;
+    job_id: string;
+    lease_id: string | null;
+  }>;
+}
+
+const activeQueueDrains = new Map<string, Promise<DrainPendingQueueSummary>>();
+const pendingRedrainRoots = new Set<string>();
+
+async function runPendingQueueDrainPass(
+  resolvedRoot: string,
+  maxDispatches: number,
+  summary: DrainPendingQueueSummary,
+): Promise<void> {
+  if (!fs.existsSync(pendingQueueDbPath(resolvedRoot))) return;
+  const excludedQueueIds = new Set<string>();
+
+  while (summary.dispatched < maxDispatches) {
+    const claimed = claimNextPendingJob({
+      stateRoot: resolvedRoot,
+      excludeQueueIds: excludedQueueIds,
+    });
+    if (!claimed || !claimed.claim_token) break;
+    summary.claimed += 1;
+    const claimToken = claimed.claim_token;
+
+    try {
+      if (pendingDispatchTestHook) {
+        await pendingDispatchTestHook(claimed, 'after_claim');
+      }
+      const { hosts, blacklist } = loadRegistry();
+      const dispatchArgs: Fields = {
+        ...claimed.payload,
+        host: claimed.target_host,
+        slots: claimed.slots,
+        priority: claimed.priority,
+        ...(claimed.exclusive_tags.length > 0 ? { exclusive_tags: claimed.exclusive_tags } : {}),
+        ...(claimed.exclusive_node ? { exclusive_node: true } : {}),
+        queue_if_busy: false,
+      };
+
+      const started =
+        claimed.kind === 'remote_repo_job'
+          ? await dispatchRemoteRepoRunWithQueue(hosts, dispatchArgs, blacklist, resolvedRoot, true)
+          : await dispatchRemoteJobStartWithQueue(hosts, dispatchArgs, blacklist, resolvedRoot, true);
+
+      if (pendingDispatchTestHook) {
+        await pendingDispatchTestHook(claimed, 'after_spawn');
+      }
+
+      const dispatchedHost = started._internal_host as Host | undefined;
+      const dispatchedLease = started._internal_lease_handle as LeaseHandle | undefined;
+      const dispatchedHostId = string(started.host_id) || claimed.target_host;
+      const dispatchedJobId = string(started.job_id) || '';
+      const leaseId = dispatchedLease?.lease_id ?? string(started.lease_id) ?? null;
+
+      const committed = commitClaimedPendingJobDispatched(
+        claimed.queue_id,
+        claimToken,
+        {
+          hostId: dispatchedHostId,
+          jobId: dispatchedJobId,
+          leaseId,
+        },
+        resolvedRoot,
+      );
+
+      if (!committed.committed) {
+        summary.cancelled_rollbacks += 1;
+        const hostObj = dispatchedHost ?? hosts.get(dispatchedHostId);
+        if (hostObj && dispatchedJobId) {
+          const killRaw = await workerJson(hostObj, 'kill', { id: dispatchedJobId }, 15_000).catch(
+            () => null,
+          );
+          if (killRaw) {
+            await finalizeJobTerminalResponse(hostObj, dispatchedJobId, killRaw, resolvedRoot).catch(
+              () => null,
+            );
+          } else {
+            unregisterInflightRemoteJob(dispatchedJobId, resolvedRoot);
+            untrackMatrixBackgroundJob(dispatchedJobId);
+            if (dispatchedLease) {
+              await releaseFleetLease(dispatchedLease).catch(() => false);
+            }
+          }
+        } else if (dispatchedLease) {
+          await releaseFleetLease(dispatchedLease).catch(() => false);
+        }
+        refreshBridgeQueueCount(resolvedRoot);
+        continue;
+      }
+
+      summary.dispatched += 1;
+      summary.dispatched_items.push({
+        queue_id: claimed.queue_id,
+        host_id: dispatchedHostId,
+        job_id: dispatchedJobId,
+        lease_id: leaseId,
+      });
+      refreshBridgeQueueCount(resolvedRoot);
+    } catch (err) {
+      excludedQueueIds.add(claimed.queue_id);
+      if (err instanceof LeaseConflictError) {
+        releaseClaimedPendingJobBusy(claimed.queue_id, claimToken, err.waitReason, resolvedRoot);
+        summary.requeued_busy += 1;
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        const nonRetryable =
+          /高危操作拦截|自定义黑名单|格式无效|必须是|超过目标主机 .* 最大槽位上限|无法分配请求的 .* 共享槽位|没有符合筛选条件的可选远端主机|不支持 runtime/.test(
+            msg,
+          );
+        releaseClaimedPendingJobError(
+          claimed.queue_id,
+          claimToken,
+          {
+            error: msg,
+            retryable: !nonRetryable,
+          },
+          resolvedRoot,
+        );
+        summary.failed += 1;
+        refreshBridgeQueueCount(resolvedRoot);
+      }
+    }
+  }
+}
+
+export async function drainPendingRemoteQueueOnce(
+  stateRoot?: string,
+  maxDispatches = 16,
+): Promise<DrainPendingQueueSummary> {
+  const resolvedRoot = effectiveBridgeStateRoot(stateRoot);
+  const existing = activeQueueDrains.get(resolvedRoot);
+  if (existing) {
+    pendingRedrainRoots.add(resolvedRoot);
+    return existing;
+  }
+
+  const runLoop = (async (): Promise<DrainPendingQueueSummary> => {
+    const summary: DrainPendingQueueSummary = {
+      claimed: 0,
+      dispatched: 0,
+      requeued_busy: 0,
+      failed: 0,
+      cancelled_rollbacks: 0,
+      dispatched_items: [],
+    };
+    do {
+      pendingRedrainRoots.delete(resolvedRoot);
+      await runPendingQueueDrainPass(resolvedRoot, maxDispatches, summary);
+    } while (pendingRedrainRoots.has(resolvedRoot) && summary.dispatched < maxDispatches);
+    return summary;
+  })();
+
+  activeQueueDrains.set(resolvedRoot, runLoop);
+  try {
+    return await runLoop;
+  } finally {
+    activeQueueDrains.delete(resolvedRoot);
+  }
+}
+
+export function scheduleImmediatePendingQueueDrain(stateRoot?: string): void {
+  const resolvedRoot = effectiveBridgeStateRoot(stateRoot);
+  if (!fs.existsSync(pendingQueueDbPath(resolvedRoot))) return;
+  if (countActivePendingJobs(resolvedRoot) === 0) return;
+  setImmediate(() => {
+    void drainPendingRemoteQueueOnce(resolvedRoot).catch(() => {});
+  });
 }
 
 /**
@@ -4615,7 +6121,7 @@ export async function updateFleetNodeIdentity(
         const parsed = parseObject(leaseRes.stdout.toString());
         const hasActiveLease = Array.isArray(parsed.leases) && parsed.leases.some((item) => {
           const l = object(item);
-          return string(l.node_id) === oldId && l.state === 'active';
+          return string(l.node_id) === oldId && (l.state === 'active' || l.state === 'leased');
         });
         if (hasActiveLease) {
           throw new Error('该节点当前存在活动租约，请等待任务释放后再修改节点 ID。');

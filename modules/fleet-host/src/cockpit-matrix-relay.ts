@@ -133,7 +133,7 @@ export function startCockpitMatrixRelay(
 
   const unsubscribe = matrixBus.subscribe((event: MatrixEventEnvelope) => {
     if (stopped) return;
-    if (event.type === 'bridge_nodes') return;
+    if (event.type === 'bridge_nodes' || event.type === 'pending_queue') return;
     if (event.type === 'snapshot') {
       if (event.panes.length === 0 && !hasEmittedNonEmptySnapshot) return;
       hasEmittedNonEmptySnapshot = event.panes.length > 0;

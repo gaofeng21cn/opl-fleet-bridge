@@ -289,4 +289,145 @@ final class FleetBridgeRuntimeTests: XCTestCase {
         XCTAssertTrue(prompt.contains("RequiresNetworkAccess: false"))
         XCTAssertTrue(prompt.contains("/tmp/opl-gemini-companion/bin/opl-host-exec"))
     }
+
+    func testMultiSlotNodeProjectionAndPendingQueueFallbackAndStripSummary() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("opl-swift-queue-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let daemonJson = #"{"pid": 4242, "version": "1.2.2"}"#
+        try daemonJson.write(to: tempDir.appendingPathComponent("daemon.json"), atomically: true, encoding: .utf8)
+
+        let bridgeJson = """
+        {
+          "schema": "opl_fleet_host_bridge_snapshot.v1",
+          "updated_at": "2026-12-13T06:30:00Z",
+          "remote_running_jobs": 1,
+          "remote_queued_jobs": 2,
+          "queued_jobs": [
+            {
+              "queue_id": "q_alpha_tart_01",
+              "kind": "remote_job_start",
+              "target_host": "node-alpha",
+              "priority": 450,
+              "slots": 1,
+              "exclusive_node": false,
+              "exclusive_tags": ["tart"],
+              "state": "queued",
+              "wait_reason": "exclusive_tag_conflict:tart",
+              "summary": "tart run macos-ci",
+              "origin_carrier": "gemini",
+              "origin_context": "ci",
+              "position": 1,
+              "created_at": "2026-12-13T06:29:00Z",
+              "expires_at": "2026-12-13T07:29:00Z"
+            },
+            {
+              "queue_id": "q_auto_build_02",
+              "kind": "remote_repo_job",
+              "target_host": "auto",
+              "priority": 300,
+              "slots": 2,
+              "exclusive_node": false,
+              "exclusive_tags": [],
+              "state": "queued",
+              "wait_reason": "slot_capacity_exceeded",
+              "summary": "opl-flow: pytest -q",
+              "position": 2,
+              "created_at": "2026-12-13T06:29:10Z",
+              "expires_at": "2026-12-13T07:29:10Z"
+            }
+          ],
+          "nodes": [
+            {
+              "node_id": "node-alpha",
+              "display_name": "Node Alpha",
+              "site": "lab",
+              "network_tier": "lan",
+              "live_state": "ready_lan",
+              "hardware_summary": "macos · tart",
+              "labels": ["macos", "tart"],
+              "cpu_cores": 14,
+              "memory_gb": 64,
+              "active_lease_owner": "rc-job-1",
+              "max_slots": 2,
+              "used_slots": 1,
+              "available_slots": 1,
+              "exclusive_node_held": false,
+              "held_exclusive_tags": ["tart"],
+              "exclusive_tags": ["tart"],
+              "active_lease_count": 1,
+              "wake_capable": false,
+              "sleep_capable": false,
+              "is_local": true,
+              "priority": 900
+            }
+          ],
+          "recent_dispatches": []
+        }
+        """
+        try bridgeJson.write(to: tempDir.appendingPathComponent("fleet-bridge-host.json"), atomically: true, encoding: .utf8)
+
+        let payload = try XCTUnwrap(
+            FleetBridgeBus.readFallbackHostPayload(
+                stateDir: tempDir.path,
+                pidChecker: { $0 == 4242 }
+            )
+        )
+        XCTAssertEqual(payload.remoteRunningJobs, 1)
+        XCTAssertEqual(payload.remoteQueuedJobs, 2)
+        XCTAssertEqual(payload.effectiveQueuedJobsCount, 2)
+        XCTAssertEqual(payload.queuedJobs.count, 2)
+        XCTAssertEqual(payload.queuedJobs[0].humanWaitReasonLabel, "互斥锁:tart")
+        XCTAssertEqual(payload.queuedJobs[0].targetDisplayLabel(using: payload.nodes), "Node Alpha")
+        XCTAssertEqual(payload.queuedJobs[1].humanWaitReasonLabel, "槽位已满")
+        XCTAssertEqual(payload.queuedJobs[1].targetDisplayLabel(using: payload.nodes), "自动选机")
+        XCTAssertEqual(payload.activeBreakdownLabel, "算力 1 · 排队 2")
+
+        let slotStatus = try XCTUnwrap(payload.slotStatus(for: "node-alpha"))
+        XCTAssertEqual(slotStatus.maxSlots, 2)
+        XCTAssertEqual(slotStatus.usedSlots, 1)
+        XCTAssertEqual(slotStatus.availableSlots, 1)
+        XCTAssertFalse(slotStatus.isFull)
+        XCTAssertTrue(slotStatus.isBusy)
+        XCTAssertEqual(slotStatus.compactBadgeLabel, "1/2 槽 · 🔒tart")
+
+        // Codable round-trip + backward compatibility with older JSON lacking new fields
+        let encoded = try JSONEncoder().encode(payload)
+        let roundTrip = try JSONDecoder().decode(FleetHostSlotPayload.self, from: encoded)
+        XCTAssertEqual(roundTrip, payload)
+
+        let legacyJson = #"{"daemonAlive":true,"localRunningJobs":0,"remoteRunningJobs":0,"nodes":[],"recentDispatches":[]}"#
+        let legacyDecoded = try JSONDecoder().decode(FleetHostSlotPayload.self, from: Data(legacyJson.utf8))
+        XCTAssertEqual(legacyDecoded.remoteQueuedJobs, 0)
+        XCTAssertTrue(legacyDecoded.nodeSlotStatuses.isEmpty)
+        XCTAssertTrue(legacyDecoded.queuedJobs.isEmpty)
+
+        // Menu bar strip summary includes ⏳N when queued jobs exist
+        let stripThroughput = FleetBridgeElection.buildStripSummary(
+            selfSlot: .bridge,
+            isUnified: true,
+            stripMode: .throughput,
+            host: payload,
+            agent: nil,
+            link: nil,
+            gateway: nil
+        )
+        XCTAssertTrue(stripThroughput.contains("↻1"))
+        XCTAssertTrue(stripThroughput.contains("⏳2"))
+
+        let stripFleet = FleetBridgeElection.buildStripSummary(
+            selfSlot: .bridge,
+            isUnified: true,
+            stripMode: .fleetSummary,
+            host: payload,
+            agent: nil,
+            link: nil,
+            gateway: nil
+        )
+        XCTAssertEqual(stripFleet, "1/1 · ↻1 · ⏳2")
+        XCTAssertTrue(FleetQueuedJobItem.isValidQueueId("q_alpha_tart_01"))
+        XCTAssertFalse(FleetQueuedJobItem.isValidQueueId("bad;rm -rf"))
+    }
 }
