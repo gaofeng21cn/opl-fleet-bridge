@@ -36,12 +36,44 @@ private extension FleetBridgeTab {
 
 public typealias FleetBridgeStripLabel = OPLFleetBridgeKit.FleetBridgeStripLabel
 
-public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
-    @MainActor
-    private final class PopoverLayoutState: ObservableObject {
-        @Published var measuredTabHeight: CGFloat = 0
-    }
+/// Bound the ideal size before MenuBarKit fixes the surface vertically.
+/// The header and footer keep their intrinsic heights, including update banners.
+struct BridgePopoverLayout<Header: View, Content: View, Footer: View>: View {
+    let accentTint: Color
+    let heightLimit: CGFloat
+    @ViewBuilder let header: Header
+    @ViewBuilder let content: Content
+    @ViewBuilder let footer: Footer
+    @State private var contentHeight: CGFloat?
 
+    var body: some View {
+        let maximumHeight: CGFloat = 680
+        let preferredHeight = min(contentHeight ?? maximumHeight, maximumHeight)
+        VStack(alignment: .leading, spacing: 0) {
+            header.fixedSize(horizontal: false, vertical: true)
+            ScrollView(.vertical, showsIndicators: false) {
+                content.background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: BridgeTabHeightKey.self, value: proxy.size.height)
+                    }
+                }
+            }
+            .onPreferenceChange(BridgeTabHeightKey.self) { contentHeight = $0 }
+            .frame(minHeight: 0, idealHeight: preferredHeight, maxHeight: preferredHeight)
+            .layoutPriority(-1)
+            footer.fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxHeight: heightLimit)
+        .oplMenuBarSurface(width: 408, accentTint: accentTint)
+    }
+}
+
+public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
+    // Match OPLPopoverSizingHostingController.syncPopoverSize() in MenuBarKit 0.10.1.
+    private static var popoverHeightLimit: CGFloat {
+        ceil((NSScreen.main?.visibleFrame.height ?? 900) * 0.85)
+    }
+    @State private var heightLimit = Self.popoverHeightLimit
     public let state: FleetBridgeState
     @Binding public var selectedTab: FleetBridgeTab
     @ObservedObject public var updater: OPLAppUpdater
@@ -66,11 +98,8 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
     @State private var preferencesError: String?
     public let onQuit: () -> Void
     private let extraDiagnostics: ExtraDiagnostics
-    @StateObject private var layoutState = PopoverLayoutState()
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var colorScheme
-
-    private static var maxScrollableBodyHeight: CGFloat { 680 }
 
     public init(
         state: FleetBridgeState,
@@ -131,6 +160,40 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
     }
 
     public var body: some View {
+        ScrollViewReader { proxy in
+            BridgePopoverLayout(accentTint: effectiveTab.accentTint(for: colorScheme), heightLimit: heightLimit) {
+                popoverHeader
+            } content: {
+                Group {
+                    if showsPlugins || state.availableTabs.isEmpty {
+                        pluginCenter
+                    } else {
+                        activeTabBody(scrollProxy: proxy)
+                    }
+                }
+                .id("bridge-tab-body")
+            } footer: {
+                footerSection
+            }
+            .onChange(of: effectiveTab) { proxy.scrollTo("bridge-tab-body", anchor: .top) }
+            .onChange(of: showsPlugins) { proxy.scrollTo("bridge-tab-body", anchor: .top) }
+        }
+        .onAppear { heightLimit = Self.popoverHeightLimit }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            heightLimit = Self.popoverHeightLimit
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeScreenNotification)) { _ in
+            heightLimit = Self.popoverHeightLimit
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .fleetBridgeOpenPluginCenter)) { _ in
+            showsPlugins = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .fleetBridgeOpenTab)) { _ in
+            showsPlugins = false
+        }
+    }
+
+    private var popoverHeader: some View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
 
@@ -182,24 +245,9 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                 .padding(.vertical, 8)
                 .background(Color.orange.opacity(colorScheme == .dark ? 0.14 : 0.10))
             }
-
-            if showsPlugins || state.availableTabs.isEmpty {
-                pluginCenter
-            } else {
-                if state.availableTabs.count >= 2 {
-                    segmentedDomainBar
-                }
-                adaptiveTabContainer
+            if !showsPlugins, state.availableTabs.count >= 2 {
+                segmentedDomainBar
             }
-
-            footerSection
-        }
-        .oplMenuBarSurface(width: 408, accentTint: effectiveTab.accentTint(for: colorScheme))
-        .onReceive(NotificationCenter.default.publisher(for: .fleetBridgeOpenPluginCenter)) { _ in
-            showsPlugins = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .fleetBridgeOpenTab)) { _ in
-            showsPlugins = false
         }
     }
 
@@ -497,33 +545,6 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private var adaptiveTabContainer: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
-                measuredActiveTabBody(scrollProxy: proxy)
-                    .id("bridge-tab-body")
-            }
-            .frame(height: layoutState.measuredTabHeight > 0
-                ? min(layoutState.measuredTabHeight, Self.maxScrollableBodyHeight)
-                : Self.maxScrollableBodyHeight)
-            .onChange(of: effectiveTab) { _ in proxy.scrollTo("bridge-tab-body", anchor: .top) }
-        }
-    }
-
-    private func measuredActiveTabBody(scrollProxy: ScrollViewProxy) -> some View {
-        activeTabBody(scrollProxy: scrollProxy)
-            .background(
-                GeometryReader { proxy in
-                    Color.clear.preference(key: BridgeTabHeightKey.self, value: proxy.size.height)
-                }
-            )
-            .onPreferenceChange(BridgeTabHeightKey.self) { newHeight in
-                if newHeight > 0, abs(layoutState.measuredTabHeight - newHeight) > 1.0 {
-                    layoutState.measuredTabHeight = newHeight
-                }
-            }
     }
 
     @ViewBuilder
