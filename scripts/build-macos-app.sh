@@ -51,6 +51,7 @@ if [[ " ${build_archs[*]} " != *" $embedded_arch "* ]]; then
 fi
 
 node_version="${OPL_BRIDGE_NODE_VERSION:-26.13.1}"
+bundle_fat_node="${OPL_BRIDGE_BUNDLE_NODE:-0}"
 runtime_cache="${OPL_BRIDGE_RUNTIME_CACHE_DIR:-$root/.cache/opl-bridge-runtime}"
 mkdir -p "$runtime_cache"
 link="$root/modules/fleet-link/host"
@@ -73,7 +74,7 @@ cleanup_staging() {
 }
 trap cleanup_staging EXIT
 
-# Overlap LLM release-notes generation with Swift compilation and Apple notarization.
+# Overlap LLM release-notes generation with Swift/Rust compilation and Apple notarization.
 release_notes_pid=""
 release_notes_log="$staging/release-notes.build.log"
 if [[ "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
@@ -128,6 +129,43 @@ stage_swift_binary() {
 for product_name in OPLFleetBridge OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin CodexModelManager CodexModelSync; do
     stage_swift_binary "$product_name"
 done
+
+# Build universal2 native Rust Fleet Core helpers (opl-host-exec, opl-remote-worker, opl-runtime-bootstrap).
+rust_target_dirs=()
+for build_arch in "${build_archs[@]}"; do
+    case "$build_arch" in
+        arm64) rust_target="aarch64-apple-darwin" ;;
+        x86_64) rust_target="x86_64-apple-darwin" ;;
+    esac
+    if command -v rustup >/dev/null 2>&1; then
+        rustup target list --installed | grep -qx "$rust_target" || rustup target add "$rust_target"
+    fi
+    cargo build --release --manifest-path "$root/native/fleet-core/Cargo.toml" --target "$rust_target"
+    rust_target_dirs+=("$root/native/fleet-core/target/$rust_target/release")
+done
+rust_helper_names=(opl-host-exec opl-remote-worker opl-runtime-bootstrap)
+stage_rust_binary() {
+    local binary_name="$1"
+    local inputs=()
+    local tdir
+    for tdir in "${rust_target_dirs[@]}"; do
+        test -x "$tdir/$binary_name"
+        inputs+=("$tdir/$binary_name")
+    done
+    local output="$universal_products/$binary_name"
+    if [[ ${#inputs[@]} -eq 1 ]]; then
+        install -m 755 "${inputs[0]}" "$output"
+    else
+        /usr/bin/lipo -create "${inputs[@]}" -output "$output"
+        chmod 755 "$output"
+    fi
+    /usr/bin/strip -x "$output" 2>/dev/null || true
+    verify_arches "$output" "${build_archs[@]}"
+}
+for rust_name in "${rust_helper_names[@]}"; do
+    stage_rust_binary "$rust_name"
+done
+
 products="$universal_products"
 sparkle="$(find "$root/.build/artifacts" -path '*/macos-arm64_x86_64/Sparkle.framework' -print -quit)"
 test -d "$sparkle"
@@ -150,7 +188,9 @@ else
 fi
 
 # Build self-contained production JS bundle (pure-JS werift WebRTC, zero node_modules, zero wrtc native addons).
-npm ci --no-audit --no-fund --prefix "$link"
+if [[ ! -x "$link/node_modules/.bin/tsc" || "${OPL_BRIDGE_RELEASE:-0}" == 1 ]]; then
+    npm ci --no-audit --no-fund --prefix "$link"
+fi
 npm run build:bundle --prefix "$link"
 
 app="$staging/OPL Fleet Bridge.app"
@@ -178,7 +218,7 @@ install_icon() {
 }
 
 install -m 755 "$products/OPLFleetBridge" "$contents/MacOS/OPLFleetBridge"
-for helper_binary in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin; do
+for helper_binary in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin "${rust_helper_names[@]}"; do
     install -m 755 "$products/$helper_binary" "$helpers/$helper_binary"
 done
 /usr/bin/ditto "$sparkle" "$contents/Frameworks/Sparkle.framework"
@@ -215,32 +255,63 @@ try_strip_prebuilt() {
     /bin/rm -f "$tmp_out" "$work_copy"
 }
 
+# Embed SHA-256-pinned single-arch Node runtime manifest (eliminating the 283.71 MB universal2 fat Node binary
+# from Contents/Helpers/node; opl-runtime-bootstrap resolves system/OPL Node or hydrates verified single-arch Node on demand).
+base="${https_scheme}://nodejs.org/dist/v$node_version"
+cached_shasums="$runtime_cache/node-v${node_version}-SHASUMS256.txt"
+shasums_file="$staging/SHASUMS256.txt"
+if [[ -s "$cached_shasums" ]]; then
+    /bin/cp "$cached_shasums" "$shasums_file"
+else
+    fetch_file "$base/SHASUMS256.txt" "$shasums_file"
+    cache_store_atomic "$shasums_file" "$cached_shasums"
+fi
+node - "$node_version" "$shasums_file" > "$resources/node-runtime-manifest.json" <<'JS'
+const fs = require("node:fs");
+const [version, shasumsPath] = process.argv.slice(2);
+const lines = fs.readFileSync(shasumsPath, "utf8").split(/\r?\n/);
+const digests = new Map();
+for (const line of lines) {
+  const m = /^([0-9a-fA-F]{64})\s+\*?(\S+)$/.exec(line.trim());
+  if (m) digests.set(m[2], m[1].toLowerCase());
+}
+const mirrorBase = ["https:", "", "dl.medopl.com", "toolchain", "node", `v${version}`].join("/");
+const officialBase = ["https:", "", "nodejs.org", "dist", `v${version}`].join("/");
+const targets = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"];
+const platforms = {};
+for (const key of targets) {
+  const archive = `node-v${version}-${key}.tar.gz`;
+  const sha256 = digests.get(archive);
+  if (!sha256) {
+    console.error(`Missing SHA-256 entry for ${archive} in SHASUMS256.txt`);
+    process.exit(1);
+  }
+  platforms[key] = {
+    archive,
+    sha256,
+    urls: [`${mirrorBase}/${archive}`, `${officialBase}/${archive}`],
+  };
+}
+console.log(JSON.stringify({
+  schema: "opl_node_runtime_manifest.v1",
+  version,
+  platforms,
+}, null, 2));
+JS
+
 if [[ -n "${OPL_BRIDGE_NODE_BINARY:-}" ]]; then
     test -x "$OPL_BRIDGE_NODE_BINARY"
     verify_arches "$OPL_BRIDGE_NODE_BINARY" "${build_archs[@]}"
     install -m 755 "$OPL_BRIDGE_NODE_BINARY" "$helpers/node"
     try_strip_prebuilt "$helpers/node"
-else
-    base="${https_scheme}://nodejs.org/dist/v$node_version"
-    cached_shasums="$runtime_cache/node-v${node_version}-SHASUMS256.txt"
-    shasums_file="$staging/SHASUMS256.txt"
-    if [[ -s "$cached_shasums" ]]; then
-        /bin/cp "$cached_shasums" "$shasums_file"
-    else
-        fetch_file "$base/SHASUMS256.txt" "$shasums_file"
-        cache_store_atomic "$shasums_file" "$cached_shasums"
-    fi
+    verify_arches "$helpers/node" "${build_archs[@]}"
+elif [[ "$bundle_fat_node" == "1" ]]; then
     node_inputs=()
     for build_arch in "${build_archs[@]}"; do
         node_arch="$build_arch"
         [[ "$build_arch" != x86_64 ]] || node_arch=x64
         archive="node-v$node_version-darwin-$node_arch.tar.gz"
-        expected_node_sha="$(awk -v name="$archive" '$2 == name { print $1; exit }' "$shasums_file")"
-        if [[ -z "$expected_node_sha" ]]; then
-            fetch_file "$base/SHASUMS256.txt" "$shasums_file"
-            cache_store_atomic "$shasums_file" "$cached_shasums"
-            expected_node_sha="$(awk -v name="$archive" '$2 == name { print $1; exit }' "$shasums_file")"
-        fi
+        expected_node_sha="$(awk -v name="$archive" '$2 == name || $2 == ("*" name) { print $1; exit }' "$shasums_file")"
         test -n "$expected_node_sha"
         cached_node_archive="$runtime_cache/$archive"
         node_archive_path="$staging/$archive"
@@ -265,8 +336,8 @@ else
         /usr/bin/lipo -create "${node_inputs[@]}" -output "$helpers/node"
         chmod 755 "$helpers/node"
     fi
+    verify_arches "$helpers/node" "${build_archs[@]}"
 fi
-verify_arches "$helpers/node" "${build_archs[@]}"
 
 # Build standalone signed on-demand opl-crossdesk-host-darwin-{arm64,x64}.tar.zst archives
 # and embed their SHA-256-pinned manifest into Resources/link-host/crossdesk-runtime-manifest.json
@@ -419,7 +490,9 @@ sign_app() {
     if [[ -f "$bundle_helpers/node" ]]; then
         sign --entitlements macos/Resources/node-entitlements.plist "$bundle_helpers/node"
     fi
-    for product in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin; do sign "$bundle_helpers/$product"; done
+    for product in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin "${rust_helper_names[@]}"; do
+        sign "$bundle_helpers/$product"
+    done
     sign "$bundle_gateway/Contents/MacOS/CodexModelSync"
     sign "$bundle_gateway"
     sign "$bundle"
@@ -454,6 +527,9 @@ PY
         "$bundle/Contents/Helpers/OPLPulseFuelPlugin" \
         "$bundle/Contents/Helpers/OPLFleetLinkPlugin" \
         "$bundle/Contents/Helpers/OPLFleetHostPlugin" \
+        "$bundle/Contents/Helpers/opl-host-exec" \
+        "$bundle/Contents/Helpers/opl-remote-worker" \
+        "$bundle/Contents/Helpers/opl-runtime-bootstrap" \
         "$bundle/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager" \
         "$bundle/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync"; do
         verify_arches "$check_bin" "${expected_archs[@]}"
@@ -462,12 +538,13 @@ PY
     test ! -d "$bundle/Contents/Resources/link-host/node_modules"
     test -f "$bundle/Contents/Resources/link-host/dist/cli.js"
     test -f "$bundle/Contents/Resources/link-host/vendor/dsh-remote/rtc.mjs"
-    if [[ "$variant" == "standalone" ]]; then
+    test -f "$bundle/Contents/Resources/node-runtime-manifest.json"
+    if [[ "$variant" == "standalone" && ( -n "${OPL_BRIDGE_NODE_BINARY:-}" || "$bundle_fat_node" == "1" ) ]]; then
         test -x "$bundle/Contents/Helpers/node"
         verify_arches "$bundle/Contents/Helpers/node" "${build_archs[@]}"
     else
         test ! -e "$bundle/Contents/Helpers/node"
-        if [[ ${#build_archs[@]} -gt 1 && "$embedded_arch" == "arm64" ]]; then
+        if [[ "$variant" == "embedded" && ${#build_archs[@]} -gt 1 && "$embedded_arch" == "arm64" ]]; then
             ! /usr/bin/lipo "$bundle/Contents/MacOS/OPLFleetBridge" -verify_arch x86_64 2>/dev/null
         fi
     fi
@@ -499,7 +576,7 @@ embedded_archive="OPL-Fleet-Bridge-Embedded.tar.zst"
 embedded_manifest="OPL-Fleet-Bridge-Embedded.manifest.json"
 mkdir "$embedded_dir"
 /usr/bin/ditto "$app" "$embedded_app"
-unlink "$embedded_app/Contents/Helpers/node"
+/bin/rm -f "$embedded_app/Contents/Helpers/node"
 if [[ ${#build_archs[@]} -gt 1 ]]; then
     thin_bundle_to_arch "$embedded_app" "$embedded_arch"
     sign_app "$embedded_app"

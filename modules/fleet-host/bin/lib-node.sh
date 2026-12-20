@@ -99,5 +99,18 @@ EOF
     return 0
   fi
 
+  for _bootstrap in \
+    "${REPO_DIR:+$REPO_DIR/../../Helpers/opl-runtime-bootstrap}" \
+    "${_home:+$_home/.local/bin/opl-runtime-bootstrap}"; do
+    if [ -n "$_bootstrap" ] && [ -x "$_bootstrap" ]; then
+      _hydrated="$("$_bootstrap" ensure-node --min-major 22 --min-minor 6 2>/dev/null || true)"
+      if [ -n "$_hydrated" ] && _opl_check_node_cand "$_hydrated"; then
+        OPL_NODE_BIN="$_hydrated"
+        OPL_NODE_TS_FLAGS=""
+        return 0
+      fi
+    fi
+  done
+
   return 1
 }

@@ -156,13 +156,14 @@ jobs:
             opl-bridge-swift-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-
             opl-bridge-swift-release-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Ensure zstd is installed
+      - name: Ensure zstd and universal2 Rust targets are installed
         shell: bash
         run: |
           set -euo pipefail
           if ! command -v zstd >/dev/null 2>&1; then
             HOMEBREW_NO_AUTO_UPDATE=1 brew install zstd
           fi
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Configure protected Apple and Sparkle credentials
         env:
@@ -309,18 +310,23 @@ jobs:
               "OPL Fleet Bridge.app/Contents/Helpers/OPLPulseFuelPlugin",
               "OPL Fleet Bridge.app/Contents/Helpers/OPLFleetLinkPlugin",
               "OPL Fleet Bridge.app/Contents/Helpers/OPLFleetHostPlugin",
+              "OPL Fleet Bridge.app/Contents/Helpers/opl-host-exec",
+              "OPL Fleet Bridge.app/Contents/Helpers/opl-remote-worker",
+              "OPL Fleet Bridge.app/Contents/Helpers/opl-runtime-bootstrap",
               "OPL Fleet Bridge.app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager",
               "OPL Fleet Bridge.app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync",
               "OPL Fleet Bridge.app/Contents/Resources/link-host/dist/cli.js",
               "OPL Fleet Bridge.app/Contents/Resources/link-host/crossdesk-runtime-manifest.json",
+              "OPL Fleet Bridge.app/Contents/Resources/node-runtime-manifest.json",
           }
           node_entry = "OPL Fleet Bridge.app/Contents/Helpers/node"
           forbidden_crossdesk = "OPL Fleet Bridge.app/Contents/Helpers/opl-crossdesk-host"
 
           with zipfile.ZipFile(zip_path) as zf:
               zip_entries = set(zf.namelist())
-          missing_zip = (required_common | {node_entry}) - zip_entries
+          missing_zip = required_common - zip_entries
           assert not missing_zip, f"Standalone zip missing entries: {sorted(missing_zip)}"
+          assert node_entry not in zip_entries, "Standalone zip must omit bundled fat node binary"
           assert forbidden_crossdesk not in zip_entries, "Standalone zip must not bundle opl-crossdesk-host"
           assert not any("/node_modules/" in e for e in zip_entries), "Standalone zip must not ship node_modules"
 
@@ -807,11 +813,16 @@ jobs:
             xcrun stapler validate "$app"
             test ! -e "$app/Contents/Helpers/opl-crossdesk-host"
             test ! -d "$app/Contents/Resources/link-host/node_modules"
+            test -f "$app/Contents/Resources/node-runtime-manifest.json"
+            test ! -e "$app/Contents/Helpers/node"
             for swift_bin in \
               "$app/Contents/MacOS/OPLFleetBridge" \
               "$app/Contents/Helpers/OPLPulseFuelPlugin" \
               "$app/Contents/Helpers/OPLFleetLinkPlugin" \
               "$app/Contents/Helpers/OPLFleetHostPlugin" \
+              "$app/Contents/Helpers/opl-host-exec" \
+              "$app/Contents/Helpers/opl-remote-worker" \
+              "$app/Contents/Helpers/opl-runtime-bootstrap" \
               "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager" \
               "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync"; do
               /usr/bin/lipo "$swift_bin" -verify_arch arm64
@@ -821,12 +832,6 @@ jobs:
                 ! /usr/bin/lipo "$swift_bin" -verify_arch x86_64 2>/dev/null
               fi
             done
-            if [[ "$variant" == "standalone" ]]; then
-              /usr/bin/lipo "$app/Contents/Helpers/node" -verify_arch arm64
-              /usr/bin/lipo "$app/Contents/Helpers/node" -verify_arch x86_64
-            else
-              test ! -e "$app/Contents/Helpers/node"
-            fi
           done
 
           mkdir cd_arm64_dir cd_x64_dir

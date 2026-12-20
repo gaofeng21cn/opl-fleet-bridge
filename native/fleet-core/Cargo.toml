@@ -3,11 +3,13 @@ name = "opl-fleet-native"
 version = "1.2.4"
 edition = "2021"
 license = "Apache-2.0"
-description = "Zero-Node native File-Queue IPC client (opl-host-exec) and remote/local process & job supervisor (opl-remote-worker) for OPL Fleet Bridge"
+description = "Zero-Node native File-Queue IPC client (opl-host-exec), remote/local job supervisor (opl-remote-worker), and SHA-256-verified Node runtime hydrator (opl-runtime-bootstrap) for OPL Fleet Bridge"
 
 [dependencies]
 libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 
 [[bin]]
 name = "opl-host-exec"
@@ -16,6 +18,10 @@ path = "src/bin/opl_host_exec.rs"
 [[bin]]
 name = "opl-remote-worker"
 path = "src/bin/opl_remote_worker.rs"
+
+[[bin]]
+name = "opl-runtime-bootstrap"
+path = "src/bin/opl_runtime_bootstrap.rs"
 
 [profile.release]
 strip = true

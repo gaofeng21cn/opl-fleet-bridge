@@ -12,14 +12,48 @@ const repoRoot = path.resolve(testDir, '../../..');
 const nativeTargetDir = path.join(repoRoot, 'native/fleet-core/target/release');
 const hostExecBin = path.join(nativeTargetDir, 'opl-host-exec');
 const remoteWorkerBin = path.join(nativeTargetDir, 'opl-remote-worker');
+const runtimeBootstrapBin = path.join(nativeTargetDir, 'opl-runtime-bootstrap');
 
-test('native Rust binaries opl-host-exec and opl-remote-worker exist and execute', () => {
+test('native Rust binaries opl-host-exec, opl-remote-worker, and opl-runtime-bootstrap exist and execute', () => {
   assert.ok(fs.existsSync(hostExecBin), `Expected binary at ${hostExecBin}`);
   assert.ok(fs.existsSync(remoteWorkerBin), `Expected binary at ${remoteWorkerBin}`);
+  assert.ok(fs.existsSync(runtimeBootstrapBin), `Expected binary at ${runtimeBootstrapBin}`);
 
   const helpRes = spawnSync(hostExecBin, ['--help'], { encoding: 'utf8' });
   assert.equal(helpRes.status, 0);
   assert.match(helpRes.stderr, /opl-host-exec/);
+
+  const verRes = spawnSync(runtimeBootstrapBin, ['--version'], { encoding: 'utf8' });
+  assert.equal(verRes.status, 0);
+  assert.match(verRes.stdout, /opl-runtime-bootstrap/);
+
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-bootstrap-test-'));
+  try {
+    const resolved = spawnSync(runtimeBootstrapBin, ['resolve-node', '--min-major', '22', '--min-minor', '6'], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        OPL_USER_HOME: tmpHome,
+        OPL_FLEET_BRIDGE_NODE_BIN: process.execPath,
+      },
+    });
+    assert.equal(resolved.status, 0);
+    assert.equal(resolved.stdout.trim(), process.execPath);
+
+    const rejected = spawnSync(runtimeBootstrapBin, ['ensure-node', '--min-major', '999'], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        HOME: tmpHome,
+        OPL_USER_HOME: tmpHome,
+        OPL_BRIDGE_NO_NODE_BOOTSTRAP: '1',
+      },
+    });
+    assert.notEqual(rejected.status, 0);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });
 
 test('opl-host-exec performs atomic File-Queue IPC roundtrip and cleans up req/res artifacts', async () => {

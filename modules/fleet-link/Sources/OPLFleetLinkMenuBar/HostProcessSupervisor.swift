@@ -134,12 +134,15 @@ public enum HostProcessSupervisor {
         if let bundled = Bundle.main.resourceURL?.appendingPathComponent("runtime/node").path {
             candidates.append(bundled)
         }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        candidates.append(contentsOf: FleetBridgeRuntime.managedNodePaths(home: home))
         candidates.append(contentsOf: [
             "/opt/homebrew/opt/node@24/bin/node",
             "/opt/homebrew/bin/node",
             "/usr/local/opt/node@24/bin/node",
             "/usr/local/bin/node",
             "/usr/bin/node",
+            "\(home)/.volta/bin/node",
         ])
         if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
             for dir in pathEnv.split(separator: ":") {
@@ -338,6 +341,11 @@ public enum HostProcessSupervisor {
     public static func ensureDaemonRunning(client: ControlSocketClient) async throws -> HostStatusSnapshot {
         if let status = try? await client.status(timeout: 1.5) {
             return status
+        }
+        if findNodeBinary() == nil {
+            _ = await Task.detached(priority: .utility) {
+                FleetBridgeRuntime.ensureManagedNodeIfMissing(minMajor: 24, minMinor: 0)
+            }.value
         }
         let (cli, node) = try hostExecutables()
         let dir = client.dataDirectoryURL

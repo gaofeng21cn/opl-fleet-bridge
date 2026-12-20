@@ -1745,12 +1745,17 @@ function localNativeWorkerExecutable(): string | undefined {
   }
   const explicit = string(process.env.OPL_NATIVE_WORKER_BIN);
   const moduleDir = path.dirname(new URL(import.meta.url).pathname);
+  const bundledHelperCandidate = path.resolve(
+    moduleDir,
+    '../../../Helpers/opl-remote-worker',
+  );
   const repoCandidate = path.resolve(
     moduleDir,
     '../../../native/fleet-core/target/release/opl-remote-worker',
   );
   const candidates = [
     ...(explicit ? [expandHome(explicit)] : []),
+    bundledHelperCandidate,
     repoCandidate,
     path.join(home(), '.local/bin/opl-remote-worker'),
   ];

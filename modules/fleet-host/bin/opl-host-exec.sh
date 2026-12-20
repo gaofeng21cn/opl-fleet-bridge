@@ -15,6 +15,23 @@ REPO_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
 
+if [ "${OPL_DISABLE_NATIVE_HOST_EXEC:-0}" != "1" ]; then
+  _home="${OPL_USER_HOME:-${HOME:-}}"
+  case "$_home" in
+    /Users/*/.gemini/*|/Users/*/.gemini|/home/*/.gemini/*|/home/*/.gemini)
+      _home="${_home%%/.gemini*}"
+      ;;
+  esac
+  for _native_bin in \
+    "$REPO_DIR/../../Helpers/opl-host-exec" \
+    "$REPO_DIR/../../native/fleet-core/target/release/opl-host-exec" \
+    "${_home:+$_home/.local/bin/opl-host-exec}"; do
+    if [ -n "$_native_bin" ] && [ -f "$_native_bin" ] && [ -x "$_native_bin" ]; then
+      exec "$_native_bin" "$@"
+    fi
+  done
+fi
+
 if [ -f "$SCRIPT_DIR/lib-node.sh" ]; then
   . "$SCRIPT_DIR/lib-node.sh"
   if opl_resolve_node && [ -f "$SCRIPT_DIR/opl-host-exec.mjs" ]; then
@@ -30,5 +47,5 @@ if [ -f "$SCRIPT_DIR/opl-host-exec.py" ]; then
   done
 fi
 
-echo "[opl-host-exec] Error: Neither Node.js >= 22.6 nor Python 3 was found." >&2
+echo "[opl-host-exec] Error: Neither native opl-host-exec, Node.js >= 22.6, nor Python 3 was found." >&2
 exit 127

@@ -70,9 +70,19 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         let bundled = contents.appendingPathComponent("Helpers/node")
         if fm.isExecutableFile(atPath: bundled.path) { return bundled }
 
-        let managed = FleetBridgeRuntime.managedNodePaths(home: NSHomeDirectory())
+        let home = NSHomeDirectory()
+        let managed = FleetBridgeRuntime.managedNodePaths(home: home)
+        let nvmBase = "\(home)/.nvm/versions/node"
+        let nvmCandidates = ((try? fm.contentsOfDirectory(atPath: nvmBase)) ?? [])
+            .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+            .map { "\(nvmBase)/\($0)/bin/node" }
         let candidates = [ProcessInfo.processInfo.environment["OPL_FLEET_BRIDGE_NODE_BIN"]]
-            .compactMap { $0 } + managed + ["/opt/homebrew/bin/node", "/usr/local/bin/node"]
+            .compactMap { $0 } + managed + [
+                "/opt/homebrew/opt/node@24/bin/node",
+                "/opt/homebrew/bin/node",
+                "/usr/local/bin/node",
+                "\(home)/.volta/bin/node",
+            ] + nvmCandidates
         return candidates.first(where: { fm.isExecutableFile(atPath: $0) }).map { URL(fileURLWithPath: $0) }
     }
     private var bundledCrossDeskHost: URL? {
@@ -118,6 +128,11 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         }
         retireLegacyPanels()
         repairLegacyCodexSyncService()
+        if bundledNode == nil {
+            Task.detached(priority: .utility) {
+                _ = FleetBridgeRuntime.ensureManagedNodeIfMissing(minMajor: 24, minMinor: 0)
+            }
+        }
         tick()
         if let pendingURLTab {
             openTab(pendingURLTab)

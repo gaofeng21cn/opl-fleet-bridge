@@ -142,4 +142,49 @@ public enum FleetBridgeRuntime {
             .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
             .map { "\(toolchain)/\($0)/bin/node" }
     }
+
+    public static func runtimeBootstrapExecutable(
+        executableURL: URL? = Bundle.main.executableURL,
+        bundleURL: URL = Bundle.main.bundleURL,
+        home: String = NSHomeDirectory()
+    ) -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let executableURL, let helpers = enclosingBridgeHelpersDirectory(for: executableURL) {
+            candidates.append(helpers.appendingPathComponent("opl-runtime-bootstrap"))
+        }
+        candidates.append(bundleURL.appendingPathComponent("Contents/Helpers/opl-runtime-bootstrap"))
+        candidates.append(URL(fileURLWithPath: "\(home)/.local/bin/opl-runtime-bootstrap"))
+        return candidates.first { fm.isExecutableFile(atPath: $0.path) }
+    }
+
+    /// Hydrates a single-arch SHA-256-verified Node runtime into `~/.opl/toolchain/node-v*` when no local
+    /// compatible Node exists. Must only be invoked off `@MainActor`.
+    public static func ensureManagedNodeIfMissing(
+        minMajor: Int = 24,
+        minMinor: Int = 0,
+        executableURL: URL? = Bundle.main.executableURL,
+        bundleURL: URL = Bundle.main.bundleURL,
+        home: String = NSHomeDirectory()
+    ) -> String? {
+        guard let bootstrap = runtimeBootstrapExecutable(
+            executableURL: executableURL,
+            bundleURL: bundleURL,
+            home: home
+        ) else {
+            return nil
+        }
+        guard let result = EmbeddedLifecycle.captureProcessOutput(
+            bootstrap,
+            arguments: ["ensure-node", "--min-major", "\(minMajor)", "--min-minor", "\(minMinor)"],
+            timeoutSeconds: 260.0
+        ), result.terminationStatus == 0 else {
+            return nil
+        }
+        let path = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty, FileManager.default.isExecutableFile(atPath: path) else {
+            return nil
+        }
+        return path
+    }
 }

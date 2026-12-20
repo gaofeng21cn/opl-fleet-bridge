@@ -942,6 +942,15 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         if let fallback22 {
             return (fallback22, ["--experimental-strip-types"])
         }
+        if let hydrated = FleetBridgeRuntime.ensureManagedNodeIfMissing(minMajor: 22, minMinor: 6, home: home),
+           let ver = probeNodeVersion(hydrated) {
+            if ver.major > 22 || (ver.major == 22 && ver.minor >= 18) {
+                return (hydrated, [])
+            }
+            if ver.major == 22 && ver.minor >= 6 {
+                return (hydrated, ["--experimental-strip-types"])
+            }
+        }
         return nil
     }
 
