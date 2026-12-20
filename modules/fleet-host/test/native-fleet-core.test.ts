@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { executeRemoteComputeTool } from '../src/remote-compute.ts';
+import { executeRemoteComputeTool, resetWakeGuardForTests } from '../src/remote-compute.ts';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, '../../..');
@@ -172,6 +172,135 @@ test('remote-compute routes local exec, atomic file read/write, and background j
     assert.equal(finalStatus.exit_code, 0);
     assert.match(String(finalStatus.output), /bg-rust-job-done/);
   } finally {
+    for (const [k, prev] of savedEnv) {
+      if (prev === undefined) delete process.env[k];
+      else process.env[k] = prev;
+    }
+    fs.rmSync(scratchRoot, { recursive: true, force: true });
+  }
+});
+
+test('remote-compute routes remote SSH hosts through native opl-remote-worker and falls back cleanly to Python when absent', async () => {
+  const scratchRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-remote-ssh-native-'));
+  const fakeBinDir = path.join(scratchRoot, 'fake-bin');
+  const fleetDir = path.join(scratchRoot, 'instance', 'fleet');
+  fs.mkdirSync(fakeBinDir, { recursive: true });
+  fs.mkdirSync(fleetDir, { recursive: true });
+
+  const sshCallsLog = path.join(scratchRoot, 'ssh-calls.jsonl');
+  const fakeSshPath = path.join(fakeBinDir, 'ssh');
+  fs.writeFileSync(
+    fakeSshPath,
+    [
+      '#!/bin/sh',
+      'last_arg=""',
+      'for a in "$@"; do last_arg="$a"; done',
+      `python3 -c 'import json,sys; open(sys.argv[1],"a").write(json.dumps({"bytes":len(sys.argv[2].encode()),"cmd":sys.argv[2][:80]})+"\\n")' "${sshCallsLog}" "$last_arg"`,
+      'exec /bin/sh -c "$last_arg"',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+
+  const pointerPath = path.join(scratchRoot, 'pointer.json');
+  const routesPath = path.join(scratchRoot, 'routes.json');
+  const cfgPath = path.join(scratchRoot, 'companion.json');
+  fs.writeFileSync(pointerPath, JSON.stringify({ path: path.dirname(fleetDir) }), { mode: 0o600 });
+  fs.writeFileSync(
+    path.join(fleetDir, 'nodes.json'),
+    JSON.stringify({
+      nodes: {
+        remote_native_node: { approved: true, local: false, display_name: 'Remote Native Node' },
+        remote_fallback_node: { approved: true, local: false, display_name: 'Remote Fallback Node' },
+      },
+    }),
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(
+    routesPath,
+    JSON.stringify({
+      routes: {
+        remote_native_node: { ssh: 'mock-native-alias' },
+        remote_fallback_node: { ssh: 'mock-fallback-alias' },
+      },
+    }),
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(cfgPath, JSON.stringify({ remote_hosts: {} }), { mode: 0o600 });
+
+  const envOverrides: Record<string, string> = {
+    HOME: scratchRoot,
+    OPL_USER_HOME: scratchRoot,
+    PATH: `${fakeBinDir}${path.delimiter}${process.env.PATH || ''}`,
+    OPL_REMOTE_NATIVE_WORKER_PATH: remoteWorkerBin,
+    OPL_FLEET_INSTANCE_POINTER: pointerPath,
+    OPL_FLOW_INSTANCE_POINTER: pointerPath,
+    OPL_FLEET_ROUTES_PATH: routesPath,
+    OPL_COMPANION_CONFIG_PATH: cfgPath,
+    OPL_BRIDGE_STATE_DIR: path.join(scratchRoot, 'bridge-state'),
+    OPL_FLEET_STATE_ROOT: path.join(scratchRoot, 'fleet-state'),
+    OPL_FLEET_STATE_DIR: path.join(scratchRoot, 'fleet-state'),
+    OPL_DISABLE_FLEET_BACKGROUND_PROBE: '1',
+    OPL_DISABLE_REMOTE_JOB_REAPER: '1',
+  };
+  const savedEnv = Object.keys(envOverrides).map((k) => [k, process.env[k]] as const);
+  for (const [k, v] of Object.entries(envOverrides)) process.env[k] = v;
+  resetWakeGuardForTests();
+
+  try {
+    const res1 = (await executeRemoteComputeTool('remote_exec', {
+      host: 'remote_native_node',
+      argv: ['/bin/echo', 'remote-ssh-rust-ok'],
+      cwd: scratchRoot,
+      timeout_sec: 10,
+    })) as Record<string, unknown>;
+    assert.equal(res1.exit_code, 0);
+    assert.match(String(res1.stdout), /remote-ssh-rust-ok/);
+
+    const callsAfterNative = fs
+      .readFileSync(sshCallsLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.equal(callsAfterNative.length, 1);
+    assert.ok(
+      callsAfterNative[0].bytes < 600,
+      `Expected compact native SSH command (<600B), got ${callsAfterNative[0].bytes}B`,
+    );
+
+    process.env.OPL_REMOTE_NATIVE_WORKER_PATH = path.join(scratchRoot, 'nonexistent-opl-remote-worker');
+    const res2 = (await executeRemoteComputeTool('remote_exec', {
+      host: 'remote_fallback_node',
+      argv: ['/bin/echo', 'remote-ssh-py-fallback-ok'],
+      cwd: scratchRoot,
+      timeout_sec: 10,
+    })) as Record<string, unknown>;
+    assert.equal(res2.exit_code, 0);
+    assert.match(String(res2.stdout), /remote-ssh-py-fallback-ok/);
+    assert.doesNotMatch(String(res2.stderr), /__OPL_NO_NATIVE_WORKER__/);
+
+    const callsAfterFirstFallback = fs
+      .readFileSync(sshCallsLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.equal(callsAfterFirstFallback.length, 3);
+
+    const res3 = (await executeRemoteComputeTool('remote_exec', {
+      host: 'remote_fallback_node',
+      argv: ['/bin/echo', 'remote-ssh-cached-py-ok'],
+      cwd: scratchRoot,
+      timeout_sec: 10,
+    })) as Record<string, unknown>;
+    assert.equal(res3.exit_code, 0);
+    const callsAfterCachedFallback = fs
+      .readFileSync(sshCallsLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    assert.equal(callsAfterCachedFallback.length, 4);
+  } finally {
+    resetWakeGuardForTests();
     for (const [k, prev] of savedEnv) {
       if (prev === undefined) delete process.env[k];
       else process.env[k] = prev;

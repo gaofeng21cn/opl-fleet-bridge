@@ -160,9 +160,14 @@ export function setPendingDispatchHookForTests(hook: PendingDispatchTestHook | n
   pendingDispatchTestHook = hook;
 }
 
+const remoteNativeWorkerMissCache = new Map<string, number>();
+const REMOTE_NATIVE_RETRY_TTL_MS = 5 * 60_000;
+const REMOTE_NO_NATIVE_SENTINEL = '__OPL_NO_NATIVE_WORKER__';
+
 export function resetWakeGuardForTests() {
   activeWakes.clear();
   reservedInflightSlots.clear();
+  remoteNativeWorkerMissCache.clear();
   pendingDispatchTestHook = null;
   closePendingQueueConnections();
 }
@@ -1724,9 +1729,18 @@ function localPythonExecutable(): string {
   return resolveExecutable('OPL_LOCAL_PYTHON_BIN', 'python3') || 'python3';
 }
 
+function isNativeWorkerDisabled(): boolean {
+  for (const key of ['OPL_DISABLE_NATIVE_WORKER', 'OPL_FLEET_DISABLE_NATIVE_WORKER']) {
+    const raw = (process.env[key] || '').trim().toLowerCase();
+    if (raw === '1' || raw === 'true' || raw === 'yes') {
+      return true;
+    }
+  }
+  return false;
+}
+
 function localNativeWorkerExecutable(): string | undefined {
-  const disabled = (process.env.OPL_DISABLE_NATIVE_WORKER || '').trim().toLowerCase();
-  if (disabled === '1' || disabled === 'true' || disabled === 'yes') {
+  if (isNativeWorkerDisabled()) {
     return undefined;
   }
   const explicit = string(process.env.OPL_NATIVE_WORKER_BIN);
@@ -1800,6 +1814,39 @@ async function runWorker(
   }
   const route = await selectRoute(host);
   if (!route.alias) throw new Error('该主机没有可用的 SSH 路由。');
+
+  if (action !== 'repo_run' && !isNativeWorkerDisabled()) {
+    const lastMissAt = remoteNativeWorkerMissCache.get(host.id);
+    if (lastMissAt === undefined || Date.now() - lastMissAt >= REMOTE_NATIVE_RETRY_TTL_MS) {
+      const explicitRemoteBin = string(process.env.OPL_REMOTE_NATIVE_WORKER_PATH)?.trim();
+      const remoteBinExpr = explicitRemoteBin
+        ? quote(explicitRemoteBin)
+        : '"$HOME/.local/bin/opl-remote-worker"';
+      const nativeCommand = `if [ -x ${remoteBinExpr} ]; then exec ${remoteBinExpr} ${quote(action)} ${quote(options)}; else printf '${REMOTE_NO_NATIVE_SENTINEL}\\n' >&2; exit 127; fi`;
+      if (Buffer.byteLength(nativeCommand) <= 120_000) {
+        const nativeHooks: RunStreamHooks | undefined = hooks?.onStderr
+          ? {
+              ...hooks,
+              onStderr: (chunk: string) => {
+                if (chunk.includes(REMOTE_NO_NATIVE_SENTINEL)) return;
+                hooks.onStderr!(chunk);
+              },
+            }
+          : hooks;
+        const nativeRes = await ssh(route.alias, nativeCommand, timeoutMs, limit, input, nativeHooks);
+        if (nativeRes.missing) throw new Error('宿主机无法启动 ssh。');
+        const missedNative =
+          nativeRes.code === 127 &&
+          nativeRes.stderr.toString('utf8').includes(REMOTE_NO_NATIVE_SENTINEL);
+        if (!missedNative) {
+          remoteNativeWorkerMissCache.delete(host.id);
+          return { result: nativeRes, channel: route.channel };
+        }
+        remoteNativeWorkerMissCache.set(host.id, Date.now());
+      }
+    }
+  }
+
   const script = ['python3', '-c', quote(REMOTE_WORKER), quote(action), quote(options)];
   if (needsWorkerSource) script.push(quote(REMOTE_WORKER));
   const command = script.join(' ');
