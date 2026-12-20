@@ -2528,13 +2528,13 @@ async function* resolveCandidateHostsForWorkload(
     }
     throw new Error('没有符合筛选条件的可选远端主机。');
   }
-  let yieldedOnline = false;
+  const onlineHostIds = new Set<string>();
   for (const candidate of ranked.candidates) {
     const host = hosts.get(candidate.host_id);
     if (!host) continue;
     const probe = await probeSsh(host, 4000);
     if (probe.online) {
-      yieldedOnline = true;
+      onlineHostIds.add(host.id);
       yield {
         host,
         selection: {
@@ -2549,74 +2549,85 @@ async function* resolveCandidateHostsForWorkload(
       };
     }
   }
-  if (yieldedOnline) {
+  if (!allowWake) {
+    if (onlineHostIds.size > 0) {
+      return;
+    }
+    throw new Error('所有候选远端主机当前离线（如需自动唤醒可传 allow_wake: true）。');
+  }
+  let yieldedWoken = false;
+  for (const candidate of ranked.candidates) {
+    const host = hosts.get(candidate.host_id);
+    if (!host || onlineHostIds.has(host.id) || !['wol', 'gcp_instance'].includes(host.powerKind)) continue;
+    const effectiveWait = requestedWakeWait ?? host.wakeTimeoutSec;
+    let stopCascadeError: string | null = null;
+    try {
+      const wakeStartMs = Date.now();
+      const woken = await hostPower(
+        host,
+        {
+          action: 'wake',
+          wait_sec: effectiveWait,
+          ...(onlineHostIds.size > 0 ? { scale_out_busy_hosts: [...onlineHostIds] } : {}),
+          ...(args.force !== undefined ? { force: args.force } : {}),
+        },
+        hosts,
+      );
+      const wokenOnline =
+        ('online' in woken && woken.online === true) ||
+        (effectiveWait === 0 && (await probeSsh(host, 4000)).online);
+      if (wokenOnline) {
+        yieldedWoken = true;
+        yield {
+          host,
+          selection: {
+            selected_by: ranked.source,
+            score: candidate.score,
+            selection_status: string(candidate.selection_status) ?? 'wakeable',
+            woken: true,
+            wake_ms: Math.max(0, Date.now() - wakeStartMs),
+            ...(ranked.auto_prefer_applied
+              ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer }
+              : {}),
+          },
+        };
+        continue;
+      }
+      if (woken.skipped_reason) {
+        stopCascadeError =
+          string(woken.message) || `已阻止自动唤醒备用机 ${host.id}（${String(woken.skipped_reason)}）。`;
+      } else if (woken.still_booting_possible === true) {
+        stopCascadeError =
+          string(woken.hint) ||
+          `主机 ${host.id} 已发送 WoL 魔术包，可能仍在冷启动窗口内，请用 remote_host_power(action="status") 复查后再决定是否切换备用机。`;
+      } else if ((await probeSsh(host, 3000)).online) {
+        yieldedWoken = true;
+        yield {
+          host,
+          selection: {
+            selected_by: ranked.source,
+            score: candidate.score,
+            selection_status: string(candidate.selection_status) ?? 'wakeable',
+            woken: true,
+            wake_ms: Math.max(0, Date.now() - wakeStartMs),
+            ...(ranked.auto_prefer_applied
+              ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer }
+              : {}),
+          },
+        };
+        continue;
+      }
+    } catch {
+      // Try next wakeable candidate.
+    }
+    if (stopCascadeError) {
+      throw new Error(stopCascadeError);
+    }
+  }
+  if (onlineHostIds.size > 0 || yieldedWoken) {
     return;
   }
-  if (allowWake) {
-    for (const candidate of ranked.candidates) {
-      const host = hosts.get(candidate.host_id);
-      if (!host || !['wol', 'gcp_instance'].includes(host.powerKind)) continue;
-      const effectiveWait = requestedWakeWait ?? host.wakeTimeoutSec;
-      let stopCascadeError: string | null = null;
-      try {
-        const wakeStartMs = Date.now();
-        const woken = await hostPower(
-          host,
-          { action: 'wake', wait_sec: effectiveWait, ...(args.force !== undefined ? { force: args.force } : {}) },
-          hosts,
-        );
-        const wokenOnline =
-          ('online' in woken && woken.online === true) ||
-          (effectiveWait === 0 && (await probeSsh(host, 4000)).online);
-        if (wokenOnline) {
-          yield {
-            host,
-            selection: {
-              selected_by: ranked.source,
-              score: candidate.score,
-              selection_status: string(candidate.selection_status) ?? 'wakeable',
-              woken: true,
-              wake_ms: Math.max(0, Date.now() - wakeStartMs),
-              ...(ranked.auto_prefer_applied
-                ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer }
-                : {}),
-            },
-          };
-          return;
-        }
-        if (woken.skipped_reason) {
-          stopCascadeError =
-            string(woken.message) || `已阻止自动唤醒备用机 ${host.id}（${String(woken.skipped_reason)}）。`;
-        } else if (woken.still_booting_possible === true) {
-          stopCascadeError =
-            string(woken.hint) ||
-            `主机 ${host.id} 已发送 WoL 魔术包，可能仍在冷启动窗口内，请用 remote_host_power(action="status") 复查后再决定是否切换备用机。`;
-        } else if ((await probeSsh(host, 3000)).online) {
-          yield {
-            host,
-            selection: {
-              selected_by: ranked.source,
-              score: candidate.score,
-              selection_status: string(candidate.selection_status) ?? 'wakeable',
-              woken: true,
-              wake_ms: Math.max(0, Date.now() - wakeStartMs),
-              ...(ranked.auto_prefer_applied
-                ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer }
-                : {}),
-            },
-          };
-          return;
-        }
-      } catch {
-        // Try next wakeable candidate.
-      }
-      if (stopCascadeError) {
-        throw new Error(stopCascadeError);
-      }
-    }
-    throw new Error('自动选机未能唤醒在线的远端主机。');
-  }
-  throw new Error('所有候选远端主机当前离线（如需自动唤醒可传 allow_wake: true）。');
+  throw new Error('自动选机未能唤醒在线的远端主机。');
 }
 
 async function startSingleRemoteJobOnHost(opts: {
@@ -3053,12 +3064,14 @@ async function resolveTargetHost(
       throw new Error('没有符合筛选条件的可选远端主机。');
     }
     const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
+    const onlineHostIds = new Set<string>();
     let firstBusyOnline: { host: Host; selection: HostSelectionInfo } | null = null;
     for (const candidate of ranked.candidates) {
       const host = hosts.get(candidate.host_id);
       if (!host) continue;
       const probe = await probeSsh(host, 4000);
       if (probe.online) {
+        onlineHostIds.add(host.id);
         const selection: HostSelectionInfo = {
           selected_by: ranked.source,
           score: candidate.score,
@@ -3077,20 +3090,22 @@ async function resolveTargetHost(
         return { host, selection };
       }
     }
-    if (firstBusyOnline) {
-      return firstBusyOnline;
-    }
     if (allowWake) {
       for (const candidate of ranked.candidates) {
         const host = hosts.get(candidate.host_id);
-        if (!host || !['wol', 'gcp_instance'].includes(host.powerKind)) continue;
+        if (!host || onlineHostIds.has(host.id) || !['wol', 'gcp_instance'].includes(host.powerKind)) continue;
         const effectiveWait = requestedWakeWait ?? host.wakeTimeoutSec;
         let stopCascadeError: string | null = null;
         try {
           const wakeStartMs = Date.now();
           const woken = await hostPower(
             host,
-            { action: 'wake', wait_sec: effectiveWait, ...(args.force !== undefined ? { force: args.force } : {}) },
+            {
+              action: 'wake',
+              wait_sec: effectiveWait,
+              ...(onlineHostIds.size > 0 ? { scale_out_busy_hosts: [...onlineHostIds] } : {}),
+              ...(args.force !== undefined ? { force: args.force } : {}),
+            },
             hosts,
           );
           const wokenOnline = ('online' in woken && woken.online === true)
@@ -3133,7 +3148,13 @@ async function resolveTargetHost(
           throw new Error(stopCascadeError);
         }
       }
+      if (firstBusyOnline) {
+        return firstBusyOnline;
+      }
       throw new Error('自动选机未能唤醒在线的远端主机。');
+    }
+    if (firstBusyOnline) {
+      return firstBusyOnline;
     }
     throw new Error('所有候选远端主机当前离线（如需自动唤醒可传 allow_wake: true）。');
   }
@@ -3918,6 +3939,12 @@ async function hostPower(host: Host, args: Fields, allHosts?: Map<string, Host>)
     }
   }
 
+  const scaleOutBusySet = new Set(
+    Array.isArray(args.scale_out_busy_hosts)
+      ? args.scale_out_busy_hosts.filter((item): item is string => typeof item === 'string')
+      : [],
+  );
+
   if (host.powerKind === 'wol' && !force) {
     for (const other of activeWakes.values()) {
       if (other.scope !== host.wakeScope || other.hostId === host.id || other.powerKind !== 'wol') continue;
@@ -3941,6 +3968,9 @@ async function hostPower(host: Host, args: Fields, allHosts?: Map<string, Host>)
           }
         }
         if (other.settledOnline) {
+          if (scaleOutBusySet.has(other.hostId)) {
+            continue;
+          }
           return {
             ...metadata,
             triggered: false,

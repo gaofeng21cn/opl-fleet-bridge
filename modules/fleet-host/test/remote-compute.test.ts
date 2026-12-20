@@ -2146,3 +2146,188 @@ test('Gemini Web GraphQL v2 signature, includeUsageLimits, @defer chunks, expire
   }
 });
 
+test('host=auto with allow_wake=true scales out to wake offline secondary CUDA host when online primary holds gpu-exclusive', async (t) => {
+  resetWakeGuardForTests();
+  t.after(resetWakeGuardForTests);
+  const { bin } = fixture(t);
+  const secondId = 'nuc-3090';
+  const secondIp = '192.0.2.35';
+  const pointer = process.env.OPL_FLOW_INSTANCE_POINTER!;
+  const instanceRoot = JSON.parse(fs.readFileSync(pointer, 'utf8')).path as string;
+  const nodesPath = path.join(instanceRoot, 'fleet', 'nodes.json');
+  const nodesJson = JSON.parse(fs.readFileSync(nodesPath, 'utf8'));
+  nodesJson.nodes[fleetId].labels = ['linux', 'gpu', 'cuda'];
+  nodesJson.nodes[fleetId].scheduling = {
+    site: 'home',
+    network_tier: 'lan',
+    preferred_for: ['gpu'],
+    priority: 850,
+    max_slots: 4,
+    exclusive_tags: ['gpu-exclusive'],
+  };
+  nodesJson.nodes[secondId] = {
+    approved: true,
+    display_name: 'RTX 3090 NUC',
+    availability_policy: 'on_demand',
+    labels: ['linux', 'gpu', 'cuda'],
+    scheduling: {
+      site: 'home',
+      network_tier: 'lan',
+      preferred_for: ['gpu'],
+      priority: 550,
+      max_slots: 2,
+      exclusive_tags: ['gpu-exclusive'],
+    },
+  };
+  fs.writeFileSync(nodesPath, JSON.stringify(nodesJson), { mode: 0o600 });
+
+  const routesPath = process.env.OPL_FLEET_ROUTES_PATH!;
+  const routesJson = JSON.parse(fs.readFileSync(routesPath, 'utf8'));
+  routesJson.routes[fleetId].power_control.wake_timeout_seconds = 30;
+  routesJson.routes[secondId] = {
+    ssh: 'nuc-default',
+    lan_host: secondIp,
+    lan_ssh: 'nuc-lan',
+    tailscale_host: 'nuc-tail',
+    power_control: {
+      kind: 'wol',
+      lan_probe_port: 2222,
+      mac: '02:00:00:00:00:ac',
+      broadcast: '192.0.2.255',
+      wake_timeout_seconds: 30,
+      sleep_command: 'fixture',
+    },
+  };
+  fs.writeFileSync(routesPath, JSON.stringify(routesJson), { mode: 0o600 });
+
+  let wsOnline = false;
+  let nucOnline = false;
+  t.mock.method(net, 'createConnection', (options: net.NetConnectOpts) => {
+    const targetHost = typeof options === 'object' && 'host' in options ? options.host : '';
+    const socket = Object.assign(new EventEmitter(), { destroy() {} });
+    const online = targetHost === address ? wsOnline : targetHost === secondIp ? nucOnline : false;
+    queueMicrotask(() => (online ? socket.emit('connect') : socket.emit('error', new Error('offline'))));
+    return socket;
+  });
+
+  fs.writeFileSync(
+    path.join(bin, 'ssh'),
+    [
+      '#!/bin/sh',
+      'set -eu',
+      'shift $(( $# - 2 ))',
+      'alias="$1"',
+      'cmd="$2"',
+      'if [ "$cmd" = "true" ]; then',
+      '  case "$alias" in',
+      '    lan-route|default-route) grep -q "^allow-ws-ssh$" "$OPL_TEST_REMOTE_LOG" || exit 255 ;;',
+      '    nuc-lan|nuc-default) grep -q "^allow-nuc-ssh$" "$OPL_TEST_REMOTE_LOG" || exit 255 ;;',
+      '    *) exit 255 ;;',
+      '  esac',
+      'fi',
+      'printf "ssh %s\\n" "$alias" >> "$OPL_TEST_REMOTE_LOG"',
+      'cd "$OPL_TEST_REMOTE_HOME"',
+      'exec /usr/bin/env HOME="$OPL_TEST_REMOTE_HOME" /bin/sh -c "$cmd"',
+    ].join('\n'),
+    { mode: 0o700 },
+  );
+
+  const leaseStatePath = path.join(instanceRoot, 'active-leases.json');
+  fs.writeFileSync(leaseStatePath, '{}', { mode: 0o600 });
+  fs.writeFileSync(
+    path.join(bin, 'opl-fleet'),
+    [
+      '#!/usr/bin/env python3',
+      'import json, os, sys',
+      'args = sys.argv[1:]',
+      'lp = ' + JSON.stringify(leaseStatePath),
+      'leases = json.load(open(lp)) if os.path.exists(lp) else {}',
+      'if "power" in args:',
+      '    idx = args.index("power")',
+      '    action, node = args[idx + 1], args[idx + 2]',
+      '    if action == "wake":',
+      '        with open(os.environ["OPL_TEST_REMOTE_LOG"], "a", encoding="utf-8") as out:',
+      '            out.write(f"fleet wake {node}\\n")',
+      '            if node == "workstation": out.write("allow-ws-ssh\\n")',
+      '            if node == "nuc-3090": out.write("allow-nuc-ssh\\n")',
+      '        print(json.dumps({"ok": True, "node_id": node}))',
+      '        sys.exit(0)',
+      'if "select" in args:',
+      '    print(json.dumps({"nodes": [',
+      '        {"node_id": "workstation", "selection_status": "online", "score": 850, "network_tier": "lan", "site": "home"},',
+      '        {"node_id": "nuc-3090", "selection_status": "wakeable", "score": 550, "network_tier": "lan", "site": "home"},',
+      '    ]}))',
+      '    sys.exit(0)',
+      'if "lease" in args and "acquire" in args:',
+      '    node = args[args.index("acquire") + 1]',
+      '    owner = args[args.index("--owner-task") + 1]',
+      '    if node in leases:',
+      '        sys.stderr.write(f"exclusive_tag_conflict: gpu-exclusive held on {node}\\n")',
+      '        sys.exit(1)',
+      '    rec = {"node_id": node, "lease_id": f"lease-{node}", "generation": 1, "nonce": "c"*32, "owner_task": owner}',
+      '    leases[node] = rec',
+      '    json.dump(leases, open(lp, "w"))',
+      '    print(json.dumps({"lease": rec}))',
+      '    sys.exit(0)',
+      'if "lease" in args and "release" in args:',
+      '    node = args[args.index("release") + 1]',
+      '    leases.pop(node, None)',
+      '    json.dump(leases, open(lp, "w"))',
+      '    print("{}")',
+      '    sys.exit(0)',
+      'if "run-record" in args:',
+      '    print("{}")',
+      '    sys.exit(0)',
+      'sys.exit(98)',
+    ].join('\n'),
+    { mode: 0o700 },
+  );
+
+  // Job 1 wakes primary workstation (4090) and holds gpu-exclusive
+  setTimeout(() => {
+    wsOnline = true;
+  }, 50);
+  const job1 = await remoteCall<{
+    host_id: string;
+    job_id: string;
+    lease_id?: string;
+    selection?: { woken?: boolean };
+  }>('remote_job_start', {
+    host: 'auto',
+    gpu_api: 'cuda',
+    allow_wake: true,
+    wake_wait_sec: 5,
+    slots: 1,
+    exclusive_tags: ['gpu-exclusive'],
+    command: 'sleep 2',
+  });
+  assert.equal(job1.host_id, fleetId);
+  assert.equal(job1.selection?.woken, true);
+  assert.equal(job1.lease_id, 'lease-workstation');
+
+  // Job 2 arrives while workstation is online + recently woken + saturated on gpu-exclusive:
+  // must automatically scale out, wake offline nuc-3090, and acquire lease-nuc-3090!
+  setTimeout(() => {
+    nucOnline = true;
+  }, 50);
+  const job2 = await remoteCall<{
+    host_id: string;
+    job_id: string;
+    lease_id?: string;
+    selection?: { woken?: boolean };
+  }>('remote_job_start', {
+    host: 'auto',
+    gpu_api: 'cuda',
+    allow_wake: true,
+    wake_wait_sec: 5,
+    slots: 1,
+    exclusive_tags: ['gpu-exclusive'],
+    command: 'printf "nuc-3090-scaled-out\\n"',
+  });
+  assert.equal(job2.host_id, secondId);
+  assert.equal(job2.selection?.woken, true);
+  assert.equal(job2.lease_id, 'lease-nuc-3090');
+
+  await remoteCall('remote_job_kill', { host: fleetId, job_id: job1.job_id });
+  await remoteCall('remote_job_kill', { host: secondId, job_id: job2.job_id });
+});
