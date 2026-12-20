@@ -1724,6 +1724,33 @@ function localPythonExecutable(): string {
   return resolveExecutable('OPL_LOCAL_PYTHON_BIN', 'python3') || 'python3';
 }
 
+function localNativeWorkerExecutable(): string | undefined {
+  const disabled = (process.env.OPL_DISABLE_NATIVE_WORKER || '').trim().toLowerCase();
+  if (disabled === '1' || disabled === 'true' || disabled === 'yes') {
+    return undefined;
+  }
+  const explicit = string(process.env.OPL_NATIVE_WORKER_BIN);
+  const moduleDir = path.dirname(new URL(import.meta.url).pathname);
+  const repoCandidate = path.resolve(
+    moduleDir,
+    '../../../native/fleet-core/target/release/opl-remote-worker',
+  );
+  const candidates = [
+    ...(explicit ? [expandHome(explicit)] : []),
+    repoCandidate,
+    path.join(home(), '.local/bin/opl-remote-worker'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // try next candidate
+    }
+  }
+  return resolveExecutable('OPL_NATIVE_WORKER_BIN', 'opl-remote-worker') || undefined;
+}
+
 async function runWorker(
   host: Host,
   action: string,
@@ -1739,9 +1766,25 @@ async function runWorker(
     action === 'exec_or_promote' ||
     (action === 'repo_run' && fields.mode === 'job');
   if (host.isLocal) {
+    const localHome = home();
+    const nativeWorker = action !== 'repo_run' ? localNativeWorkerExecutable() : undefined;
+    if (nativeWorker) {
+      const nativeRes = await run(
+        nativeWorker,
+        [action, options],
+        timeoutMs,
+        limit,
+        input,
+        { ...commandEnv(), HOME: localHome },
+        localHome,
+        hooks,
+      );
+      if (!nativeRes.missing) {
+        return { result: nativeRes, channel: 'local' as const };
+      }
+    }
     const args = ['-c', REMOTE_WORKER, action, options];
     if (needsWorkerSource) args.push(REMOTE_WORKER);
-    const localHome = home();
     const result = await run(
       localPythonExecutable(),
       args,

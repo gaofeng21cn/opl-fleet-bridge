@@ -8,3 +8,4 @@ __pycache__/
 .venv/
 obj/
 /windows/runtime/
+/native/*/target/

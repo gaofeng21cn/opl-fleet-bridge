@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { executeRemoteComputeTool } from '../src/remote-compute.ts';
+
+const testDir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(testDir, '../../..');
+const nativeTargetDir = path.join(repoRoot, 'native/fleet-core/target/release');
+const hostExecBin = path.join(nativeTargetDir, 'opl-host-exec');
+const remoteWorkerBin = path.join(nativeTargetDir, 'opl-remote-worker');
+
+test('native Rust binaries opl-host-exec and opl-remote-worker exist and execute', () => {
+  assert.ok(fs.existsSync(hostExecBin), `Expected binary at ${hostExecBin}`);
+  assert.ok(fs.existsSync(remoteWorkerBin), `Expected binary at ${remoteWorkerBin}`);
+
+  const helpRes = spawnSync(hostExecBin, ['--help'], { encoding: 'utf8' });
+  assert.equal(helpRes.status, 0);
+  assert.match(helpRes.stderr, /opl-host-exec/);
+});
+
+test('opl-host-exec performs atomic File-Queue IPC roundtrip and cleans up req/res artifacts', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-native-ipc-'));
+  try {
+    fs.writeFileSync(path.join(tmpState, 'daemon.json'), '{"ok":true}\n', { mode: 0o600 });
+    const secretToken = 'a'.repeat(40);
+    fs.writeFileSync(path.join(tmpState, 'daemon.token'), `${secretToken}\n`, { mode: 0o600 });
+
+    const reqDir = path.join(tmpState, 'ipc', 'req');
+    const resDir = path.join(tmpState, 'ipc', 'res');
+    fs.mkdirSync(reqDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(resDir, { recursive: true, mode: 0o700 });
+
+    const child = spawn(hostExecBin, ['--ping'], {
+      env: {
+        ...process.env,
+        OPL_BRIDGE_STATE_DIR: tmpState,
+        OPL_PERSISTENT_HOST_STATE_DIR: 'off',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stdout = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString('utf8');
+    });
+
+    const deadline = Date.now() + 4000;
+    let answered = false;
+    while (Date.now() < deadline && !answered) {
+      const files = fs.readdirSync(reqDir).filter((f) => !f.startsWith('.') && f.endsWith('.json'));
+      if (files.length > 0) {
+        const reqFile = path.join(reqDir, files[0]);
+        const payload = JSON.parse(fs.readFileSync(reqFile, 'utf8'));
+        assert.equal(payload.token, secretToken);
+        assert.equal(payload.action, 'ping');
+        fs.rmSync(reqFile, { force: true });
+        fs.writeFileSync(
+          path.join(resDir, files[0]),
+          JSON.stringify({ id: payload.id, ok: true, daemon: 'rust-verified' }),
+          { mode: 0o600 },
+        );
+        answered = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(answered, 'opl-host-exec should publish an IPC request JSON file');
+
+    const exitCode: number | null = await new Promise((resolve) => child.on('close', resolve));
+    assert.equal(exitCode, 0);
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.daemon, 'rust-verified');
+    assert.deepEqual(fs.readdirSync(resDir), []);
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
+});
+
+test('remote-compute routes local exec, atomic file read/write, and background jobs through native opl-remote-worker', async () => {
+  const scratchRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-native-worker-home-'));
+  const fleetDir = path.join(scratchRoot, 'instance', 'fleet');
+  fs.mkdirSync(fleetDir, { recursive: true });
+  const pointerPath = path.join(scratchRoot, 'pointer.json');
+  const routesPath = path.join(scratchRoot, 'routes.json');
+  const cfgPath = path.join(scratchRoot, 'companion.json');
+
+  fs.writeFileSync(pointerPath, JSON.stringify({ path: path.dirname(fleetDir) }), { mode: 0o600 });
+  fs.writeFileSync(
+    path.join(fleetDir, 'nodes.json'),
+    JSON.stringify({
+      nodes: {
+        local_test: { approved: true, local: true, display_name: 'Local Rust Worker Test' },
+      },
+    }),
+    { mode: 0o600 },
+  );
+  fs.writeFileSync(routesPath, JSON.stringify({ routes: { local_test: { local: true } } }), { mode: 0o600 });
+  fs.writeFileSync(cfgPath, JSON.stringify({ remote_hosts: {} }), { mode: 0o600 });
+
+  const envOverrides: Record<string, string> = {
+    HOME: scratchRoot,
+    OPL_USER_HOME: scratchRoot,
+    OPL_NATIVE_WORKER_BIN: remoteWorkerBin,
+    OPL_FLEET_INSTANCE_POINTER: pointerPath,
+    OPL_FLOW_INSTANCE_POINTER: pointerPath,
+    OPL_FLEET_ROUTES_PATH: routesPath,
+    OPL_COMPANION_CONFIG_PATH: cfgPath,
+    OPL_BRIDGE_STATE_DIR: path.join(scratchRoot, 'bridge-state'),
+    OPL_FLEET_STATE_ROOT: path.join(scratchRoot, 'fleet-state'),
+    OPL_FLEET_STATE_DIR: path.join(scratchRoot, 'fleet-state'),
+    OPL_DISABLE_FLEET_BACKGROUND_PROBE: '1',
+    OPL_DISABLE_REMOTE_JOB_REAPER: '1',
+  };
+  const savedEnv = Object.keys(envOverrides).map((k) => [k, process.env[k]] as const);
+  for (const [k, v] of Object.entries(envOverrides)) process.env[k] = v;
+
+  try {
+    const targetFile = path.join(scratchRoot, 'notes.txt');
+    const writeRes = (await executeRemoteComputeTool('remote_write_file', {
+      host: 'local_test',
+      path: targetFile,
+      content: 'line-1\n',
+      mode: '0600',
+    })) as Record<string, unknown>;
+    assert.equal(writeRes.written, true);
+
+    await executeRemoteComputeTool('remote_write_file', {
+      host: 'local_test',
+      path: targetFile,
+      content: 'line-2\n',
+      append: true,
+    });
+
+    const readRes = (await executeRemoteComputeTool('remote_read_file', {
+      host: 'local_test',
+      path: targetFile,
+    })) as Record<string, unknown>;
+    assert.equal(readRes.content, 'line-1\nline-2\n');
+
+    const execRes = (await executeRemoteComputeTool('remote_exec', {
+      host: 'local_test',
+      argv: ['/bin/echo', 'native-rust-exec-ok'],
+      cwd: scratchRoot,
+      timeout_sec: 10,
+    })) as Record<string, unknown>;
+    assert.equal(execRes.exit_code, 0);
+    assert.match(String(execRes.stdout), /native-rust-exec-ok/);
+
+    const jobStart = (await executeRemoteComputeTool('remote_job_start', {
+      host: 'local_test',
+      command: 'printf "bg-rust-job-done\\n"',
+      cwd: scratchRoot,
+    })) as Record<string, unknown>;
+    const jobId = String(jobStart.job_id);
+    assert.match(jobId, /^[0-9]{13}-[0-9a-f]{16}$/);
+
+    let finalStatus: Record<string, unknown> = {};
+    for (let i = 0; i < 40; i += 1) {
+      finalStatus = (await executeRemoteComputeTool('remote_job_status', {
+        host: 'local_test',
+        job_id: jobId,
+      })) as Record<string, unknown>;
+      if (finalStatus.status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    assert.equal(finalStatus.status, 'completed');
+    assert.equal(finalStatus.exit_code, 0);
+    assert.match(String(finalStatus.output), /bg-rust-job-done/);
+  } finally {
+    for (const [k, prev] of savedEnv) {
+      if (prev === undefined) delete process.env[k];
+      else process.env[k] = prev;
+    }
+    fs.rmSync(scratchRoot, { recursive: true, force: true });
+  }
+});

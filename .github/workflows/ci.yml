@@ -21,13 +21,18 @@ jobs:
           node-version: "24"
           cache: "npm"
           cache-dependency-path: modules/**/package-lock.json
+      - name: Build and test native Rust Fleet Core (opl-host-exec & opl-remote-worker)
+        run: |
+          cargo test --manifest-path native/fleet-core/Cargo.toml
+          cargo build --release --manifest-path native/fleet-core/Cargo.toml
       - name: Validate version sync, Sparkle contract, and OPLPaths wiring
         run: node scripts/validate.mjs
-      - name: Typecheck Fleet Host module
+      - name: Typecheck & test native integration in Fleet Host module
         working-directory: modules/fleet-host
         run: |
           npm ci --no-audit --no-fund
           npm run typecheck
+          node --test test/native-fleet-core.test.ts
       - name: Build self-contained bundle and test Fleet Link Host module
         working-directory: modules/fleet-link/host
         run: |
