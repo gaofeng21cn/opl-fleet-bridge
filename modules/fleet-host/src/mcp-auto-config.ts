@@ -155,12 +155,13 @@ function isRegularFileOrAbsent(targetPath: string): boolean {
 }
 
 function isGeminiInstalledForHome(homeDir: string, opts: ProvisionMcpOptions = {}): boolean {
-  if (opts.geminiAppPath) {
-    if (fs.existsSync(opts.geminiAppPath)) return true;
-    return fs.existsSync(path.join(homeDir, '.gemini'));
+  if (opts.geminiAppPath !== undefined) {
+    return Boolean(opts.geminiAppPath && fs.existsSync(opts.geminiAppPath));
+  }
+  if (opts.geminiCoreDataStorePath && fs.existsSync(opts.geminiCoreDataStorePath)) {
+    return true;
   }
   return (
-    fs.existsSync(path.join(homeDir, '.gemini')) ||
     fs.existsSync('/Applications/Gemini.app') ||
     fs.existsSync(path.join(homeDir, 'Applications', 'Gemini.app')) ||
     Boolean(opts.targets && opts.targets.length === 1 && opts.targets[0] === 'gemini')
@@ -330,29 +331,30 @@ export function ensureSpaceFreeSymlinks(
 
     // 3. Stage physical executable bundles directly inside every Gemini sandbox user home
     // (~/.gemini/users/<userN>/.local/bin/) — replacing legacy cross-directory symlinks that Seatbelt blocked!
-    const geminiUsersRoot = path.join(homeDir, '.gemini', 'users');
-    const geminiPresent =
-      options.geminiInstalled ?? fs.existsSync(path.join(homeDir, '.gemini'));
-    const userNames = new Set<string>();
-    if (fs.existsSync(geminiUsersRoot)) {
-      try {
-        for (const entry of fs.readdirSync(geminiUsersRoot, { withFileTypes: true })) {
-          if (entry.isDirectory()) {
-            userNames.add(entry.name);
+    const geminiPresent = options.geminiInstalled ?? false;
+    if (geminiPresent) {
+      const geminiUsersRoot = path.join(homeDir, '.gemini', 'users');
+      const userNames = new Set<string>();
+      if (fs.existsSync(geminiUsersRoot)) {
+        try {
+          for (const entry of fs.readdirSync(geminiUsersRoot, { withFileTypes: true })) {
+            if (entry.isDirectory()) {
+              userNames.add(entry.name);
+            }
           }
+        } catch {
+          // ignore scan errors
         }
-      } catch {
-        // ignore scan errors
       }
-    }
-    if (geminiPresent && userNames.size === 0) {
-      userNames.add('user1');
-    }
-    for (const userName of userNames) {
-      stagePhysicalHostExecBundle(
-        repoDir,
-        path.join(geminiUsersRoot, userName, '.local', 'bin'),
-      );
+      if (userNames.size === 0) {
+        userNames.add('user1');
+      }
+      for (const userName of userNames) {
+        stagePhysicalHostExecBundle(
+          repoDir,
+          path.join(geminiUsersRoot, userName, '.local', 'bin'),
+        );
+      }
     }
   }
   return resolved;
@@ -363,7 +365,7 @@ export function provisionZeroPopupSkills(
   options: { geminiInstalled?: boolean } = {},
 ): string[] {
   const geminiEnabled =
-    options.geminiInstalled ?? fs.existsSync(path.join(homeDir, '.gemini'));
+    Boolean(options.geminiInstalled) || fs.existsSync(path.join(homeDir, '.gemini'));
   const candidateRoots: Array<{ enabled: boolean; skillDir: string }> = [
     {
       enabled: true,
@@ -554,7 +556,7 @@ function provisionGeminiApp(
       config_path: configPath,
       active_servers: [],
       connectors_enabled: false,
-      detail: 'Gemini for Mac 未安装',
+      detail: '未安装 Gemini App（可选增强已跳过）',
     };
   }
 
@@ -1119,22 +1121,33 @@ export function provisionMcpClients(options: ProvisionMcpOptions = {}): Provisio
       return false;
     }
   };
-  const hostExecPaths = [tmpHostExec, sandboxUserHostExec].filter(isRegularExec);
-  const geminiReadiness: GeminiEnhancementReadiness = {
-    installed: Boolean(geminiReport?.available),
-    mcp_configured: Boolean(
-      geminiReport &&
-        geminiReport.available &&
-        (geminiReport.status === 'configured' || geminiReport.status === 'unchanged') &&
-        geminiReport.active_servers.length > 0,
-    ),
-    connectors_enabled: Boolean(geminiReport?.connectors_enabled),
-    skill_installed: fs.existsSync(geminiSkillFile),
-    sandbox_host_exec_ready: isRegularExec(tmpHostExec) && (!geminiInstalled || isRegularExec(sandboxUserHostExec)),
-    fda_verified: options.fdaGranted !== false,
-    host_exec_paths: hostExecPaths,
-    active_servers: geminiReport?.active_servers ?? [],
-  };
+  const hostExecPaths = (geminiInstalled ? [tmpHostExec, sandboxUserHostExec] : [tmpHostExec]).filter(isRegularExec);
+  const geminiReadiness: GeminiEnhancementReadiness = geminiInstalled
+    ? {
+        installed: Boolean(geminiReport?.available),
+        mcp_configured: Boolean(
+          geminiReport &&
+            geminiReport.available &&
+            (geminiReport.status === 'configured' || geminiReport.status === 'unchanged') &&
+            geminiReport.active_servers.length > 0,
+        ),
+        connectors_enabled: Boolean(geminiReport?.connectors_enabled),
+        skill_installed: fs.existsSync(geminiSkillFile),
+        sandbox_host_exec_ready: isRegularExec(tmpHostExec) && isRegularExec(sandboxUserHostExec),
+        fda_verified: options.fdaGranted !== false,
+        host_exec_paths: hostExecPaths,
+        active_servers: geminiReport?.active_servers ?? [],
+      }
+    : {
+        installed: false,
+        mcp_configured: false,
+        connectors_enabled: false,
+        skill_installed: false,
+        sandbox_host_exec_ready: false,
+        fda_verified: options.fdaGranted !== false,
+        host_exec_paths: hostExecPaths,
+        active_servers: [],
+      };
 
   return {
     schema: 'opl.fleet.host.mcp-provision.v1',

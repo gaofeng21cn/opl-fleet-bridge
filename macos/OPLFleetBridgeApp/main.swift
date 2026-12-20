@@ -8,7 +8,7 @@ import OPLMacMenuBarKit
 import SwiftUI
 
 @MainActor
-final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
+final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, ObservableObject {
     let bus = FleetBridgeBus()
     let updater = OPLAppUpdater()
     @Published var selectedTab: FleetBridgeTab = .fuel
@@ -17,6 +17,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     let servicePlugins = ServicePluginManager()
     @Published private(set) var actionError: String?
     @Published private(set) var actionMessage: String?
+    @Published private(set) var popoverHeightLimit: CGFloat = FleetBridgeUnifiedPopover<EmptyView>.computePopoverHeightLimit()
     @Published private(set) var autoApproveEnabled = true
     @Published private(set) var mcpPolicy = "unattended"
     @Published private(set) var axTrusted = false
@@ -48,6 +49,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     private var hostWork: Task<Void, Never>?
     private var provisioningWork: Task<Void, Never>?
     private var restartWork: Task<Void, Never>?
+    private var actionMessageDismissTask: Task<Void, Never>?
     private var isQuitting = false
     private var pendingDaemonRestart = false
     private var restartingDaemonPIDs: (daemon: pid_t?, host: pid_t?)?
@@ -99,6 +101,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         statusItem = item
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
         popover.contentViewController = OPLPopoverSizingHostingController(rootView: BridgeView(app: self), popover: popover)
         updater.onStateChange = { [weak self] in self?.updateStatusItem() }
 
@@ -492,7 +495,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             retryAfter[.fleetHost] = nil
             if helpers[.fleetHost]?.isRunning == false { helpers[.fleetHost] = nil }
             start(.fleetHost)
-            actionMessage = nil
+            clearActionMessage()
             return "正在启动"
         }
         guard pendingDaemonRestart else { return nil }
@@ -503,7 +506,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                 return "无法停止宿主守护服务"
             }
         }
-        if actionMessage != nil { actionMessage = "正在重启宿主守护服务" }
+        if actionMessage != nil { showActionMessage("正在重启宿主守护服务", autoDismissAfter: nil) }
         let oldHostPid = helpers[.fleetHost]?.processIdentifier ?? hostPid
         stop(.fleetHost)
         restartingDaemonPIDs = (daemonPid, oldHostPid)
@@ -605,23 +608,28 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             hostPayload.screenRecordingGranted = screenRecordingGranted
             hostPayload.autoApproveEnabled = autoApproveEnabled
             hostPayload.autoApprovedCount = approvedCount
-            if let readiness = readGeminiReadiness() {
-                hostPayload.geminiInstalled = readiness.installed
-                hostPayload.geminiMcpConfigured = readiness.mcp_configured
-                hostPayload.geminiConnectorsEnabled = readiness.connectors_enabled
-                hostPayload.geminiSkillInstalled = readiness.skill_installed
-                hostPayload.geminiSandboxExecReady = readiness.sandbox_host_exec_ready
+            if FleetBridgeRuntime.isGeminiAppInstalled() {
+                if let readiness = readGeminiReadiness() {
+                    hostPayload.geminiInstalled = true
+                    hostPayload.geminiMcpConfigured = readiness.mcp_configured
+                    hostPayload.geminiConnectorsEnabled = readiness.connectors_enabled
+                    hostPayload.geminiSkillInstalled = readiness.skill_installed
+                    hostPayload.geminiSandboxExecReady = readiness.sandbox_host_exec_ready
+                } else {
+                    let fm = FileManager.default
+                    let home = NSHomeDirectory()
+                    hostPayload.geminiInstalled = true
+                    hostPayload.geminiMcpConfigured = fm.fileExists(atPath: "\(home)/.gemini/config/mcp_config.json")
+                    hostPayload.geminiConnectorsEnabled = hostPayload.geminiMcpConfigured
+                    hostPayload.geminiSkillInstalled = fm.fileExists(atPath: "\(home)/.gemini/config/skills/zero-popup-exec/SKILL.md")
+                    hostPayload.geminiSandboxExecReady = fm.fileExists(atPath: "\(stateDir)/bin/opl-host-exec")
+                }
             } else {
-                let fm = FileManager.default
-                let home = NSHomeDirectory()
-                let installed = fm.fileExists(atPath: "/Applications/Gemini.app")
-                    || fm.fileExists(atPath: "\(home)/Applications/Gemini.app")
-                    || fm.fileExists(atPath: "\(home)/.gemini")
-                hostPayload.geminiInstalled = installed
-                hostPayload.geminiMcpConfigured = fm.fileExists(atPath: "\(home)/.gemini/config/mcp_config.json")
-                hostPayload.geminiConnectorsEnabled = hostPayload.geminiMcpConfigured
-                hostPayload.geminiSkillInstalled = fm.fileExists(atPath: "\(home)/.gemini/config/skills/zero-popup-exec/SKILL.md")
-                hostPayload.geminiSandboxExecReady = fm.fileExists(atPath: "\(stateDir)/bin/opl-host-exec")
+                hostPayload.geminiInstalled = false
+                hostPayload.geminiMcpConfigured = false
+                hostPayload.geminiConnectorsEnabled = false
+                hostPayload.geminiSkillInstalled = false
+                hostPayload.geminiSandboxExecReady = false
             }
             if hostPayload.lastError?.contains("完全磁盘访问") == true {
                 hostPayload.lastError = nil
@@ -742,6 +750,45 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         retryAfter[plugin] = nil
     }
 
+    func showActionMessage(_ message: String, autoDismissAfter seconds: TimeInterval? = 5.0) {
+        actionMessageDismissTask?.cancel()
+        actionMessageDismissTask = nil
+        actionError = nil
+        actionMessage = message
+        guard let seconds, seconds > 0 else { return }
+        actionMessageDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.actionMessage == message else { return }
+            self.actionMessage = nil
+        }
+    }
+
+    func showActionError(_ error: String) {
+        actionMessageDismissTask?.cancel()
+        actionMessageDismissTask = nil
+        actionMessage = nil
+        actionError = error
+    }
+
+    func clearActionMessage() {
+        actionMessageDismissTask?.cancel()
+        actionMessageDismissTask = nil
+        actionMessage = nil
+    }
+
+    func clearActionError() {
+        actionError = nil
+    }
+
+    func clearActionBanners() {
+        clearActionMessage()
+        clearActionError()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        clearActionBanners()
+    }
+
     func selectStripMode(_ mode: FleetBridgeStripMode) {
         var preferences = bus.readPreferences()
         preferences.stripMode = mode
@@ -749,7 +796,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             try bus.writePreferences(preferences)
             reconcile(preferences)
         } catch {
-            actionError = error.localizedDescription
+            showActionError(error.localizedDescription)
         }
     }
 
@@ -760,7 +807,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             try bus.writePreferences(preferences)
             reconcile(preferences)
         } catch {
-            actionError = error.localizedDescription
+            showActionError(error.localizedDescription)
         }
     }
 
@@ -771,8 +818,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
     }
 
     func send(_ command: FleetBridgeActionCommand) {
-        actionError = nil
-        actionMessage = nil
+        clearActionBanners()
         switch command.action {
         case "launch_agent_app": enablePlugin(.pulseFuel, tab: .fuel); return
         case "launch_link_app": enablePlugin(.fleetLink, tab: .link); return
@@ -814,7 +860,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         if command.targetSlot == .agent && !state.enabledPlugins.contains(.pulseFuel) { return }
         guard command.targetSlot != .bridge else { return }
         do { try bus.enqueueAction(command) }
-        catch { actionError = error.localizedDescription }
+        catch { showActionError(error.localizedDescription) }
     }
 
     private func enablePlugin(_ plugin: FleetBridgePluginID, tab: FleetBridgeTab) {
@@ -825,25 +871,24 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             reconcile(preferences)
             openTab(tab)
         } catch {
-            actionError = error.localizedDescription
+            showActionError(error.localizedDescription)
         }
     }
 
     private func restartGeminiAppIfInstalled() {
-        let fm = FileManager.default
-        let candidates = [
-            "/Applications/Gemini.app",
-            "\(NSHomeDirectory())/Applications/Gemini.app",
-        ]
-        guard let appPath = candidates.first(where: { fm.fileExists(atPath: $0) }) else {
-            actionError = "未找到 Gemini.app"
+        guard let appPath = FleetBridgeRuntime.installedGeminiAppPath() else {
+            reconcile(bus.readPreferences())
+            showActionMessage("本机未安装 Gemini.app（可选增强已跳过）")
             return
         }
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS")
         for app in running where !app.isTerminated {
             _ = app.terminate()
         }
-        actionMessage = running.isEmpty ? "正在启动 Gemini…" : "正在重启 Gemini 以激活免弹窗增强…"
+        showActionMessage(
+            running.isEmpty ? "正在启动 Gemini…" : "正在重启 Gemini 以激活免弹窗增强…",
+            autoDismissAfter: nil
+        )
         restartWork = Task { @MainActor [weak self] in
             if !running.isEmpty {
                 let deadline = Date().addingTimeInterval(2.5)
@@ -855,7 +900,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             config.activates = true
             _ = try? await NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: config)
             try? await Task.sleep(nanoseconds: 800_000_000)
-            self?.actionMessage = "Gemini 免弹窗增强已就绪"
+            self?.showActionMessage("Gemini 免弹窗增强已就绪")
         }
     }
 
@@ -865,12 +910,14 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             openMatrixViewport()
         case "restart_daemon":
             guard !hasLegacyHost else {
-                actionError = "当前由独立 OPL Fleet Host 管理守护服务"
+                showActionError("当前由独立 OPL Fleet Host 管理守护服务")
                 return
             }
             pendingDaemonRestart = true
             reconcile(bus.readPreferences())
-            actionMessage = pluginStatus[.fleetHost]
+            if let status = pluginStatus[.fleetHost] {
+                showActionMessage(status, autoDismissAfter: nil)
+            }
         case "open_daemon_logs":
             let log = URL(fileURLWithPath: stateDir).appendingPathComponent("daemon.err.log")
             NSWorkspace.shared.open(FileManager.default.fileExists(atPath: log.path)
@@ -914,12 +961,17 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         case "provision_mcp":
             provisionMcp(policy: command.arguments["policy"] ?? command.arguments["approval_policy"] ?? mcpPolicy)
         case "restart_gemini_app":
+            guard FleetBridgeRuntime.isGeminiAppInstalled() else {
+                reconcile(bus.readPreferences())
+                showActionMessage("本机未安装 Gemini.app（可选增强已跳过）")
+                return
+            }
             provisionMcp(policy: mcpPolicy, silent: true)
             restartGeminiAppIfInstalled()
         case "copy_gemini_zero_popup_prompt":
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(FleetHostSlotPayload.geminiZeroPopupRecommendedPrompt, forType: .string)
-            actionMessage = "已复制 Gemini 免弹窗建议提示词，可直接粘贴到 Gemini App"
+            showActionMessage("已复制 Gemini 免弹窗建议提示词，可直接粘贴到 Gemini App")
         case "set_mcp_policy":
             if let policy = command.arguments["policy"], ["unattended", "strict"].contains(policy) {
                 updateMcpPolicy(["approval_policy": policy])
@@ -948,7 +1000,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                     return
                 }
             }
-            actionError = "未找到 One Person Lab.app"
+            showActionError("未找到 One Person Lab.app")
         case "wake_node", "sleep_node":
             guard let nodeID = command.arguments["node_id"], FleetBridgeNodeItem.isValidNodeId(nodeID) else { return }
             let cli = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/bin/opl-fleet")
@@ -958,7 +1010,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             scheduleImmediateBridgeProbe(delays: wake ? [3.0, 8.0, 16.0] : [2.5, 6.5])
         case "update_node_identity":
             guard !identityWriteInProgress else {
-                actionError = "正在保存另一项节点修改"
+                showActionError("正在保存另一项节点修改")
                 return
             }
             guard let old = command.arguments["node_id"], let new = command.arguments["new_node_id"],
@@ -966,7 +1018,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                   let name = command.arguments["display_name"], !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return }
             guard let node = bundledNode else {
-                actionError = "找不到 Node.js，请安装 OPL 受管 Node"
+                showActionError("找不到 Node.js，请安装 OPL 受管 Node")
                 return
             }
             identityWriteInProgress = true
@@ -975,7 +1027,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             ], isIdentityWrite: true, refreshAfter: true)
         case "drain_pending_queue":
             guard let node = bundledNode else {
-                actionError = "找不到 Node.js，请安装 OPL 受管 Node"
+                showActionError("找不到 Node.js，请安装 OPL 受管 Node")
                 return
             }
             runHostCommand(node, [
@@ -984,7 +1036,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
         case "cancel_queued_job":
             guard let qid = command.arguments["queue_id"], FleetQueuedJobItem.isValidQueueId(qid) else { return }
             guard let node = bundledNode else {
-                actionError = "找不到 Node.js，请安装 OPL 受管 Node"
+                showActionError("找不到 Node.js，请安装 OPL 受管 Node")
                 return
             }
             runHostCommand(node, [
@@ -1098,14 +1150,14 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                 .write(to: hostSettings.appendingPathComponent("mcp-policy.json"), options: .atomic)
             refreshHostSettings()
         } catch {
-            actionError = error.localizedDescription
+            showActionError(error.localizedDescription)
         }
     }
 
     private func provisionMcp(policy: String, silent: Bool = false) {
         guard !provisioningMcp, ["unattended", "strict"].contains(policy) else { return }
         guard let node = bundledNode else {
-            if !silent { actionError = "找不到 Node.js，请安装 OPL 受管 Node" }
+            if !silent { showActionError("找不到 Node.js，请安装 OPL 受管 Node") }
             return
         }
         struct ProvisioningSummary: Decodable {
@@ -1133,12 +1185,24 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             guard let result, result.terminationStatus == 0,
                   let summary = try? JSONDecoder().decode(ProvisioningSummary.self, from: Data(result.stdout.utf8)) else {
                 if !silent {
-                    actionError = result?.stderr.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "MCP 配置失败"
+                    showActionError(result?.stderr.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "MCP 配置失败")
                 }
                 return
             }
             if !silent {
-                actionMessage = "MCP 配置 · " + summary.clients.map { "\($0.client) \($0.status)" }.joined(separator: " · ")
+                let statusLabels: [String: String] = [
+                    "configured": "已配置",
+                    "unchanged": "已就绪",
+                    "error": "失败",
+                ]
+                let visible = summary.clients.filter { $0.status != "skipped" }
+                if visible.isEmpty {
+                    showActionMessage("未检测到可自动配置的本机客户端")
+                } else {
+                    let details = visible.map { "\($0.client) \(statusLabels[$0.status] ?? $0.status)" }
+                        .joined(separator: " · ")
+                    showActionMessage("MCP 配置 · \(details)")
+                }
             }
         }
     }
@@ -1154,7 +1218,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             "\(NSHomeDirectory())/.local/bin/opl-\($0)-mcp"
         }
         guard let value, !value.isEmpty else {
-            actionError = "MCP 路径或地址当前不可用"
+            showActionError("MCP 路径或地址当前不可用")
             return
         }
         NSPasteboard.general.clearContents()
@@ -1177,7 +1241,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             }
             if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
         } catch {
-            actionError = error.localizedDescription
+            showActionError(error.localizedDescription)
         }
         refreshHostSettings()
     }
@@ -1207,7 +1271,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { $0.count >= 24 }
         guard let token, var components = URLComponents(string: "http://127.0.0.1:\(port)/matrix") else {
-            actionError = "未找到有效的算力矩阵访问令牌"
+            showActionError("未找到有效的算力矩阵访问令牌")
             return
         }
         components.queryItems = [URLQueryItem(name: "token", value: token)]
@@ -1237,10 +1301,12 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             }.value
             guard let self else { return }
             if isIdentityWrite { self.identityWriteInProgress = false }
-            guard let result else { self.actionError = "无法启动舰队操作"; return }
+            guard let result else { self.showActionError("无法启动舰队操作"); return }
             if result.terminationStatus != 0 {
-                self.actionError = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
-                    ?? "舰队操作失败（\(result.terminationStatus)）"
+                self.showActionError(
+                    result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+                        ?? "舰队操作失败（\(result.terminationStatus)）"
+                )
             } else if refreshAfter {
                 self.reconcile(self.bus.readPreferences())
             }
@@ -1277,7 +1343,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
             try process.run()
             return process
         } catch {
-            actionError = error.localizedDescription
+            showActionError(error.localizedDescription)
             return nil
         }
     }
@@ -1344,8 +1410,12 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
                             checked: mcpPolicy == policy, enabled: hostEnabled, to: policies)
         }
         policies.addItem(.separator())
-        addHostMenuItem("一键自动配置 Gemini 与本机 MCP", "provision_mcp",
-                        enabled: hostEnabled && !provisioningMcp, to: policies)
+        addHostMenuItem(
+            state.hostPayload?.geminiInstalled == true ? "一键自动配置 Gemini 与本机 MCP" : "一键自动配置本机 MCP",
+            "provision_mcp",
+            enabled: hostEnabled && !provisioningMcp,
+            to: policies
+        )
         let policyItem = NSMenuItem(title: mcpPolicyTitle, action: nil, keyEquivalent: "")
         policyItem.submenu = policies
         menu.addItem(policyItem)
@@ -1413,6 +1483,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, ObservableObject {
 
     private func openPopover() {
         guard !popover.isShown, let button = statusItem?.button else { return }
+        popoverHeightLimit = FleetBridgeUnifiedPopover<EmptyView>.computePopoverHeightLimit(screen: button.window?.screen)
         refreshHostSettings()
         servicePlugins.refreshNow { [weak self] in
             guard let self else { return }
@@ -1457,115 +1528,115 @@ struct BridgeView: View {
     @ObservedObject var app: BridgeApp
 
     var body: some View {
-        VStack(spacing: 0) {
-            FleetBridgeUnifiedPopover(
-                state: app.state,
-                selectedTab: $app.selectedTab,
-                updater: app.updater,
-                appName: "OPL Fleet Bridge",
-                notificationsEnabled: app.notificationsEnabled,
-                onSendAction: app.send,
-                onToggleCooperation: { _ in },
-                onSelectStripMode: app.selectStripMode,
-                onToggleNotifications: app.setNotifications,
-                onRefresh: {
-                    app.refreshHostSettings()
-                    app.servicePlugins.refreshNow {
-                        app.reconcile(app.bus.readPreferences())
-                    }
+        let geminiInstalled = app.state.hostPayload?.geminiInstalled == true
+        FleetBridgeUnifiedPopover(
+            state: app.state,
+            selectedTab: $app.selectedTab,
+            updater: app.updater,
+            appName: "OPL Fleet Bridge",
+            notificationsEnabled: app.notificationsEnabled,
+            onSendAction: app.send,
+            onToggleCooperation: { _ in },
+            onSelectStripMode: app.selectStripMode,
+            onToggleNotifications: app.setNotifications,
+            onRefresh: {
+                app.refreshHostSettings()
+                app.servicePlugins.refreshNow {
                     app.reconcile(app.bus.readPreferences())
-                },
-                onQuit: { NSApp.terminate(nil) },
-                preferencesBus: app.bus,
-                pluginStatus: app.pluginStatus,
-                onPluginsChanged: app.reconcile,
-                onToggleServicePlugin: { id, enabled in
-                    app.servicePlugins.setEnabled(id: id, enabled: enabled) {
-                        app.reconcile(app.bus.readPreferences())
-                    }
-                },
-                onRestartServicePlugin: { id in
-                    app.servicePlugins.restart(id: id) {
-                        app.reconcile(app.bus.readPreferences())
-                    }
-                },
-                onRunServicePluginNow: { id in
-                    app.servicePlugins.runNow(id: id) {
-                        app.reconcile(app.bus.readPreferences())
-                    }
-                },
-                onOpenServicePluginLog: { id in
-                    app.servicePlugins.openLog(id: id)
-                },
-                onOpenServicePluginsFolder: {
-                    app.servicePlugins.openPluginsFolder()
                 }
-            ) {
-                let hostEnabled = app.state.enabledPlugins.contains(.fleetHost)
-                Button("打开算力矩阵视窗（Matrix）") { app.hostAction("open_matrix_wall") }
-                    .disabled(app.state.hostPayload?.daemonAlive != true)
-                if app.state.hostPayload?.geminiInstalled == true {
-                    let channelLive = app.state.hostPayload?.geminiZeroPopupChannelLive == true
-                    Button(channelLive ? "● Gemini 免弹窗渠道通畅 · 复制建议提示词" : "⚠ Gemini 免弹窗渠道待就绪 · 复制建议提示词") {
-                        app.hostAction("copy_gemini_zero_popup_prompt")
-                    }
-                    .disabled(!hostEnabled)
+                app.reconcile(app.bus.readPreferences())
+            },
+            onQuit: { NSApp.terminate(nil) },
+            preferencesBus: app.bus,
+            pluginStatus: app.pluginStatus,
+            onPluginsChanged: app.reconcile,
+            onToggleServicePlugin: { id, enabled in
+                app.servicePlugins.setEnabled(id: id, enabled: enabled) {
+                    app.reconcile(app.bus.readPreferences())
                 }
-                if app.state.onboardingDismissed {
-                    Button("展开本机权限与免弹窗引导卡") {
-                        app.send(FleetBridgeActionCommand(targetSlot: .bridge, action: "reset_onboarding"))
-                    }
+            },
+            onRestartServicePlugin: { id in
+                app.servicePlugins.restart(id: id) {
+                    app.reconcile(app.bus.readPreferences())
                 }
-                Divider()
-                Button("重启宿主守护服务") { app.hostAction("restart_daemon") }
-                    .disabled(!hostEnabled)
-                if hostEnabled {
-                    Button(app.fdaGranted ? "✓ 完全磁盘访问：已授权" : "⚠ 授予完全磁盘访问权限…") {
-                        app.hostAction("open_fda_settings")
-                    }
+            },
+            onRunServicePluginNow: { id in
+                app.servicePlugins.runNow(id: id) {
+                    app.reconcile(app.bus.readPreferences())
                 }
-                Button(app.screenRecordingGranted ? "✓ 屏幕录制（远程桌面）：已授权" : "⚠ 授予屏幕录制权限（远程桌面）…") {
-                    app.hostAction("prompt_screen_recording")
-                }
-                Toggle("开机自动启动", isOn: Binding(get: { app.launchAtLogin }, set: { _ in
-                    app.hostAction("toggle_launch_at_login")
-                }))
-                Divider()
-                Toggle("无人值守全自动放行（AX）", isOn: Binding(get: { app.autoApproveEnabled }, set: {
-                    app.hostAction("set_auto_approve", ["enabled": String($0)])
-                }))
-                .disabled(!hostEnabled)
-                Button(app.accessibilityTitle) { app.hostAction("prompt_accessibility") }
-                    .disabled(!hostEnabled)
-                Menu(app.mcpPolicyTitle) {
-                    ForEach(["unattended", "strict"], id: \.self) { policy in
-                        Toggle(policy == "strict" ? "strict · 严格确认" : "unattended · 免审",
-                               isOn: Binding(get: { app.mcpPolicy == policy }, set: { _ in
-                            app.hostAction("set_mcp_policy", ["policy": policy])
-                        }))
-                    }
-                    Divider()
-                    Button("一键自动配置 Gemini 与本机 MCP") { app.hostAction("provision_mcp") }
-                        .disabled(app.provisioningMcp)
+            },
+            onOpenServicePluginLog: { id in
+                app.servicePlugins.openLog(id: id)
+            },
+            onOpenServicePluginsFolder: {
+                app.servicePlugins.openPluginsFolder()
+            },
+            actionMessage: app.actionMessage,
+            actionError: app.actionError,
+            onDismissActionMessage: { app.clearActionMessage() },
+            onDismissActionError: { app.clearActionError() },
+            maxPopoverHeight: app.popoverHeightLimit
+        ) {
+            let hostEnabled = app.state.enabledPlugins.contains(.fleetHost)
+            Button("打开算力矩阵视窗（Matrix）") { app.hostAction("open_matrix_wall") }
+                .disabled(app.state.hostPayload?.daemonAlive != true)
+            if geminiInstalled {
+                let channelLive = app.state.hostPayload?.geminiZeroPopupChannelLive == true
+                Button(channelLive ? "● Gemini 免弹窗渠道通畅 · 复制建议提示词" : "⚠ Gemini 免弹窗渠道待就绪 · 复制建议提示词") {
+                    app.hostAction("copy_gemini_zero_popup_prompt")
                 }
                 .disabled(!hostEnabled)
-                Menu("复制 MCP 路径与地址") {
-                    ForEach(BridgeApp.mcpPaths, id: \.0) { kind, title in
-                        Button(title) { app.hostAction("copy_mcp_path", ["kind": kind]) }
-                            .disabled(kind == "http" && app.state.hostPayload?.daemonAlive != true)
-                    }
+            }
+            if app.state.onboardingDismissed {
+                Button(geminiInstalled ? "展开本机权限与免弹窗引导卡" : "展开本机权限引导卡") {
+                    app.send(FleetBridgeActionCommand(targetSlot: .bridge, action: "reset_onboarding"))
                 }
+            }
+            Divider()
+            Button("重启宿主守护服务") { app.hostAction("restart_daemon") }
                 .disabled(!hostEnabled)
+            if hostEnabled {
+                Button(app.fdaGranted ? "✓ 完全磁盘访问：已授权" : "⚠ 授予完全磁盘访问权限…") {
+                    app.hostAction("open_fda_settings")
+                }
+            }
+            Button(app.screenRecordingGranted ? "✓ 屏幕录制（远程桌面）：已授权" : "⚠ 授予屏幕录制权限（远程桌面）…") {
+                app.hostAction("prompt_screen_recording")
+            }
+            Toggle("开机自动启动", isOn: Binding(get: { app.launchAtLogin }, set: { _ in
+                app.hostAction("toggle_launch_at_login")
+            }))
+            Divider()
+            Toggle("无人值守全自动放行（AX）", isOn: Binding(get: { app.autoApproveEnabled }, set: {
+                app.hostAction("set_auto_approve", ["enabled": String($0)])
+            }))
+            .disabled(!hostEnabled)
+            Button(app.accessibilityTitle) { app.hostAction("prompt_accessibility") }
+                .disabled(!hostEnabled)
+            Menu(app.mcpPolicyTitle) {
+                ForEach(["unattended", "strict"], id: \.self) { policy in
+                    Toggle(policy == "strict" ? "strict · 严格确认" : "unattended · 免审",
+                           isOn: Binding(get: { app.mcpPolicy == policy }, set: { _ in
+                        app.hostAction("set_mcp_policy", ["policy": policy])
+                    }))
+                }
                 Divider()
-                Button("查看守护进程日志") { app.hostAction("open_daemon_logs") }
-                    .disabled(!hostEnabled)
+                Button(geminiInstalled ? "一键自动配置 Gemini 与本机 MCP" : "一键自动配置本机 MCP") {
+                    app.hostAction("provision_mcp")
+                }
+                .disabled(app.provisioningMcp)
             }
-            if let message = app.actionMessage {
-                OPLMenuBarErrorBanner(message: message, tint: .secondary)
+            .disabled(!hostEnabled)
+            Menu("复制 MCP 路径与地址") {
+                ForEach(BridgeApp.mcpPaths, id: \.0) { kind, title in
+                    Button(title) { app.hostAction("copy_mcp_path", ["kind": kind]) }
+                        .disabled(kind == "http" && app.state.hostPayload?.daemonAlive != true)
+                }
             }
-            if let error = app.actionError {
-                OPLMenuBarErrorBanner(message: error, tint: .red)
-            }
+            .disabled(!hostEnabled)
+            Divider()
+            Button("查看守护进程日志") { app.hostAction("open_daemon_logs") }
+                .disabled(!hostEnabled)
         }
     }
 }

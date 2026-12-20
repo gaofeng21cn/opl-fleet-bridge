@@ -70,10 +70,24 @@ struct BridgePopoverLayout<Header: View, Content: View, Footer: View>: View {
 
 public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
     // Match OPLPopoverSizingHostingController.syncPopoverSize() in MenuBarKit 0.10.1.
-    private static var popoverHeightLimit: CGFloat {
-        ceil((NSScreen.main?.visibleFrame.height ?? 900) * 0.85)
+    public static func computePopoverHeightLimit(screen: NSScreen? = nil) -> CGFloat {
+        let baseHeight = [NSScreen.main?.visibleFrame.height, screen?.visibleFrame.height]
+            .compactMap { $0 }
+            .min() ?? 900
+        return max(360, floor(baseHeight * 0.85))
     }
-    @State private var heightLimit = Self.popoverHeightLimit
+
+    public static func compactBannerMessage(_ raw: String, maxCharacters: Int = 180) -> String? {
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        guard maxCharacters > 1, collapsed.count > maxCharacters else { return collapsed }
+        return String(collapsed.prefix(maxCharacters - 1)) + "…"
+    }
+
+    @State private var heightLimit = Self.computePopoverHeightLimit()
     public let state: FleetBridgeState
     @Binding public var selectedTab: FleetBridgeTab
     @ObservedObject public var updater: OPLAppUpdater
@@ -92,6 +106,11 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
     public let onOpenServicePluginLog: ((String) -> Void)?
     public let onOpenServicePluginsFolder: (() -> Void)?
     public let pluginStatus: [FleetBridgePluginID: String]
+    public let actionMessage: String?
+    public let actionError: String?
+    public let onDismissActionMessage: (() -> Void)?
+    public let onDismissActionError: (() -> Void)?
+    public let maxPopoverHeight: CGFloat?
     private let preferencesBus: FleetBridgeBus
     @State private var showsPlugins = false
     @State private var copiedGeminiPrompt = false
@@ -122,6 +141,11 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         onRunServicePluginNow: ((String) -> Void)? = nil,
         onOpenServicePluginLog: ((String) -> Void)? = nil,
         onOpenServicePluginsFolder: (() -> Void)? = nil,
+        actionMessage: String? = nil,
+        actionError: String? = nil,
+        onDismissActionMessage: (() -> Void)? = nil,
+        onDismissActionError: (() -> Void)? = nil,
+        maxPopoverHeight: CGFloat? = nil,
         @ViewBuilder extraDiagnostics: () -> ExtraDiagnostics
     ) {
         self.state = state
@@ -136,6 +160,11 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         )
         self.preferencesBus = preferencesBus
         self.pluginStatus = pluginStatus
+        self.actionMessage = actionMessage
+        self.actionError = actionError
+        self.onDismissActionMessage = onDismissActionMessage
+        self.onDismissActionError = onDismissActionError
+        self.maxPopoverHeight = maxPopoverHeight
         self.onPluginsChanged = onPluginsChanged
         self.onToggleServicePlugin = onToggleServicePlugin
         self.onRestartServicePlugin = onRestartServicePlugin
@@ -161,7 +190,10 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
 
     public var body: some View {
         ScrollViewReader { proxy in
-            BridgePopoverLayout(accentTint: effectiveTab.accentTint(for: colorScheme), heightLimit: heightLimit) {
+            BridgePopoverLayout(
+                accentTint: effectiveTab.accentTint(for: colorScheme),
+                heightLimit: maxPopoverHeight ?? heightLimit
+            ) {
                 popoverHeader
             } content: {
                 Group {
@@ -173,17 +205,20 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                 }
                 .id("bridge-tab-body")
             } footer: {
-                footerSection
+                VStack(alignment: .leading, spacing: 0) {
+                    actionBannersSection
+                    footerSection
+                }
             }
             .onChange(of: effectiveTab) { proxy.scrollTo("bridge-tab-body", anchor: .top) }
             .onChange(of: showsPlugins) { proxy.scrollTo("bridge-tab-body", anchor: .top) }
         }
-        .onAppear { heightLimit = Self.popoverHeightLimit }
+        .onAppear { heightLimit = Self.computePopoverHeightLimit() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
-            heightLimit = Self.popoverHeightLimit
+            heightLimit = Self.computePopoverHeightLimit()
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeScreenNotification)) { _ in
-            heightLimit = Self.popoverHeightLimit
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeScreenNotification)) { note in
+            heightLimit = Self.computePopoverHeightLimit(screen: (note.object as? NSWindow)?.screen)
         }
         .onReceive(NotificationCenter.default.publisher(for: .fleetBridgeOpenPluginCenter)) { _ in
             showsPlugins = true
@@ -266,7 +301,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(.teal)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("本机权限与免弹窗就绪引导")
+                    Text(host.geminiInstalled ? "本机权限与免弹窗就绪引导" : "本机权限就绪引导")
                         .font(.caption.weight(.semibold))
                     Text("统一授予「OPL Fleet Bridge」单一应用，无需为子模块重复开启。")
                         .font(.system(size: 10.5))
@@ -284,7 +319,9 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
             VStack(spacing: 5) {
                 onboardingCheckRow(
                     title: "完全磁盘访问",
-                    detail: "守护进程白名单读写与 Gemini 连接器开关自动同步",
+                    detail: host.geminiInstalled
+                        ? "守护进程白名单读写与 Gemini 连接器开关自动同步"
+                        : "守护进程白名单读写与本地代理工具链访问",
                     ready: host.fdaGranted,
                     actionTitle: "去授权"
                 ) {
@@ -293,7 +330,9 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
 
                 onboardingCheckRow(
                     title: "辅助功能（AX）",
-                    detail: "无人值守自动放行确认卡与远程键鼠控制",
+                    detail: host.geminiInstalled
+                        ? "无人值守自动放行确认卡与远程键鼠控制"
+                        : "用于远程键鼠控制与本地桌面自动化（AX）",
                     ready: host.accessibilityGranted,
                     actionTitle: "去授权"
                 ) {
@@ -972,6 +1011,68 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
             onPluginsChanged?(preferences)
         } catch {
             preferencesError = "插件设置保存失败 · \(error.localizedDescription)"
+        }
+    }
+
+    @ViewBuilder
+    private var actionBannersSection: some View {
+        if let err = actionError.flatMap({ Self.compactBannerMessage($0) }) {
+            popoverActionBanner(
+                message: err,
+                tint: .red,
+                isError: true,
+                onDismiss: onDismissActionError
+            )
+        } else if let msg = actionMessage.flatMap({ Self.compactBannerMessage($0) }) {
+            popoverActionBanner(
+                message: msg,
+                tint: .secondary,
+                isError: false,
+                onDismiss: onDismissActionMessage
+            )
+        }
+    }
+
+    private func popoverActionBanner(
+        message: String,
+        tint: Color,
+        isError: Bool,
+        onDismiss: (() -> Void)?
+    ) -> some View {
+        let isDark = colorScheme == .dark
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                .font(.caption)
+                .foregroundStyle(tint)
+                .padding(.top, 1.5)
+
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("关闭提示")
+                .accessibilityLabel("关闭提示")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(tint.opacity(isDark ? 0.16 : 0.10))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(tint.opacity(isDark ? 0.24 : 0.18))
+                .frame(height: 1 / max(1, displayScale))
         }
     }
 

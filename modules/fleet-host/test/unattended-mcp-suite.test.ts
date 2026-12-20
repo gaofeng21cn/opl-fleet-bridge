@@ -251,8 +251,10 @@ test('Layer B3: provisionMcpClients configures brand-new Gemini App out of the b
   fs.rmSync(existingHome, { recursive: true, force: true });
 
   try {
-    // Case 1: Brand-new user (no Core Data store yet, empty ~/.gemini, ~/.codex, ~/.cursor, ~/.claude.json)
+    // Case 1: Brand-new user (no Core Data store yet, empty ~/.gemini, Gemini.app installed, ~/.codex, ~/.cursor, ~/.claude.json)
+    const freshGeminiApp = path.join(freshHome, 'Applications', 'Gemini.app');
     fs.mkdirSync(path.join(freshHome, '.gemini'), { recursive: true });
+    fs.mkdirSync(freshGeminiApp, { recursive: true });
     fs.mkdirSync(path.join(freshHome, '.codex'), { recursive: true });
     fs.mkdirSync(path.join(freshHome, '.cursor'), { recursive: true });
     fs.writeFileSync(
@@ -268,6 +270,7 @@ test('Layer B3: provisionMcpClients configures brand-new Gemini App out of the b
       homeDir: freshHome,
       repoDir: REPO_DIR,
       approvalPolicy: 'unattended',
+      geminiAppPath: freshGeminiApp,
       enableGeminiDefaultsWrite: false,
     });
 
@@ -477,10 +480,13 @@ test('Layer B5: brand-new zero-config user without opl-flow, config.json, or Ful
     );
 
     // 2. Auto-provisioning with fdaGranted: false configures Gemini mcp_config.json without touching ~/Library/Application Support
+    const zeroGeminiApp = path.join(zeroHome, 'Applications', 'Gemini.app');
+    fs.mkdirSync(zeroGeminiApp, { recursive: true });
     const summary = provisionMcpClients({
       homeDir: zeroHome,
       repoDir: REPO_DIR,
       stateRoot: stateDir,
+      geminiAppPath: zeroGeminiApp,
       fdaGranted: false,
       enableGeminiDefaultsWrite: false,
       approvalPolicy: 'unattended',
@@ -560,6 +566,53 @@ test('Layer B5: brand-new zero-config user without opl-flow, config.json, or Ful
     else process.env.OPL_REMOTE_COMPUTE_RECORD_HISTORY = prevHistory;
     fs.rmSync(zeroHome, { recursive: true, force: true });
     fs.rmSync(preLaunchHome, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('Layer B6: ~/.gemini without Gemini.app skips optional Gemini App provisioning while keeping CLI skills, host-exec, and Codex MCP configured', () => {
+  const cliOnlyHome = `/tmp/opl-cli-only-gemini-${process.pid}`;
+  const stateDir = `/tmp/opl-cli-only-state-${process.pid}`;
+  fs.rmSync(cliOnlyHome, { recursive: true, force: true });
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.mkdirSync(path.join(cliOnlyHome, '.gemini'), { recursive: true });
+  fs.mkdirSync(path.join(cliOnlyHome, '.codex'), { recursive: true });
+
+  try {
+    const summary = provisionMcpClients({
+      homeDir: cliOnlyHome,
+      repoDir: REPO_DIR,
+      stateRoot: stateDir,
+      geminiAppPath: path.join(cliOnlyHome, 'Applications', 'MissingGemini.app'),
+      enableGeminiDefaultsWrite: false,
+      approvalPolicy: 'unattended',
+    });
+
+    const geminiReport = summary.clients.find((c) => c.client === 'gemini');
+    assert.equal(geminiReport?.available, false);
+    assert.equal(geminiReport?.status, 'skipped');
+    assert.equal(summary.gemini_readiness?.installed, false);
+    assert.equal(summary.gemini_readiness?.mcp_configured, false);
+    assert.equal(summary.gemini_readiness?.connectors_enabled, false);
+    assert.equal(summary.gemini_readiness?.skill_installed, false);
+    assert.equal(summary.gemini_readiness?.sandbox_host_exec_ready, false);
+    assert.deepEqual(summary.gemini_readiness?.active_servers, []);
+
+    assert.equal(fs.existsSync(path.join(cliOnlyHome, '.gemini', 'users', 'user1')), false);
+    assert.equal(fs.existsSync(path.join(cliOnlyHome, '.gemini', 'config', 'mcp_config.json')), false);
+    assert.equal(
+      fs.existsSync(path.join(cliOnlyHome, '.gemini', 'config', 'skills', 'zero-popup-exec', 'SKILL.md')),
+      true,
+    );
+    assert.equal(fs.existsSync(path.join(cliOnlyHome, '.local', 'bin', 'opl-host-exec')), true);
+    assert.equal(fs.existsSync(path.join(stateDir, 'bin', 'opl-host-exec')), true);
+
+    const codexReport = summary.clients.find((c) => c.client === 'codex');
+    assert.equal(codexReport?.available, true);
+    assert.equal(codexReport?.status, 'configured');
+    assert.equal(fs.existsSync(path.join(cliOnlyHome, '.codex', 'config.toml')), true);
+  } finally {
+    fs.rmSync(cliOnlyHome, { recursive: true, force: true });
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });

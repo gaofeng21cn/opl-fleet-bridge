@@ -430,4 +430,29 @@ final class FleetBridgeRuntimeTests: XCTestCase {
         XCTAssertTrue(FleetQueuedJobItem.isValidQueueId("q_alpha_tart_01"))
         XCTAssertFalse(FleetQueuedJobItem.isValidQueueId("bad;rm -rf"))
     }
+
+    func testGeminiAppDetectionIgnoresDotGeminiDirectoryAndRequiresAppBundle() throws {
+        let fm = FileManager.default
+        let tempHome = fm.temporaryDirectory.appendingPathComponent("opl-gemini-detect-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempHome) }
+        try fm.createDirectory(at: tempHome.appendingPathComponent(".gemini"), withIntermediateDirectories: true)
+
+        let systemPath = tempHome.appendingPathComponent("missing-system/Gemini.app").path
+        let userAppPath = tempHome.appendingPathComponent("Applications/Gemini.app").path
+        let candidates = [systemPath, userAppPath]
+
+        XCTAssertEqual(
+            FleetBridgeRuntime.geminiAppCandidatePaths(homeDirectory: tempHome.path),
+            ["/Applications/Gemini.app", userAppPath]
+        )
+        XCTAssertNil(FleetBridgeRuntime.installedGeminiAppPath(homeDirectory: tempHome.path, candidatePaths: candidates))
+        XCTAssertFalse(FleetBridgeRuntime.isGeminiAppInstalled(homeDirectory: tempHome.path, candidatePaths: candidates))
+
+        try fm.createDirectory(atPath: userAppPath, withIntermediateDirectories: true)
+        XCTAssertEqual(
+            FleetBridgeRuntime.installedGeminiAppPath(homeDirectory: tempHome.path, candidatePaths: candidates),
+            userAppPath
+        )
+        XCTAssertTrue(FleetBridgeRuntime.isGeminiAppInstalled(homeDirectory: tempHome.path, candidatePaths: candidates))
+    }
 }
