@@ -248,7 +248,7 @@ internal sealed class BridgeHostPayload
 
 internal sealed class BridgeViewState
 {
-    public string Version { get; init; } = "1.2.3";
+    public string Version { get; init; } = "1.2.4";
     public UsageSnapshot Usage { get; init; } = UsageSnapshot.Empty(DateTimeOffset.Now, CollectionStatus.SessionsDirectoryMissing);
     public Dictionary<string, bool> EnabledModules { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public BridgeLinkPayload? Link { get; init; }
