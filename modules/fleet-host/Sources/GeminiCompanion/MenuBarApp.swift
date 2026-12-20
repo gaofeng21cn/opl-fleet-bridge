@@ -287,7 +287,7 @@ private struct HostExtraDiagnosticsView: View {
             Button("strict · 严格确认") { onProvisionMcp("strict") }
         }
         .disabled(viewModel.isProvisioningMcp)
-        Button("一键自动配置 Gemini 与本机 MCP") { onProvisionMcp(viewModel.mcpPolicy) }
+        Button(FleetBridgeRuntime.isGeminiAppInstalled() ? "一键自动配置 Gemini 与本机 MCP" : "一键自动配置本机 MCP") { onProvisionMcp(viewModel.mcpPolicy) }
             .disabled(viewModel.isProvisioningMcp)
         if let result = viewModel.mcpProvisionResult {
             Text(result).font(.caption).foregroundStyle(.secondary)
@@ -1627,7 +1627,7 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         menu.addItem(policyItem)
 
         for (title, action) in [
-            ("一键自动配置 Gemini 与本机 MCP", #selector(provisionCurrentMcpPolicy)),
+            (FleetBridgeRuntime.isGeminiAppInstalled() ? "一键自动配置 Gemini 与本机 MCP" : "一键自动配置本机 MCP", #selector(provisionCurrentMcpPolicy)),
             ("复制 Fleet 聚合 MCP 路径（3合1）", #selector(copyFleetMcpPath)),
             ("复制常驻 HTTP MCP 地址", #selector(copyHttpMcpUrl)),
         ] {
@@ -1820,13 +1820,15 @@ final class OPLGeminiCompanionMenuDelegate: NSObject, NSApplicationDelegate, NSM
         let stagedHostExecTarget = stagePhysicalHostExecBundle(to: stagedHostExecDir)
         _ = stagePhysicalHostExecBundle(to: "\(stateDir)/bin")
 
-        let geminiUsersRoot = "\(home)/.gemini/users"
-        var geminiUserDirs = (try? fm.contentsOfDirectory(atPath: geminiUsersRoot)) ?? []
-        if geminiUserDirs.isEmpty && (fm.fileExists(atPath: "\(home)/.gemini") || fm.fileExists(atPath: "/Applications/Gemini.app")) {
-            geminiUserDirs = ["user1"]
-        }
-        for userName in geminiUserDirs {
-            _ = stagePhysicalHostExecBundle(to: "\(geminiUsersRoot)/\(userName)/.local/bin")
+        if FleetBridgeRuntime.isGeminiAppInstalled(homeDirectory: home) {
+            let geminiUsersRoot = "\(home)/.gemini/users"
+            var geminiUserDirs = (try? fm.contentsOfDirectory(atPath: geminiUsersRoot)) ?? []
+            if geminiUserDirs.isEmpty {
+                geminiUserDirs = ["user1"]
+            }
+            for userName in geminiUserDirs {
+                _ = stagePhysicalHostExecBundle(to: "\(geminiUsersRoot)/\(userName)/.local/bin")
+            }
         }
 
         let mappings = [

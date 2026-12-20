@@ -39,6 +39,34 @@ public enum FleetBridgeRuntime {
             || path.hasSuffix("/Contents/Helpers/\(executableName)")
     }
 
+    public static func geminiAppCandidatePaths(homeDirectory: String = NSHomeDirectory()) -> [String] {
+        [
+            "/Applications/Gemini.app",
+            "\(homeDirectory)/Applications/Gemini.app",
+        ]
+    }
+
+    public static func installedGeminiAppPath(
+        homeDirectory: String = NSHomeDirectory(),
+        candidatePaths: [String]? = nil,
+        fileManager: FileManager = .default
+    ) -> String? {
+        let candidates = candidatePaths ?? geminiAppCandidatePaths(homeDirectory: homeDirectory)
+        return candidates.first(where: { fileManager.fileExists(atPath: $0) })
+    }
+
+    public static func isGeminiAppInstalled(
+        homeDirectory: String = NSHomeDirectory(),
+        candidatePaths: [String]? = nil,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        installedGeminiAppPath(
+            homeDirectory: homeDirectory,
+            candidatePaths: candidatePaths,
+            fileManager: fileManager
+        ) != nil
+    }
+
     public static func fdaWarningMessage(embedded: Bool = EmbeddedLifecycle.enabled) -> String {
         embedded
             ? "建议为 OPL Fleet Bridge 授予完全磁盘访问权限"
