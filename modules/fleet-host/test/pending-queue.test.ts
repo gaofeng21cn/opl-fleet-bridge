@@ -938,7 +938,7 @@ test('opl-fleet lease admission rejected: busy enqueues queue_if_busy jobs, spil
       JSON.stringify({ 'node-alpha': structuralReason, 'node-beta': 'busy' }),
       { mode: 0o600 },
     );
-    const beforeCount = listPendingJobs({ stateRoot: bridgeStateDir }).length;
+    const beforeCount = listPendingJobs({ stateRoot: bridgeStateDir }).items.length;
     await assert.rejects(
       () =>
         executeRemoteComputeTool('remote_job_start', {
@@ -948,7 +948,7 @@ test('opl-fleet lease admission rejected: busy enqueues queue_if_busy jobs, spil
         }),
       /Fleet 租约准入未通过/,
     );
-    assert.equal(listPendingJobs({ stateRoot: bridgeStateDir }).length, beforeCount);
+    assert.equal(listPendingJobs({ stateRoot: bridgeStateDir }).items.length, beforeCount);
   }
 
   // 5. Once Fleet busy occupancy clears, draining dispatches both queued jobs cleanly
