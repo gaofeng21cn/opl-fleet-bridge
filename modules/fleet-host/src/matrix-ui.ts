@@ -1515,6 +1515,8 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
     }
     if (reason === 'all_candidates_busy') return 'ALL BUSY';
     if (reason === 'active_lease') return 'LEASE HELD';
+    if (reason === 'host_busy') return 'HOST BUSY';
+    if (reason === 'host_interactive_busy') return 'INTERACTIVE BUSY';
     return String(reason).toUpperCase().slice(0, 22);
   }
 

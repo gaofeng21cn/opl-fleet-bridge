@@ -820,6 +820,12 @@ public struct FleetQueuedJobItem: Codable, Equatable, Identifiable, Sendable {
         if reason == "active_lease" {
             return "租约占用"
         }
+        if reason == "host_busy" {
+            return "节点负载繁忙"
+        }
+        if reason == "host_interactive_busy" {
+            return "桌面交互繁忙"
+        }
         return "等待槽位"
     }
 

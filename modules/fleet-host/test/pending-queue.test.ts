@@ -23,9 +23,12 @@ import {
   releaseClaimedPendingJobError,
 } from '../src/pending-queue.ts';
 import {
+  LeaseConflictError,
   drainPendingRemoteQueueOnce,
   executeRemoteComputeTool,
+  parseFleetLeaseBusyAdmissionConflict,
   reapInflightRemoteJobsOnce,
+  remoteToolTimeout,
   resetWakeGuardForTests,
   setPendingDispatchHookForTests,
 } from '../src/remote-compute.ts';
@@ -48,6 +51,7 @@ function createSlotQueueFixture(t: TestContext) {
   const pointerPath = path.join(root, 'pointer.json');
   const configPath = path.join(root, 'config.json');
   const leasesFile = path.join(root, 'mock-leases.json');
+  const admissionFile = path.join(root, 'mock-admission.json');
 
   for (const dir of [workDir, binDir, fleetDir, fleetStateDir, bridgeStateDir]) {
     fs.mkdirSync(dir, { recursive: true });
@@ -119,6 +123,7 @@ function createSlotQueueFixture(t: TestContext) {
       'import fcntl, json, os, sys, uuid',
       'args = sys.argv[1:]',
       `leases_file = ${JSON.stringify(leasesFile)}`,
+      `admission_file = ${JSON.stringify(admissionFile)}`,
       `nodes_file = ${JSON.stringify(path.join(fleetDir, 'nodes.json'))}`,
       'lock_file = leases_file + ".lock"',
       'def with_lock(fn):',
@@ -165,6 +170,11 @@ function createSlotQueueFixture(t: TestContext) {
       '    sys.exit(0)',
       'if "lease" in args and "acquire" in args:',
       '    nid = args[args.index("acquire") + 1]',
+      '    if os.path.exists(admission_file):',
+      '        adm = json.load(open(admission_file, encoding="utf-8")).get(nid)',
+      '        if adm:',
+      '            sys.stderr.write(f"[2026-12-20T22:26:42+00:00] opl-fleet failed: lease admission rejected: {adm}\\n")',
+      '            sys.exit(1)',
       '    owner = opt("--owner-task", "owner")',
       '    req_slots = int(opt("--slots", "1"))',
       '    sched = nodes_cfg.get(nid, {}).get("scheduling", {})',
@@ -266,7 +276,7 @@ function createSlotQueueFixture(t: TestContext) {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  return { root, remoteHome, workDir, bridgeStateDir, leasesFile };
+  return { root, remoteHome, workDir, bridgeStateDir, leasesFile, admissionFile };
 }
 
 test('WAL SQLite pending_queue enforces 0600 permissions, idempotency_key dedupe, TTL expiry, jittered backoff, and depth bounds', (t) => {
@@ -762,4 +772,206 @@ test('SM-R4(c): late cancelPendingJob during in-flight SSH spawn rejects CAS com
   })) as { job_id?: string; queued?: boolean };
   assert.ok(followUp.job_id);
   assert.notEqual(followUp.queued, true);
+});
+
+test('parseFleetLeaseBusyAdmissionConflict classifies transient busy rejections and fails closed on structural or mixed gates', () => {
+  const busyErr = parseFleetLeaseBusyAdmissionConflict(
+    '[2026-12-20T22:26:42+00:00] opl-fleet failed: lease admission rejected: busy',
+    'gaofeng-nuc',
+  );
+  assert.ok(busyErr instanceof LeaseConflictError);
+  assert.equal(busyErr.conflictKind, 'host_busy');
+  assert.equal(busyErr.waitReason, 'host_busy');
+  assert.equal(busyErr.hostId, 'gaofeng-nuc');
+
+  const interactiveErr = parseFleetLeaseBusyAdmissionConflict(
+    'FleetError: lease admission rejected: interactive-busy',
+    'gaofeng-workstation',
+  );
+  assert.ok(interactiveErr instanceof LeaseConflictError);
+  assert.equal(interactiveErr.conflictKind, 'host_busy');
+  assert.equal(interactiveErr.waitReason, 'host_interactive_busy');
+  assert.equal(interactiveErr.hostId, 'gaofeng-workstation');
+
+  const combinedTransient = parseFleetLeaseBusyAdmissionConflict(
+    '{"error":"lease admission rejected: interactive_busy, busy"}',
+    'gaofeng-studio',
+  );
+  assert.ok(combinedTransient instanceof LeaseConflictError);
+  assert.equal(combinedTransient.waitReason, 'host_busy');
+
+  for (const nonQueueable of [
+    'lease admission rejected: not-approved',
+    'lease admission rejected: not-current',
+    'lease admission rejected: controller-not-current',
+    'lease admission rejected: inventory-stale',
+    'lease admission rejected: codex-not-ready',
+    'lease admission rejected: ssh-unreachable',
+    'lease admission rejected: tailscale-offline',
+    'lease admission rejected: ac-required',
+    'lease admission rejected: storage-gate',
+    'lease admission rejected: thermal-gate',
+    'lease admission rejected: occupancy-unknown',
+    'lease admission rejected: work-volume',
+    'lease admission rejected: capability',
+    'lease admission rejected: memory',
+    'lease admission rejected: gpu',
+    'lease admission rejected: doctor-not-ready',
+    'lease admission rejected: busy,gpu',
+    'lease admission rejected: ac-required,busy',
+    'lease admission rejected: interactive-busy,thermal-gate',
+    'lease admission rejected: busy,', // truncated comma list must fail closed
+    'lease admission rejected: ',
+    'ssh connection reset by peer',
+  ]) {
+    assert.equal(
+      parseFleetLeaseBusyAdmissionConflict(nonQueueable, 'gaofeng-nuc'),
+      null,
+      `expected fail-closed null for: ${nonQueueable}`,
+    );
+  }
+
+  assert.equal(
+    remoteToolTimeout('remote_job_start', { host: 'node-alpha', queue_if_busy: true }),
+    75_000,
+  );
+  assert.equal(
+    remoteToolTimeout('remote_job_start', { host: 'node-alpha', queue_if_busy: true, acquire_lease: false }),
+    40_000,
+  );
+  assert.equal(
+    remoteToolTimeout('remote_repo_run', { host: 'node-alpha', mode: 'job', queue_if_busy: true }),
+    140_000,
+  );
+  assert.equal(
+    remoteToolTimeout('remote_repo_run', { host: 'node-alpha', mode: 'job' }),
+    105_000,
+  );
+  assert.equal(
+    remoteToolTimeout('remote_job_start', { host: 'node-alpha' }),
+    40_000,
+  );
+});
+
+test('opl-fleet lease admission rejected: busy enqueues queue_if_busy jobs, spills over on host="auto", requeues without burning error attempts, and fails closed on structural gates', async (t) => {
+  const { workDir, bridgeStateDir, admissionFile } = createSlotQueueFixture(t);
+  const outAlpha = path.join(workDir, 'busy-alpha-drained.txt');
+  const outAutoSpill = path.join(workDir, 'busy-auto-spill.txt');
+  const outAutoQueued = path.join(workDir, 'busy-auto-queued.txt');
+
+  // 1. Explicit host with 0 local Bridge inflight jobs but live Fleet CPU occupancy (`lease admission rejected: busy`)
+  fs.writeFileSync(admissionFile, JSON.stringify({ 'node-alpha': 'busy' }), { mode: 0o600 });
+
+  // Without queue_if_busy, throws LeaseConflictError rather than generic admission failure
+  await assert.rejects(
+    () =>
+      executeRemoteComputeTool('remote_job_start', {
+        host: 'node-alpha',
+        command: 'printf should-not-run',
+      }),
+    (err: unknown) => err instanceof LeaseConflictError && err.waitReason === 'host_busy',
+  );
+
+  // With queue_if_busy: true, automatically enters pending_queue with wait_reason='host_busy'
+  const queuedExplicit = (await executeRemoteComputeTool('remote_job_start', {
+    host: 'node-alpha',
+    command: `printf alpha-ok > ${JSON.stringify(outAlpha)}`,
+    queue_if_busy: true,
+  })) as { status: string; queued: boolean; queue_id: string; wait_reason: string };
+  assert.equal(queuedExplicit.status, 'queued');
+  assert.equal(queuedExplicit.queued, true);
+  assert.equal(queuedExplicit.wait_reason, 'host_busy');
+
+  // Draining while node-alpha is still busy counts as requeued_busy (not failed) and preserves attempts === 0
+  const busyDrain = await drainPendingRemoteQueueOnce(bridgeStateDir);
+  assert.equal(busyDrain.dispatched, 0);
+  assert.equal(busyDrain.requeued_busy, 1);
+  assert.equal(busyDrain.failed, 0);
+  const stillQueued = getPendingJob(queuedExplicit.queue_id, bridgeStateDir);
+  assert.equal(stillQueued?.state, 'queued');
+  assert.equal(stillQueued?.wait_reason, 'host_busy');
+  assert.equal(stillQueued?.attempts, 0);
+
+  // 2. host="auto" spills over from busy node-alpha (priority 900) to idle node-beta (priority 700)
+  const autoSpilled = (await executeRemoteComputeTool('remote_job_start', {
+    host: 'auto',
+    command: `printf beta-spill > ${JSON.stringify(outAutoSpill)}`,
+    queue_if_busy: true,
+  })) as { job_id?: string; host_id?: string; queued?: boolean };
+  assert.ok(autoSpilled.job_id);
+  assert.equal(autoSpilled.host_id, 'node-beta');
+  assert.notEqual(autoSpilled.queued, true);
+
+  // Wait for node-beta spillover job process to exit and reaper to release its lease
+  for (let i = 0; i < 40; i += 1) {
+    await reapInflightRemoteJobsOnce(bridgeStateDir);
+    if (
+      readFleetHostBridgeSnapshot(bridgeStateDir).remote_running_jobs === 0 &&
+      fs.existsSync(outAutoSpill)
+    ) {
+      break;
+    }
+    await delay(50);
+  }
+  assert.equal(readFleetHostBridgeSnapshot(bridgeStateDir).remote_running_jobs, 0);
+  assert.equal(fs.readFileSync(outAutoSpill, 'utf8'), 'beta-spill');
+
+  // 3. When ALL candidates reject with transient busy/interactive-busy, host="auto" + queue_if_busy enqueues cleanly
+  fs.writeFileSync(
+    admissionFile,
+    JSON.stringify({ 'node-alpha': 'busy', 'node-beta': 'interactive-busy' }),
+    { mode: 0o600 },
+  );
+  const queuedAuto = (await executeRemoteComputeTool('remote_job_start', {
+    host: 'auto',
+    command: `printf auto-drained > ${JSON.stringify(outAutoQueued)}`,
+    queue_if_busy: true,
+  })) as { status: string; queued: boolean; queue_id: string; wait_reason: string };
+  assert.equal(queuedAuto.status, 'queued');
+  assert.equal(queuedAuto.queued, true);
+  assert.equal(queuedAuto.wait_reason, 'host_interactive_busy');
+
+  // 4. Structural or mixed admission rejections MUST fail closed immediately and NEVER enqueue
+  for (const structuralReason of ['capability', 'busy,gpu', 'ac-required,busy']) {
+    fs.writeFileSync(
+      admissionFile,
+      JSON.stringify({ 'node-alpha': structuralReason, 'node-beta': 'busy' }),
+      { mode: 0o600 },
+    );
+    const beforeCount = listPendingJobs({ stateRoot: bridgeStateDir }).length;
+    await assert.rejects(
+      () =>
+        executeRemoteComputeTool('remote_job_start', {
+          host: 'node-alpha',
+          command: 'printf must-fail-closed',
+          queue_if_busy: true,
+        }),
+      /Fleet 租约准入未通过/,
+    );
+    assert.equal(listPendingJobs({ stateRoot: bridgeStateDir }).length, beforeCount);
+  }
+
+  // 5. Once Fleet busy occupancy clears, draining dispatches both queued jobs cleanly
+  fs.writeFileSync(admissionFile, JSON.stringify({}), { mode: 0o600 });
+  const clearQueuedNextAttempt = openRawSqlite(pendingQueueDbPath(bridgeStateDir));
+  clearQueuedNextAttempt.exec("UPDATE pending_jobs SET next_eligible_at_ms = 0 WHERE state = 'queued'");
+  clearQueuedNextAttempt.close();
+
+  const drained = await drainPendingRemoteQueueOnce(bridgeStateDir);
+  assert.equal(drained.dispatched, 2);
+  assert.equal(drained.failed, 0);
+
+  for (let i = 0; i < 40; i += 1) {
+    await reapInflightRemoteJobsOnce(bridgeStateDir);
+    if (
+      readFleetHostBridgeSnapshot(bridgeStateDir).remote_running_jobs === 0 &&
+      fs.existsSync(outAlpha) &&
+      fs.existsSync(outAutoQueued)
+    ) {
+      break;
+    }
+    await delay(50);
+  }
+  assert.equal(fs.readFileSync(outAlpha, 'utf8'), 'alpha-ok');
+  assert.equal(fs.readFileSync(outAutoQueued, 'utf8'), 'auto-drained');
 });

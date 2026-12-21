@@ -96,6 +96,7 @@ export type SlotConflictKind =
   | 'active_lease'
   | 'slot_capacity_exceeded'
   | 'exclusive_tag_conflict'
+  | 'host_busy'
   | 'all_candidates_busy';
 
 export class LeaseConflictError extends Error {
@@ -115,6 +116,39 @@ export class LeaseConflictError extends Error {
     this.waitReason = opts.waitReason;
     this.hostId = opts.hostId ?? null;
   }
+}
+
+const TRANSIENT_FLEET_BUSY_ADMISSION_REASONS = new Set([
+  'busy',
+  'interactive-busy',
+  'interactive_busy',
+]);
+
+export function parseFleetLeaseBusyAdmissionConflict(
+  detail: string,
+  hostId: string,
+): LeaseConflictError | null {
+  const match = /lease admission rejected:\s*([^\r\n"'}]+)/i.exec(detail);
+  if (!match) return null;
+  const rawSegment = match[1].trim().replace(/[.;\])]+$/, '');
+  if (!rawSegment) return null;
+  const reasons = rawSegment.split(',').map((token) => token.trim().toLowerCase());
+  if (
+    reasons.length === 0 ||
+    !reasons.every((reason) => TRANSIENT_FLEET_BUSY_ADMISSION_REASONS.has(reason))
+  ) {
+    return null;
+  }
+  const hasBusy = reasons.includes('busy');
+  const waitReason = hasBusy ? 'host_busy' : 'host_interactive_busy';
+  return new LeaseConflictError({
+    conflictKind: 'host_busy',
+    waitReason,
+    hostId,
+    message: hasBusy
+      ? `目标主机 ${hostId} 当前负载繁忙（Fleet 租约繁忙保护），暂缓并发投递。`
+      : `目标主机 ${hostId} 当前存在前台交互占用，暂缓并发投递。`,
+  });
 }
 
 interface HostSlotPolicy {
@@ -2243,6 +2277,16 @@ async function acquireFleetLease(host: Host, opts: {
       message: '目标主机存在活动租约，拒绝并发占用。',
     });
   }
+  const busyAdmissionConflict = parseFleetLeaseBusyAdmissionConflict(detail, host.id);
+  if (busyAdmissionConflict) {
+    recordBridgeLeaseConflictNotification(
+      host.id,
+      busyAdmissionConflict.waitReason === 'host_interactive_busy'
+        ? '目标主机当前存在交互占用，已暂缓并发投递。'
+        : '目标主机当前负载繁忙，已暂缓并发投递。',
+    );
+    throw busyAdmissionConflict;
+  }
   if (/lease admission rejected/i.test(detail)) {
     throw new Error('Fleet 租约准入未通过：' + detail);
   }
@@ -2279,7 +2323,13 @@ async function maybeAcquireLease(
     return { lease };
   } catch (err) {
     const message = err instanceof Error ? err.message : '';
-    if (err instanceof LeaseConflictError || explicit || /存在活动租约/.test(message)) throw err;
+    if (
+      err instanceof LeaseConflictError ||
+      explicit ||
+      /存在活动租约|Fleet 租约准入未通过/.test(message)
+    ) {
+      throw err;
+    }
     return { skippedReason: 'auto_lease_skipped' };
   }
 }
@@ -2761,7 +2811,8 @@ async function startSingleRemoteJobOnHost(opts: {
       policy.exclusiveTags.length > 0 ||
       slotReq.slotsExplicit ||
       slotReq.exclusiveTagsExplicit ||
-      slotReq.exclusiveNode !== undefined;
+      slotReq.exclusiveNode !== undefined ||
+      slotReq.queueIfBusy;
     const leaseSetup = await maybeAcquireLease(
       host,
       args,
@@ -3369,7 +3420,8 @@ async function executeRepoRun(
         policy.exclusiveTags.length > 0 ||
         slotReq.slotsExplicit ||
         slotReq.exclusiveTagsExplicit ||
-        slotReq.exclusiveNode !== undefined));
+        slotReq.exclusiveNode !== undefined ||
+        slotReq.queueIfBusy));
   let leaseSetup: { lease?: LeaseHandle; skippedReason?: string } = {};
   try {
     leaseSetup = await maybeAcquireLease(
@@ -4191,8 +4243,13 @@ export function remoteToolTimeout(name: string, args: Fields): number {
   const wakeExtra = args.allow_wake === true
     ? (integer(args.wake_wait_sec, 90, 0, 600, 'wake_wait_sec') + 20) * 1000
     : 0;
-  const autoLease = (name === 'remote_repo_run' || name === 'remote_job_start')
-    && args.host === 'auto' && args.acquire_lease !== false;
+  const autoLease =
+    ((name === 'remote_repo_run' || name === 'remote_job_start') &&
+      args.host === 'auto' &&
+      args.acquire_lease !== false) ||
+    ((name === 'remote_job_start' || (name === 'remote_repo_run' && args.mode === 'job')) &&
+      args.queue_if_busy === true &&
+      args.acquire_lease !== false);
   const leaseExtra = (args.acquire_lease === true || autoLease) ? 35_000 : 0;
   if (name === 'remote_exec') {
     if (
