@@ -218,6 +218,10 @@ public final class MatrixViewportWindowController: NSObject, NSWindowDelegate, W
     private var promotedToRegularPolicy = false
     private var observers: [NSObjectProtocol] = []
 
+    public var isWindowOpen: Bool {
+        window?.isVisible == true
+    }
+
     private override init() {
         super.init()
     }

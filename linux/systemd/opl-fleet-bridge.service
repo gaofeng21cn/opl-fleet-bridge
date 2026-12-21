@@ -1,6 +1,7 @@
 [Unit]
 Description=OPL Fleet Bridge
 After=network.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -8,7 +9,7 @@ WorkingDirectory=%h/.local/opt/opl-fleet-bridge
 ExecStart=%h/.local/opt/opl-fleet-bridge/linux/opl-fleet-bridge
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
 Restart=on-failure
-RestartSec=3
+RestartSec=5
 KillMode=mixed
 TimeoutStopSec=15
 UMask=0077

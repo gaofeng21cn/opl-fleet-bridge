@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Win32;
@@ -11,15 +12,35 @@ internal static class Program
 {
     private const string StartupValueName = "OPL Fleet Bridge";
     private const string UrlScheme = "opl-fleet-bridge";
+    private const string TrayMutexName = @"Local\OPLFleetBridge.Tray";
+    private const string GuardianMutexName = @"Local\OPLFleetBridge.Guardian";
+    private const string GuardianWatchFlag = "--guardian-watch";
+    private const uint RestartNoPatchAndNoReboot = 0x0000000C; // RESTART_NO_PATCH (4) | RESTART_NO_REBOOT (8)
+    private static readonly int[] RestartBackoffSeconds = [2, 5, 10, 20, 30];
+    private const double StableUptimeSeconds = 60.0;
+    private const long MaxGuardianLogBytes = 2 * 1024 * 1024;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern int RegisterApplicationRestart(string? pwzCommandline, uint dwFlags);
+
+    [DllImport("kernel32.dll")]
+    private static extern int UnregisterApplicationRestart();
 
     [STAThread]
     static void Main(string[] args)
     {
-        var requestedTab = ParseRequestedTab(args);
         var paths = ResolvePaths();
+        var watchPid = ParseGuardianWatchPid(args);
+        if (watchPid.HasValue)
+        {
+            RunGuardianWatchLoop(paths, watchPid.Value);
+            return;
+        }
+
+        var requestedTab = ParseRequestedTab(args);
         RegisterUrlProtocol();
 
-        using var instance = new Mutex(true, @"Local\OPLFleetBridge.Tray", out var first);
+        using var instance = new Mutex(true, TrayMutexName, out var first);
         if (!first)
         {
             if (requestedTab.HasValue || !args.Contains("--background", StringComparer.OrdinalIgnoreCase))
@@ -29,9 +50,161 @@ internal static class Program
             return;
         }
 
+        try { _ = RegisterApplicationRestart("--background", RestartNoPatchAndNoReboot); }
+        catch { /* Best-effort WER registration */ }
+
         ApplicationConfiguration.Initialize();
         using var tray = new BridgeTray(paths, requestedTab, args.Contains("--show", StringComparer.OrdinalIgnoreCase));
         Application.Run(tray);
+    }
+
+    private static int? ParseGuardianWatchPid(string[] args)
+    {
+        for (var i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i].Equals(GuardianWatchFlag, StringComparison.OrdinalIgnoreCase) &&
+                int.TryParse(args[i + 1], out var pid) && pid > 0)
+            {
+                return pid;
+            }
+        }
+        return null;
+    }
+
+    internal static double ComputeJitteredBackoffSeconds(int attempt)
+    {
+        var idx = Math.Clamp(attempt - 1, 0, RestartBackoffSeconds.Length - 1);
+        var jitter = 0.75 + (Random.Shared.NextDouble() * 0.25);
+        return RestartBackoffSeconds[idx] * jitter;
+    }
+
+    private static void RunGuardianWatchLoop(BridgePaths paths, int watchedPid)
+    {
+        using var guardianLock = new Mutex(true, GuardianMutexName, out var ownsGuardian);
+        if (!ownsGuardian) return;
+
+        try
+        {
+            try
+            {
+                using var proc = Process.GetProcessById(watchedPid);
+                proc.WaitForExit();
+            }
+            catch (ArgumentException)
+            {
+                // Target process already exited before handle open.
+            }
+
+            var state = BridgeLifecycleStore.Read(paths.StateDir);
+            if (state is null ||
+                string.Equals(state.Phase, "stopped_by_user", StringComparison.Ordinal) ||
+                (string.Equals(state.Phase, "updating", StringComparison.Ordinal) &&
+                 state.UpdatingExpiresAt.HasValue &&
+                 DateTimeOffset.UtcNow < state.UpdatingExpiresAt.Value))
+            {
+                return;
+            }
+
+            // If another tray instance already took over, yield cleanly.
+            if (Mutex.TryOpenExisting(TrayMutexName, out var existingMutex))
+            {
+                existingMutex.Dispose();
+                return;
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var attempt = state.RestartAttempts + 1;
+            if (state.ActiveSince.HasValue && (now - state.ActiveSince.Value).TotalSeconds >= StableUptimeSeconds)
+            {
+                attempt = 1;
+            }
+            var waitSeconds = ComputeJitteredBackoffSeconds(attempt);
+            if (state.NextAllowedRestartAt.HasValue && state.NextAllowedRestartAt.Value > now)
+            {
+                var remaining = (state.NextAllowedRestartAt.Value - now).TotalSeconds;
+                if (remaining > waitSeconds) waitSeconds = remaining;
+            }
+
+            Thread.Sleep(TimeSpan.FromSeconds(Math.Clamp(waitSeconds, 0.5, 35.0)));
+
+            // Re-check state after backoff in case user or updater intervened.
+            state = BridgeLifecycleStore.Read(paths.StateDir);
+            if (state is null ||
+                string.Equals(state.Phase, "stopped_by_user", StringComparison.Ordinal) ||
+                (string.Equals(state.Phase, "updating", StringComparison.Ordinal) &&
+                 state.UpdatingExpiresAt.HasValue &&
+                 DateTimeOffset.UtcNow < state.UpdatingExpiresAt.Value))
+            {
+                return;
+            }
+            if (Mutex.TryOpenExisting(TrayMutexName, out var liveMutex))
+            {
+                liveMutex.Dispose();
+                return;
+            }
+
+            var exe = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe)) return;
+
+            var start = new ProcessStartInfo(exe)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = paths.Root,
+            };
+            start.ArgumentList.Add("--background");
+            using var relaunched = Process.Start(start);
+
+            // SM-R3: Confirm spawned process liveness readback before advancing recovery watermark.
+            var recoveredPid = 0;
+            if (relaunched is not null)
+            {
+                Thread.Sleep(400);
+                if (!relaunched.HasExited)
+                {
+                    recoveredPid = relaunched.Id;
+                }
+            }
+
+            var afterLaunch = DateTimeOffset.UtcNow;
+            var nextDelay = ComputeJitteredBackoffSeconds(attempt);
+            BridgeLifecycleStore.RecordRecoveryAttempt(
+                paths.StateDir,
+                recoveredPid: recoveredPid > 0 ? recoveredPid : null,
+                attempt: attempt,
+                nextAllowedAt: afterLaunch.AddSeconds(nextDelay),
+                now: afterLaunch
+            );
+            AppendGuardianLog(
+                paths.StateDir,
+                recoveredPid > 0
+                    ? $"recovered OPLFleetBridge.exe (pid={recoveredPid}, attempt={attempt}, backoff={nextDelay:0.0}s)"
+                    : $"recovery launch readback failed (attempt={attempt}, nextRetry={nextDelay:0.0}s)"
+            );
+        }
+        catch (Exception err)
+        {
+            AppendGuardianLog(paths.StateDir, $"guardian watch error: {err.Message}");
+        }
+    }
+
+    internal static void AppendGuardianLog(string stateDir, string message)
+    {
+        try
+        {
+            Directory.CreateDirectory(stateDir);
+            var logPath = Path.Combine(stateDir, "guardian.log");
+            if (File.Exists(logPath) && new FileInfo(logPath).Length > MaxGuardianLogBytes)
+            {
+                var rotated = logPath + ".1";
+                File.Move(logPath, rotated, overwrite: true);
+            }
+            File.AppendAllText(logPath, $"[{DateTimeOffset.UtcNow:O}] {message}{Environment.NewLine}");
+        }
+        catch
+        {
+            // Non-fatal logging path.
+        }
     }
 
     internal static BridgeTab? ParseRequestedTab(string[] args)
@@ -155,10 +328,197 @@ internal static class Program
         return ("node", false);
     }
 
+    internal sealed class BridgeLifecycleRecord
+    {
+        public string Schema { get; set; } = "opl.fleet.bridge.lifecycle.v1";
+        public string Phase { get; set; } = "active";
+        public ulong Epoch { get; set; }
+        public int? OwnerPid { get; set; }
+        public string? AppVersion { get; set; }
+        public DateTimeOffset? ActiveSince { get; set; }
+        public DateTimeOffset? UpdatingExpiresAt { get; set; }
+        public int RestartAttempts { get; set; }
+        public DateTimeOffset? NextAllowedRestartAt { get; set; }
+        public DateTimeOffset? LastRecoveryAt { get; set; }
+        public DateTimeOffset UpdatedAt { get; set; } = DateTimeOffset.UtcNow;
+    }
+
+    internal static class BridgeLifecycleStore
+    {
+        private static readonly JsonSerializerOptions JsonOptions = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            WriteIndented = true,
+        };
+
+        private static string StatePath(string stateDir) => Path.Combine(stateDir, "lifecycle-state.json");
+        private static string LockPath(string stateDir) => Path.Combine(stateDir, "lifecycle.lock");
+
+        public static BridgeLifecycleRecord? Read(string stateDir)
+        {
+            try
+            {
+                var path = StatePath(stateDir);
+                if (!File.Exists(path)) return null;
+                return JsonSerializer.Deserialize<BridgeLifecycleRecord>(File.ReadAllText(path), JsonOptions);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static ulong BeginActive(string stateDir, int pid, string version)
+        {
+            return Mutate(stateDir, current =>
+            {
+                var now = DateTimeOffset.UtcNow;
+                var preserveBackoff = current is not null &&
+                    !string.Equals(current.Phase, "stopped_by_user", StringComparison.Ordinal) &&
+                    current.RestartAttempts > 0 &&
+                    (!current.ActiveSince.HasValue || (now - current.ActiveSince.Value).TotalSeconds < StableUptimeSeconds);
+                return new BridgeLifecycleRecord
+                {
+                    Phase = "active",
+                    Epoch = (current?.Epoch ?? 0) + 1,
+                    OwnerPid = pid,
+                    AppVersion = version,
+                    ActiveSince = now,
+                    UpdatingExpiresAt = null,
+                    RestartAttempts = preserveBackoff ? current!.RestartAttempts : 0,
+                    NextAllowedRestartAt = preserveBackoff ? current!.NextAllowedRestartAt : null,
+                    LastRecoveryAt = current?.LastRecoveryAt,
+                    UpdatedAt = now,
+                };
+            })?.Epoch ?? 0;
+        }
+
+        public static void HeartbeatActive(string stateDir, int pid, ulong expectedEpoch)
+        {
+            _ = Mutate(stateDir, current =>
+            {
+                if (current is null ||
+                    current.Epoch != expectedEpoch ||
+                    !string.Equals(current.Phase, "active", StringComparison.Ordinal) ||
+                    current.OwnerPid != pid)
+                {
+                    return current;
+                }
+                var now = DateTimeOffset.UtcNow;
+                var activeStart = current.ActiveSince ?? current.UpdatedAt;
+                if ((now - activeStart).TotalSeconds >= StableUptimeSeconds &&
+                    (current.RestartAttempts > 0 || current.NextAllowedRestartAt.HasValue))
+                {
+                    current.RestartAttempts = 0;
+                    current.NextAllowedRestartAt = null;
+                }
+                current.UpdatedAt = now;
+                return current;
+            });
+        }
+
+        public static void RecordStoppedByUser(string stateDir, ulong expectedEpoch)
+        {
+            _ = Mutate(stateDir, current =>
+            {
+                if (current is not null && expectedEpoch > 0 && expectedEpoch < current.Epoch)
+                {
+                    return current;
+                }
+                var now = DateTimeOffset.UtcNow;
+                return new BridgeLifecycleRecord
+                {
+                    Phase = "stopped_by_user",
+                    Epoch = (current?.Epoch ?? 0) + 1,
+                    OwnerPid = null,
+                    AppVersion = current?.AppVersion,
+                    ActiveSince = null,
+                    UpdatingExpiresAt = null,
+                    RestartAttempts = 0,
+                    NextAllowedRestartAt = null,
+                    LastRecoveryAt = current?.LastRecoveryAt,
+                    UpdatedAt = now,
+                };
+            });
+        }
+
+        public static void RecordRecoveryAttempt(
+            string stateDir,
+            int? recoveredPid,
+            int attempt,
+            DateTimeOffset nextAllowedAt,
+            DateTimeOffset now)
+        {
+            _ = Mutate(stateDir, current =>
+            {
+                if (current is null || string.Equals(current.Phase, "stopped_by_user", StringComparison.Ordinal))
+                {
+                    return current;
+                }
+                current.RestartAttempts = attempt;
+                current.NextAllowedRestartAt = nextAllowedAt;
+                if (recoveredPid.HasValue && recoveredPid.Value > 0)
+                {
+                    current.Phase = "active";
+                    current.UpdatingExpiresAt = null;
+                    current.OwnerPid ??= recoveredPid.Value;
+                    current.LastRecoveryAt = now;
+                }
+                current.UpdatedAt = now;
+                return current;
+            });
+        }
+
+        private static BridgeLifecycleRecord? Mutate(
+            string stateDir,
+            Func<BridgeLifecycleRecord?, BridgeLifecycleRecord?> transform)
+        {
+            try
+            {
+                Directory.CreateDirectory(stateDir);
+                using var lockStream = OpenLockWithRetry(LockPath(stateDir));
+                var current = Read(stateDir);
+                var next = transform(current);
+                if (next is null) return null;
+                var target = StatePath(stateDir);
+                var temp = $"{target}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+                var bytes = JsonSerializer.SerializeToUtf8Bytes(next, JsonOptions);
+                using (var fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(flushToDisk: true);
+                }
+                File.Move(temp, target, overwrite: true);
+                return next;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static FileStream OpenLockWithRetry(string lockPath)
+        {
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(3);
+            while (true)
+            {
+                try
+                {
+                    return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                }
+                catch (IOException) when (DateTimeOffset.UtcNow < deadline)
+                {
+                    Thread.Sleep(25);
+                }
+            }
+        }
+    }
+
     internal sealed class BridgeTray : ApplicationContext
     {
         private readonly BridgePaths paths;
         private readonly string version;
+        private readonly ulong lifecycleEpoch;
         private readonly SessionScanner scanner = new();
         private readonly BridgeUiPreferences uiPrefs;
         private readonly NotifyIcon trayIcon;
@@ -167,11 +527,15 @@ internal static class Program
         private readonly BridgeDashboardForm dashboard;
         private readonly System.Windows.Forms.Timer pollTimer;
         private readonly System.Windows.Forms.Timer actionTimer;
-        private readonly Process supervisor;
+        private Process? supervisor;
+        private DateTimeOffset supervisorStartedAt = DateTimeOffset.MinValue;
+        private int supervisorRestartAttempt;
+        private DateTimeOffset nextSupervisorRestartAt = DateTimeOffset.MinValue;
         private readonly Icon appIcon;
         private Icon? rateIcon;
         private UsageSnapshot lastSnapshot = UsageSnapshot.Empty(DateTimeOffset.Now, CollectionStatus.SessionsDirectoryMissing);
         private DateTimeOffset lastAgentSlotWrite = DateTimeOffset.MinValue;
+        private DateTimeOffset lastLifecycleHeartbeatAt = DateTimeOffset.MinValue;
         private bool exiting;
 
         public BridgeTray(BridgePaths paths, BridgeTab? initialTab, bool showInitial)
@@ -183,7 +547,9 @@ internal static class Program
                 version = versionDoc.RootElement.GetProperty("version").GetString() ?? "1.2.7";
             }
 
-            supervisor = StartSupervisor();
+            lifecycleEpoch = BridgeLifecycleStore.BeginActive(paths.StateDir, Environment.ProcessId, version);
+            SpawnGuardianWatcher();
+            EnsureSupervisorRunning();
 
             trayMenu = BuildTrayMenu();
             appIcon = AppIcons.CreateSmallIcon();
@@ -219,6 +585,71 @@ internal static class Program
             if (showInitial || initialTab.HasValue)
             {
                 dashboard.ShowAtTray(initialTab ?? BridgeTab.Fuel);
+            }
+        }
+
+        private void SpawnGuardianWatcher()
+        {
+            try
+            {
+                var exe = Environment.ProcessPath;
+                if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe)) return;
+                var start = new ProcessStartInfo(exe)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WorkingDirectory = paths.Root,
+                };
+                start.ArgumentList.Add(GuardianWatchFlag);
+                start.ArgumentList.Add(Environment.ProcessId.ToString());
+                _ = Process.Start(start);
+            }
+            catch (Exception err)
+            {
+                AppendGuardianLog(paths.StateDir, $"failed to spawn guardian watcher: {err.Message}");
+            }
+        }
+
+        private void EnsureSupervisorRunning()
+        {
+            if (exiting) return;
+            var now = DateTimeOffset.UtcNow;
+            if (supervisor is not null)
+            {
+                if (!supervisor.HasExited)
+                {
+                    if ((now - supervisorStartedAt).TotalSeconds >= StableUptimeSeconds && supervisorRestartAttempt > 0)
+                    {
+                        supervisorRestartAttempt = 0;
+                        nextSupervisorRestartAt = DateTimeOffset.MinValue;
+                    }
+                    return;
+                }
+                var uptimeSec = (now - supervisorStartedAt).TotalSeconds;
+                var exitCode = 0;
+                try { exitCode = supervisor.ExitCode; } catch { }
+                supervisor.Dispose();
+                supervisor = null;
+
+                supervisorRestartAttempt = uptimeSec >= StableUptimeSeconds ? 1 : supervisorRestartAttempt + 1;
+                var backoff = ComputeJitteredBackoffSeconds(supervisorRestartAttempt);
+                nextSupervisorRestartAt = now.AddSeconds(backoff);
+                AppendGuardianLog(paths.StateDir, $"module supervisor exited (code={exitCode}), restarting in {backoff:0.1}s (attempt={supervisorRestartAttempt})");
+            }
+
+            if (now < nextSupervisorRestartAt) return;
+
+            try
+            {
+                supervisor = StartSupervisor();
+                supervisorStartedAt = now;
+            }
+            catch (Exception err)
+            {
+                supervisorRestartAttempt++;
+                var backoff = ComputeJitteredBackoffSeconds(supervisorRestartAttempt);
+                nextSupervisorRestartAt = now.AddSeconds(backoff);
+                AppendGuardianLog(paths.StateDir, $"failed to start module supervisor: {err.Message}, retry in {backoff:0.1}s");
             }
         }
 
@@ -298,6 +729,12 @@ internal static class Program
         private async Task RefreshAllAsync()
         {
             if (exiting) return;
+            EnsureSupervisorRunning();
+            if (lifecycleEpoch > 0 && (DateTimeOffset.UtcNow - lastLifecycleHeartbeatAt).TotalSeconds >= 10.0)
+            {
+                lastLifecycleHeartbeatAt = DateTimeOffset.UtcNow;
+                BridgeLifecycleStore.HeartbeatActive(paths.StateDir, Environment.ProcessId, lifecycleEpoch);
+            }
             var modules = ReadEnabledModules();
             if (modules.GetValueOrDefault("pulse-fuel", true))
             {
@@ -562,11 +999,13 @@ internal static class Program
         protected override void ExitThreadCore()
         {
             exiting = true;
+            BridgeLifecycleStore.RecordStoppedByUser(paths.StateDir, lifecycleEpoch);
+            try { _ = UnregisterApplicationRestart(); } catch { }
             pollTimer.Stop();
             actionTimer.Stop();
             trayIcon.Visible = false;
             taskbarReadout.Dispose();
-            if (!supervisor.HasExited)
+            if (supervisor is not null && !supervisor.HasExited)
             {
                 try
                 {
@@ -582,7 +1021,8 @@ internal static class Program
             appIcon.Dispose();
             trayIcon.Dispose();
             trayMenu.Dispose();
-            supervisor.Dispose();
+            supervisor?.Dispose();
+            supervisor = null;
             base.ExitThreadCore();
         }
     }

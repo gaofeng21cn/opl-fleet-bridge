@@ -59,8 +59,13 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
     private var seenNotificationIds = BoundedDeduplicationSet<String>(capacity: 256)
     private var lastHeartbeatPublishedAt: Date = .distantPast
     private var lastHostSettingsProbedAt: Date = .distantPast
+    private var lastDiskBuildProbedAt: Date = .distantPast
     private var lastNotificationFileMtime: Date? = nil
     private var retiredDormantLegacyBundles = false
+    private lazy var selfGuardian = FleetBridgeSelfGuardian(bus: bus)
+    private var lifecycleEpoch: UInt64 = 0
+    private var selfRelaunchInFlight = false
+    private var diskBuildProbeInFlight = false
     private let stateDir = ProcessInfo.processInfo.environment["OPL_BRIDGE_STATE_DIR"] ?? "/tmp/opl-gemini-companion"
     private let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
     private var resources: URL { contents.appendingPathComponent("Resources") }
@@ -115,6 +120,23 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         popover.contentViewController = OPLPopoverSizingHostingController(rootView: BridgeView(app: self), popover: popover)
         updater.onStateChange = { [weak self] in self?.updateStatusItem() }
 
+        let bundlePath = Bundle.main.bundleURL.path
+        let runningVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        let runningBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            lifecycleEpoch = (try? selfGuardian.beginActiveSession(
+                pid: getpid(),
+                bundlePath: bundlePath,
+                appVersion: runningVersion,
+                appBuild: runningBuild
+            ))?.epoch ?? 0
+            if bundlePath == FleetBridgeRuntime.installedBundlePath {
+                let guardian = selfGuardian
+                Task.detached(priority: .utility) {
+                    guardian.ensureGuardianLaunchAgentInstalled(bundlePath: bundlePath)
+                }
+            }
+        }
         publishHeartbeat()
         cleanupResidualHelpers()
         directoryWatcher = FleetBridgeDirectoryWatcher(bus: bus) { [weak self] in
@@ -349,6 +371,61 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         } catch {
             NSLog("Fleet Bridge slot: %@", error.localizedDescription)
         }
+        if lifecycleEpoch > 0, !isQuitting {
+            _ = try? selfGuardian.heartbeatActive(pid: getpid(), expectedEpoch: lifecycleEpoch, now: now)
+        }
+    }
+
+    private func probeDiskBundleUpgradeIfDue(now: Date) {
+        let bundlePath = Bundle.main.bundleURL.path
+        guard bundlePath == FleetBridgeRuntime.installedBundlePath,
+              !isQuitting,
+              !selfRelaunchInFlight,
+              !diskBuildProbeInFlight,
+              now.timeIntervalSince(lastDiskBuildProbedAt) >= 15.0,
+              !popover.isShown,
+              !MatrixViewportWindowController.shared.isWindowOpen,
+              activeJobCount() == 0
+        else {
+            return
+        }
+        lastDiskBuildProbedAt = now
+        diskBuildProbeInFlight = true
+        let runningBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        Task.detached(priority: .utility) { [weak self] in
+            let onDiskBuild = FleetBridgeSelfGuardian.readOnDiskBundleBuild(bundlePath: bundlePath)
+            let execExists = FileManager.default.isExecutableFile(atPath: bundlePath + "/Contents/MacOS/OPLFleetBridge")
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.diskBuildProbeInFlight = false
+                guard FleetBridgeSelfGuardian.shouldSelfRelaunchForUpdatedDiskBundle(
+                    bundlePath: bundlePath,
+                    runningBuild: runningBuild,
+                    onDiskBuild: onDiskBuild,
+                    onDiskExecutableExists: execExists,
+                    isQuitting: self.isQuitting,
+                    isPopoverShown: self.popover.isShown,
+                    isMatrixWindowOpen: MatrixViewportWindowController.shared.isWindowOpen,
+                    activeJobCount: self.activeJobCount()
+                ) else {
+                    return
+                }
+                self.performHotUpgradeSelfRelaunch(bundlePath: bundlePath)
+            }
+        }
+    }
+
+    private func performHotUpgradeSelfRelaunch(bundlePath: String) {
+        guard !selfRelaunchInFlight, !isQuitting else { return }
+        selfRelaunchInFlight = true
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+        launcher.arguments = ["-c", "sleep 0.6; /usr/bin/open -n -g \"$1\" >/dev/null 2>&1 || /usr/bin/open -g \"$1\" >/dev/null 2>&1", "--", bundlePath]
+        launcher.standardInput = FileHandle.nullDevice
+        launcher.standardOutput = FileHandle.nullDevice
+        launcher.standardError = FileHandle.nullDevice
+        try? launcher.run()
+        NSApp.terminate(nil)
     }
 
     private func tick() {
@@ -364,6 +441,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         if now.timeIntervalSince(lastHostSettingsProbedAt) >= 5.0 {
             refreshHostSettings()
         }
+        probeDiskBundleUpgradeIfDue(now: now)
         reconcile(prefs)
         servicePlugins.probeIfDue { [weak self] in
             guard let self else { return }
@@ -1481,7 +1559,14 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
     @objc private func openPopoverFromMenu() { openPopover() }
     @objc private func openServicesTabFromMenu() { openTab(.services) }
     @objc private func checkForUpdatesFromMenu() { updater.checkForUpdates() }
-    @objc private func quitFromMenu() { NSApp.terminate(nil) }
+    func requestUserQuit() {
+        _ = try? selfGuardian.recordStoppedByUser(
+            expectedEpoch: lifecycleEpoch > 0 ? lifecycleEpoch : nil,
+            expectedPid: getpid()
+        )
+        NSApp.terminate(nil)
+    }
+    @objc private func quitFromMenu() { requestUserQuit() }
     @objc private func openPluginCenterFromMenu() {
         selectedTab = .fuel
         openPopover()
@@ -1561,7 +1646,7 @@ struct BridgeView: View {
                 }
                 app.reconcile(app.bus.readPreferences())
             },
-            onQuit: { NSApp.terminate(nil) },
+            onQuit: { app.requestUserQuit() },
             preferencesBus: app.bus,
             pluginStatus: app.pluginStatus,
             onPluginsChanged: app.reconcile,
@@ -1654,6 +1739,17 @@ struct BridgeView: View {
                 .disabled(!hostEnabled)
         }
     }
+}
+
+let bridgeCLIArguments = CommandLine.arguments
+if bridgeCLIArguments.contains(FleetBridgeSelfGuardian.guardianCheckFlag) {
+    exit(FleetBridgeSelfGuardian(bus: FleetBridgeBus()).runCLICheck())
+}
+if let markIndex = bridgeCLIArguments.firstIndex(of: FleetBridgeSelfGuardian.markUpdatingFlag) {
+    let rawLease = (markIndex + 1 < bridgeCLIArguments.count) ? TimeInterval(bridgeCLIArguments[markIndex + 1]) : nil
+    let lease = rawLease ?? FleetBridgeSelfGuardian.defaultUpdatingLeaseSeconds
+    _ = try? FleetBridgeSelfGuardian(bus: FleetBridgeBus()).markUpdating(leaseDuration: lease)
+    exit(0)
 }
 
 MainActor.assumeIsolated {
