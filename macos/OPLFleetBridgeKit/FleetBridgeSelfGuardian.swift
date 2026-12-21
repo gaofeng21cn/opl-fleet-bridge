@@ -2,9 +2,6 @@
 import Darwin
 import Foundation
 
-@_silgen_name("flock")
-private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
-
 public enum FleetBridgeDesiredPhase: String, Codable, Sendable, Equatable {
     case active = "active"
     case updating = "updating"
@@ -664,14 +661,14 @@ public struct FleetBridgeSelfGuardian: Sendable {
         }
         defer { Darwin.close(fd) }
         let operation: Int32 = blocking ? LOCK_EX : (LOCK_EX | LOCK_NB)
-        if posixFlock(fd, operation) != 0 {
+        if flock(fd, operation) != 0 {
             let err = errno
             if !blocking && (err == EWOULDBLOCK || err == EAGAIN) {
                 throw FleetBridgeLifecycleMutationError.lockBusy
             }
             throw FleetBridgeLifecycleMutationError.lockOpenFailed(err)
         }
-        defer { _ = posixFlock(fd, LOCK_UN) }
+        defer { _ = flock(fd, LOCK_UN) }
         return try body()
     }
 

@@ -4,9 +4,6 @@ import Foundation
 import XCTest
 @testable import BridgePanels
 
-@_silgen_name("flock")
-private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
-
 final class FleetBridgeSelfGuardianTests: XCTestCase {
     private var tempDirectoryURL: URL!
 
@@ -44,10 +41,10 @@ final class FleetBridgeSelfGuardianTests: XCTestCase {
         let lockFd = Darwin.open(guardian.singleFlightLockFileURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
         XCTAssertGreaterThanOrEqual(lockFd, 0)
         defer {
-            _ = posixFlock(lockFd, LOCK_UN)
+            _ = flock(lockFd, LOCK_UN)
             _ = Darwin.close(lockFd)
         }
-        XCTAssertEqual(posixFlock(lockFd, LOCK_EX | LOCK_NB), 0)
+        XCTAssertEqual(flock(lockFd, LOCK_EX | LOCK_NB), 0)
 
         var launchCount = 0
         let outcome = guardian.evaluateAndHeal(
