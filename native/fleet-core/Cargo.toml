@@ -1,6 +1,6 @@
 [package]
 name = "opl-fleet-native"
-version = "1.2.6"
+version = "1.2.7"
 edition = "2021"
 license = "Apache-2.0"
 description = "Zero-Node native File-Queue IPC client (opl-host-exec), remote/local job supervisor (opl-remote-worker), and SHA-256-verified Node runtime hydrator (opl-runtime-bootstrap) for OPL Fleet Bridge"
