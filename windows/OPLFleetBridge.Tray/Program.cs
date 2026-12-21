@@ -544,7 +544,7 @@ internal static class Program
             uiPrefs = LoadUiPreferences();
             using (var versionDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(paths.Root, "product-version.json"))))
             {
-                version = versionDoc.RootElement.GetProperty("version").GetString() ?? "1.2.8";
+                version = versionDoc.RootElement.GetProperty("version").GetString() ?? "1.2.9";
             }
 
             lifecycleEpoch = BridgeLifecycleStore.BeginActive(paths.StateDir, Environment.ProcessId, version);

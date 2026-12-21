@@ -31,6 +31,8 @@ final class ServicePluginManager: ObservableObject {
     private var overrides: [String: Bool] = [:]
     private var managedProcesses: [String: [String: Process]] = [:]
     private var retryAfter: [String: Date] = [:]
+    private var startedAtByKey: [String: Date] = [:]
+    private var rapidExitStrikes: [String: Int] = [:]
     private var processErrors: [String: String] = [:]
     private var transitionEpochs: [String: UInt64] = [:]
     private var stoppingPluginIDs: Set<String> = []
@@ -288,6 +290,9 @@ final class ServicePluginManager: ObservableObject {
         for key in retryAfter.keys where key.hasPrefix("\(pluginID):") {
             retryAfter.removeValue(forKey: key)
         }
+        for key in rapidExitStrikes.keys where key.hasPrefix("\(pluginID):") {
+            rapidExitStrikes.removeValue(forKey: key)
+        }
     }
 
     private func allOwnedManagedRootPIDs() -> Set<pid_t> {
@@ -313,27 +318,31 @@ final class ServicePluginManager: ObservableObject {
                 requireOrphanedParent: true
             )
             guard !orphans.isEmpty else { continue }
-            let pluginID = manifest.id
-            let epoch = advanceEpoch(for: pluginID)
-            stoppingPluginIDs.insert(pluginID)
-            for pid in orphans {
-                _ = kill(pid, SIGTERM)
+            reapResidualsThenEnsureRunning(pluginID: manifest.id, targetPids: orphans)
+        }
+    }
+
+    private func reapResidualsThenEnsureRunning(pluginID: String, targetPids: [pid_t]) {
+        guard !targetPids.isEmpty else { return }
+        let epoch = advanceEpoch(for: pluginID)
+        stoppingPluginIDs.insert(pluginID)
+        for pid in targetPids {
+            _ = kill(pid, SIGTERM)
+        }
+        actionQueue.async { [weak self] in
+            for pid in targetPids {
+                EmbeddedLifecycle.terminateProcessTree(rootPid: pid, graceSeconds: 2.0)
             }
-            actionQueue.async { [weak self] in
-                for pid in orphans {
-                    EmbeddedLifecycle.terminateProcessTree(rootPid: pid, graceSeconds: 2.0)
+            Task { @MainActor [weak self] in
+                guard let self, self.transitionEpochs[pluginID] == epoch else { return }
+                self.stoppingPluginIDs.remove(pluginID)
+                guard !self.isQuitting,
+                      let current = self.manifests.first(where: { $0.id == pluginID }),
+                      self.store.isEnabled(current, overrides: self.overrides) else {
+                    return
                 }
-                Task { @MainActor [weak self] in
-                    guard let self, self.transitionEpochs[pluginID] == epoch else { return }
-                    self.stoppingPluginIDs.remove(pluginID)
-                    guard !self.isQuitting,
-                          let current = self.manifests.first(where: { $0.id == pluginID }),
-                          self.store.isEnabled(current, overrides: self.overrides) else {
-                        return
-                    }
-                    self.ensureProcessesRunning(current)
-                    self.runProbe {}
-                }
+                self.ensureProcessesRunning(current)
+                self.runProbe {}
             }
         }
     }
@@ -342,6 +351,7 @@ final class ServicePluginManager: ObservableObject {
         guard !stoppingPluginIDs.contains(manifest.id) else { return }
         var current = managedProcesses[manifest.id] ?? [:]
         let now = Date()
+        let home = NSHomeDirectory()
         for spec in manifest.processes {
             if let existing = current[spec.name], existing.isRunning {
                 continue
@@ -350,6 +360,28 @@ final class ServicePluginManager: ObservableObject {
             if let waitUntil = retryAfter[retryKey], waitUntil > now {
                 continue
             }
+
+            // Continuous self-healing: before spawning/retrying a missing child, always reap any
+            // reparented `PPID == 1` orphan matching `spec` (covers hot-upgrade 0.6s overlap),
+            // and after 2 consecutive rapid crashes (<12s uptime, e.g. port already in use),
+            // escalate to reaping any unowned duplicate matching `(executable, arguments)`.
+            let forceAllUnowned = (rapidExitStrikes[retryKey] ?? 0) >= 2
+            let ownedRoots = allOwnedManagedRootPIDs()
+                .union(current.values.filter(\.isRunning).map(\.processIdentifier).filter { $0 > 1 })
+            let blockingResiduals = ServicePluginProcessReaper.matchingResidualPIDs(
+                for: [spec],
+                home: home,
+                ownedRootPIDs: ownedRoots,
+                requireOrphanedParent: !forceAllUnowned
+            )
+            if !blockingResiduals.isEmpty {
+                rapidExitStrikes[retryKey] = 0
+                managedProcesses[manifest.id] = current
+                processErrors[manifest.id] = "正在自动清理残留冲突进程（\(blockingResiduals.map(String.init).joined(separator: ","))）"
+                reapResidualsThenEnsureRunning(pluginID: manifest.id, targetPids: blockingResiduals)
+                return
+            }
+
             let proc = Process()
             let exePath = ServicePluginConfigStore.expandTilde(spec.executable)
             proc.executableURL = URL(fileURLWithPath: exePath)
@@ -358,7 +390,6 @@ final class ServicePluginManager: ObservableObject {
                 proc.currentDirectoryURL = URL(fileURLWithPath: ServicePluginConfigStore.expandTilde(wd), isDirectory: true)
             }
             var env = ProcessInfo.processInfo.environment
-            let home = NSHomeDirectory()
             env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
             for (k, v) in spec.environment {
                 env[k] = ServicePluginConfigStore.expandTilde(v, home: home)
@@ -373,6 +404,8 @@ final class ServicePluginManager: ObservableObject {
             let pluginID = manifest.id
             let procName = spec.name
             let delay = spec.restartDelaySeconds
+            let launchTime = Date()
+            startedAtByKey[retryKey] = launchTime
             proc.terminationHandler = { [weak self] terminated in
                 try? outHandle?.close()
                 if errHandle !== outHandle {
@@ -383,6 +416,12 @@ final class ServicePluginManager: ObservableObject {
                     guard let self else { return }
                     guard self.managedProcesses[pluginID]?[procName] === terminated else { return }
                     self.managedProcesses[pluginID]?.removeValue(forKey: procName)
+                    let uptime = Date().timeIntervalSince(self.startedAtByKey[retryKey] ?? launchTime)
+                    if code != 0 && uptime < 12.0 {
+                        self.rapidExitStrikes[retryKey] = (self.rapidExitStrikes[retryKey] ?? 0) + 1
+                    } else {
+                        self.rapidExitStrikes[retryKey] = 0
+                    }
                     if !self.isQuitting,
                        !self.stoppingPluginIDs.contains(pluginID),
                        self.store.isEnabled(manifest, overrides: self.overrides) {
