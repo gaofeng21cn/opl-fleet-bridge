@@ -120,6 +120,295 @@ final class BridgePopoverLayoutTests: XCTestCase {
         XCTAssertTrue(compact?.hasSuffix("…") == true)
     }
 
+    @MainActor
+    func testPopoverNeverOverflowsHorizontallyWithExclusiveGpuTagsAndQueuedJobs() throws {
+        _ = NSApplication.shared
+        let nodes: [FleetBridgeNodeItem] = [
+            FleetBridgeNodeItem(
+                nodeId: "gaofeng-mini-m5pro",
+                displayName: "M5 Pro Mac mini",
+                site: "home",
+                networkTier: "lan",
+                liveState: .readyLan,
+                labels: ["macos", "apple-silicon", "controller", "tart"],
+                cpuCores: 18,
+                memoryGb: 64,
+                isLocal: true,
+                priority: 950
+            ),
+            FleetBridgeNodeItem(
+                nodeId: "gaofeng-workstation",
+                displayName: "RTX 4090 Workstation",
+                site: "home",
+                networkTier: "lan",
+                liveState: .leased,
+                labels: ["windows", "wsl2", "gpu", "cuda"],
+                cpuCores: 32,
+                memoryGb: 64,
+                gpuSummary: "NVIDIA GeForce RTX 4090 24GB",
+                activeLeaseOwner: "voxcpm2-batch",
+                wakeCapable: true,
+                sleepCapable: false,
+                isLocal: false,
+                priority: 900
+            ),
+            FleetBridgeNodeItem(
+                nodeId: "gaofeng-nuc",
+                displayName: "RTX 3090 NUC",
+                site: "home",
+                networkTier: "lan",
+                liveState: .readyLan,
+                labels: ["windows", "wsl2", "gpu", "cuda"],
+                cpuCores: 24,
+                memoryGb: 64,
+                gpuSummary: "NVIDIA GeForce RTX 3090 24GB",
+                wakeCapable: true,
+                sleepCapable: true,
+                isLocal: false,
+                priority: 850
+            ),
+            FleetBridgeNodeItem(
+                nodeId: "gaofeng-mbp-m4max",
+                displayName: "M4 Max MacBook Pro",
+                site: "portable",
+                networkTier: "lan",
+                liveState: .readyLan,
+                labels: ["macos", "apple-silicon"],
+                cpuCores: 16,
+                memoryGb: 128,
+                sleepCapable: true,
+                isLocal: false,
+                priority: 820
+            ),
+            FleetBridgeNodeItem(
+                nodeId: "gaofeng-gpu-multi-lock",
+                displayName: "Multi-Tag GPU Server",
+                site: "lab",
+                networkTier: "lan",
+                liveState: .leased,
+                labels: ["windows", "wsl2", "gpu", "cuda"],
+                cpuCores: 64,
+                memoryGb: 192,
+                gpuSummary: "NVIDIA RTX 6000 Ada 48GB",
+                activeLeaseOwner: "extremely-long-lease-owner-identifier-20261221",
+                sleepCapable: true,
+                isLocal: false,
+                priority: 800
+            ),
+            FleetBridgeNodeItem(
+                nodeId: "gaofeng-mba-m2",
+                displayName: "M2 MacBook Air",
+                site: "portable",
+                networkTier: "tailscale",
+                liveState: .sleepingWakeable,
+                labels: ["macos", "apple-silicon"],
+                cpuCores: 8,
+                memoryGb: 24,
+                wakeCapable: true,
+                isLocal: false,
+                priority: 600
+            ),
+        ]
+        let slotStatuses: [String: FleetNodeSlotStatus] = [
+            "gaofeng-mini-m5pro": FleetNodeSlotStatus(maxSlots: 4, usedSlots: 0, configuredExclusiveTags: ["tart"]),
+            "gaofeng-workstation": FleetNodeSlotStatus(
+                maxSlots: 6,
+                usedSlots: 1,
+                heldExclusiveTags: ["gpu-exclusive"],
+                configuredExclusiveTags: ["gpu-exclusive"],
+                activeLeaseCount: 1
+            ),
+            "gaofeng-nuc": FleetNodeSlotStatus(maxSlots: 5, usedSlots: 0, configuredExclusiveTags: ["gpu-exclusive"]),
+            "gaofeng-mbp-m4max": FleetNodeSlotStatus(maxSlots: 6, usedSlots: 0),
+            "gaofeng-gpu-multi-lock": FleetNodeSlotStatus(
+                maxSlots: 8,
+                usedSlots: 4,
+                heldExclusiveTags: ["gpu-exclusive", "vram-48g-exclusive", "cuda-exclusive"],
+                configuredExclusiveTags: ["gpu-exclusive", "vram-48g-exclusive", "cuda-exclusive"],
+                activeLeaseCount: 2
+            ),
+        ]
+        let queuedJobs: [FleetQueuedJobItem] = [
+            FleetQueuedJobItem(
+                queueId: "q_workstation_gpu_01",
+                targetHost: "gaofeng-workstation",
+                slots: 2,
+                exclusiveNode: true,
+                exclusiveTags: ["gpu-exclusive", "vram-24g-exclusive"],
+                waitReason: "exclusive_tag_conflict:gpu-exclusive",
+                summary: "python3 render_voiceover.py --batch all",
+                originCarrier: "gemini",
+                originContext: "opl-ops-content-matrix",
+                position: 1
+            ),
+        ]
+        let dispatches: [FleetBridgeDispatchItem] = [
+            FleetBridgeDispatchItem(
+                runId: "run-gpu-1",
+                originCarrier: "gemini",
+                originContext: "opl-ops-content-matrix",
+                executedOn: "gaofeng-workstation",
+                routeChannel: "tailscale_or_ssh",
+                commandSummary: "python3 synth.py",
+                status: .started,
+                startedAt: "2026-12-21T00:40:00Z",
+                woken: true,
+                promotedJobId: "job_promoted_01"
+            ),
+        ]
+        let hostPayload = FleetHostSlotPayload(
+            daemonAlive: true,
+            fdaGranted: true,
+            accessibilityGranted: true,
+            screenRecordingGranted: true,
+            geminiInstalled: true,
+            geminiMcpConfigured: true,
+            geminiConnectorsEnabled: true,
+            geminiSkillInstalled: true,
+            geminiSandboxExecReady: true,
+            localRunningJobs: 1,
+            remoteRunningJobs: 2,
+            remoteQueuedJobs: 1,
+            nodes: nodes,
+            nodeSlotStatuses: slotStatuses,
+            queuedJobs: queuedJobs,
+            recentDispatches: dispatches
+        )
+        let agentPayload = FleetAgentSlotPayload(
+            tokensPerSecond: 25_700,
+            inputTokensPerSecond: 18_000,
+            cachedInputTokensPerSecond: 14_000,
+            outputTokensPerSecond: 5_200,
+            reasoningTokensPerSecond: 2_500,
+            requestsPerMinute: 42.5,
+            activeSessions: 3,
+            cacheRatio: 0.78
+        )
+        let linkPayload = FleetLinkSlotPayload(
+            remoteEnabled: true,
+            relayStatus: "ready",
+            computerName: "M5 Pro Mac mini",
+            accountSignedIn: true,
+            accountEmail: "gaofeng@medopl.com",
+            connectedDevices: 2,
+            pairedDevices: 3
+        )
+        let gatewayPayload = FleetGatewaySlotPayload(
+            signedIn: true,
+            accountEmail: "gaofeng@medopl.com",
+            balanceAmount: 128.50
+        )
+        let slots: [FleetBridgeSlotID: FleetBridgeSlotEnvelope] = [
+            .host: FleetBridgeSlotEnvelope(slotId: .host, appName: "Host", host: hostPayload),
+            .agent: FleetBridgeSlotEnvelope(slotId: .agent, appName: "Agent", agent: agentPayload),
+            .link: FleetBridgeSlotEnvelope(slotId: .link, appName: "Link", link: linkPayload),
+            .gateway: FleetBridgeSlotEnvelope(slotId: .gateway, appName: "Gateway", gateway: gatewayPayload),
+        ]
+        var prefs = FleetBridgePreferences()
+        prefs.enabledPlugins = Set(FleetBridgePluginID.allCases)
+        prefs.onboardingDismissed = true
+        let state = FleetBridgeElection.evaluate(selfSlot: .bridge, preferences: prefs, slots: slots)
+        let updater = OPLAppUpdater(startImmediately: false, launchBackgroundCheckDelay: nil)
+
+        for tab in [FleetBridgeTab.fleet, .fuel, .link] {
+            var selectedTab = tab
+            let popover = FleetBridgeUnifiedPopover(
+                state: state,
+                selectedTab: Binding(get: { selectedTab }, set: { selectedTab = $0 }),
+                updater: updater,
+                appName: "OPL Fleet Bridge",
+                versionLabel: "OPL Fleet Bridge v1.2.7",
+                onSendAction: { _ in },
+                onToggleCooperation: { _ in },
+                onToggleNotifications: { _ in },
+                onRefresh: {},
+                onQuit: {},
+                onPluginsChanged: { _ in },
+                maxPopoverHeight: 820
+            ) {
+                EmptyView()
+            }
+            let host = NSHostingView(rootView: popover)
+            XCTAssertEqual(host.fittingSize.width, 408, accuracy: 0.5, "tab=\(tab)")
+            let height = min(820, ceil(host.fittingSize.height))
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 408, height: height),
+                styleMask: .borderless,
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = NSAppearance(named: .aqua)
+            window.contentView = host
+            host.layoutSubtreeIfNeeded()
+
+            let scroll = try XCTUnwrap(scrollView(in: host))
+            let scrollFrame = host.convert(scroll.bounds, from: scroll)
+            XCTAssertGreaterThanOrEqual(
+                scrollFrame.minX,
+                -0.5,
+                "Scroll viewport overflowed left edge (\(scrollFrame.minX)) on tab \(tab)"
+            )
+            XCTAssertLessThanOrEqual(
+                scrollFrame.maxX,
+                408.5,
+                "Scroll viewport overflowed right edge (\(scrollFrame.maxX)) on tab \(tab)"
+            )
+            let docView = try XCTUnwrap(scroll.documentView)
+            XCTAssertLessThanOrEqual(
+                docView.frame.width,
+                408.5,
+                "Scroll documentView width (\(docView.frame.width)) exceeded 408pt popover width on tab \(tab)"
+            )
+            assertSubviewsStayWithinHorizontalBounds(of: host, root: host, maxWidth: 408, context: "host-\(tab)")
+            assertSubviewsStayWithinHorizontalBounds(of: docView, root: docView, maxWidth: 408, context: "doc-\(tab)")
+
+            if tab == .fleet,
+               let snapshotPath = ProcessInfo.processInfo.environment["OPL_EXPORT_POPOVER_SNAPSHOT"],
+               !snapshotPath.isEmpty,
+               let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds)
+            {
+                host.cacheDisplay(in: host.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try png.write(to: URL(fileURLWithPath: snapshotPath), options: .atomic)
+                }
+            }
+        }
+
+        XCTAssertEqual(slotStatuses["gaofeng-workstation"]?.compactBadgeLabel, "1/6 槽 · 🔒gpu-exclusive")
+        XCTAssertEqual(slotStatuses["gaofeng-workstation"]?.uiCompactBadgeLabel, "1/6 槽 · 🔒gpu")
+        XCTAssertEqual(slotStatuses["gaofeng-gpu-multi-lock"]?.uiCompactBadgeLabel, "4/8 槽 · 🔒gpu,vram-48g+1")
+        XCTAssertEqual(queuedJobs[0].uiCompactExclusiveTagsLabel, "🔒gpu,vram-24g")
+    }
+
+    @MainActor
+    private func assertSubviewsStayWithinHorizontalBounds(
+        of view: NSView,
+        root: NSView,
+        maxWidth: CGFloat,
+        context: String
+    ) {
+        if !view.isHidden, view.alphaValue > 0.01, view.bounds.width > 1, view.bounds.height > 1 {
+            let rect = root.convert(view.bounds, from: view)
+            // Shadow/focus rings on NSScroller or NSVisualEffectView may bleed <= 1.5pt; content overflow is >= 10pt.
+            XCTAssertGreaterThanOrEqual(
+                rect.minX,
+                -2.0,
+                "[\(context)] Subview \(type(of: view)) overflowed left edge: frame=\(rect)"
+            )
+            XCTAssertLessThanOrEqual(
+                rect.maxX,
+                maxWidth + 2.0,
+                "[\(context)] Subview \(type(of: view)) overflowed right edge: frame=\(rect)"
+            )
+        }
+        if view is NSScrollView {
+            return
+        }
+        for child in view.subviews {
+            assertSubviewsStayWithinHorizontalBounds(of: child, root: root, maxWidth: maxWidth, context: context)
+        }
+    }
+
     @MainActor private func scrollView(in view: NSView) -> NSScrollView? {
         if let scroll = view as? NSScrollView { return scroll }
         for child in view.subviews {

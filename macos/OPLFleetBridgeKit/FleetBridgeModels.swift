@@ -732,10 +732,42 @@ public struct FleetNodeSlotStatus: Codable, Equatable, Sendable {
         maxSlots > 1 || usedSlots > 0 || !heldExclusiveTags.isEmpty
     }
 
+    public static func shortExclusiveTagLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in ["-exclusive", "_exclusive"] {
+            if trimmed.count > suffix.count,
+               trimmed.lowercased().hasSuffix(suffix)
+            {
+                return String(trimmed.dropLast(suffix.count))
+            }
+        }
+        return trimmed
+    }
+
+    public static func compactExclusiveTagsSummary(_ tags: [String], maxVisible: Int = 2) -> String {
+        let cleaned = tags
+            .map(Self.shortExclusiveTagLabel)
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return "" }
+        let limit = max(1, maxVisible)
+        let head = cleaned.prefix(limit).joined(separator: ",")
+        let extra = cleaned.count - min(cleaned.count, limit)
+        return extra > 0 ? "\(head)+\(extra)" : head
+    }
+
     public var compactBadgeLabel: String {
         let base = "\(usedSlots)/\(max(1, maxSlots))"
         if !heldExclusiveTags.isEmpty {
             return "\(base) 槽 · 🔒\(heldExclusiveTags.joined(separator: ","))"
+        }
+        return "\(base) 槽位"
+    }
+
+    public var uiCompactBadgeLabel: String {
+        let base = "\(usedSlots)/\(max(1, maxSlots))"
+        let summary = Self.compactExclusiveTagsSummary(heldExclusiveTags)
+        if !summary.isEmpty {
+            return "\(base) 槽 · 🔒\(summary)"
         }
         return "\(base) 槽位"
     }
@@ -798,6 +830,11 @@ public struct FleetQueuedJobItem: Codable, Equatable, Identifiable, Sendable {
         return raw.unicodeScalars.allSatisfy { scalar in
             CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "-"
         }
+    }
+
+    public var uiCompactExclusiveTagsLabel: String? {
+        let summary = FleetNodeSlotStatus.compactExclusiveTagsSummary(exclusiveTags)
+        return summary.isEmpty ? nil : "🔒\(summary)"
     }
 
     public var humanWaitReasonLabel: String {

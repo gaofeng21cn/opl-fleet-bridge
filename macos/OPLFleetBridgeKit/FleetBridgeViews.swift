@@ -36,9 +36,100 @@ private extension FleetBridgeTab {
 
 public typealias FleetBridgeStripLabel = OPLFleetBridgeKit.FleetBridgeStripLabel
 
-/// Bound the ideal size before MenuBarKit fixes the surface vertically.
-/// The header and footer keep their intrinsic heights, including update banners.
+/// Left-aligned wrapping flow layout for metadata pills so dense badge rows wrap cleanly
+/// instead of forcing parent HStacks/ScrollViews wider than the 408pt popover.
+private struct BridgePillFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 4
+    var verticalSpacing: CGFloat = 4
+
+    private struct RowElement {
+        let index: Int
+        let size: CGSize
+    }
+
+    private struct Row {
+        var elements: [RowElement] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func computeRows(maxWidth: CGFloat?, subviews: Subviews) -> [Row] {
+        guard !subviews.isEmpty else { return [] }
+        let limit: CGFloat? = {
+            guard let maxWidth, maxWidth.isFinite, maxWidth > 0 else { return nil }
+            return maxWidth
+        }()
+
+        var rows: [Row] = []
+        var current = Row()
+
+        for index in subviews.indices {
+            let subview = subviews[index]
+            let natural = subview.sizeThatFits(.unspecified)
+            let fitted: CGSize
+            if let limit {
+                if !current.elements.isEmpty && (current.width + horizontalSpacing + natural.width > limit + 0.5) {
+                    rows.append(current)
+                    current = Row()
+                }
+                if natural.width > limit {
+                    let clamped = subview.sizeThatFits(ProposedViewSize(width: limit, height: nil))
+                    fitted = CGSize(width: min(limit, clamped.width), height: clamped.height)
+                } else {
+                    fitted = natural
+                }
+            } else {
+                fitted = natural
+            }
+
+            let gap = current.elements.isEmpty ? 0 : horizontalSpacing
+            current.elements.append(RowElement(index: index, size: fitted))
+            current.width += gap + fitted.width
+            current.height = max(current.height, fitted.height)
+        }
+
+        if !current.elements.isEmpty {
+            rows.append(current)
+        }
+        return rows
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rows = computeRows(maxWidth: proposal.width, subviews: subviews)
+        guard !rows.isEmpty else { return .zero }
+        let maxRowWidth = rows.map(\.width).max() ?? 0
+        let totalHeight = rows.reduce(CGFloat(0)) { $0 + $1.height }
+            + CGFloat(max(0, rows.count - 1)) * verticalSpacing
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            return CGSize(width: min(proposedWidth, maxRowWidth), height: totalHeight)
+        }
+        return CGSize(width: maxRowWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = computeRows(maxWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        for row in rows {
+            var x = bounds.minX
+            for element in row.elements {
+                let yOffset = floor((row.height - element.size.height) * 0.5)
+                subviews[element.index].place(
+                    at: CGPoint(x: x, y: y + yOffset),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(element.size)
+                )
+                x += element.size.width + horizontalSpacing
+            }
+            y += row.height + verticalSpacing
+        }
+    }
+}
+
+/// Bound both horizontal and vertical dimensions before MenuBarKit wraps the surface.
+/// Clamping header, scroll document, and footer to `surfaceWidth` prevents any wide child
+/// inside ScrollView from stretching the outer VStack and clipping both edges symmetrically.
 struct BridgePopoverLayout<Header: View, Content: View, Footer: View>: View {
+    static var surfaceWidth: CGFloat { 408 }
     let accentTint: Color
     let heightLimit: CGFloat
     @ViewBuilder let header: Header
@@ -47,24 +138,34 @@ struct BridgePopoverLayout<Header: View, Content: View, Footer: View>: View {
     @State private var contentHeight: CGFloat?
 
     var body: some View {
+        let width = Self.surfaceWidth
         let maximumHeight: CGFloat = 680
         let preferredHeight = min(contentHeight ?? maximumHeight, maximumHeight)
         VStack(alignment: .leading, spacing: 0) {
-            header.fixedSize(horizontal: false, vertical: true)
+            header
+                .frame(width: width, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
             ScrollView(.vertical, showsIndicators: false) {
-                content.background {
-                    GeometryReader { proxy in
-                        Color.clear.preference(key: BridgeTabHeightKey.self, value: proxy.size.height)
+                content
+                    .frame(width: width, alignment: .leading)
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: BridgeTabHeightKey.self, value: proxy.size.height)
+                        }
                     }
-                }
             }
+            .frame(width: width)
             .onPreferenceChange(BridgeTabHeightKey.self) { contentHeight = $0 }
             .frame(minHeight: 0, idealHeight: preferredHeight, maxHeight: preferredHeight)
             .layoutPriority(-1)
-            footer.fixedSize(horizontal: false, vertical: true)
+            footer
+                .frame(width: width, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .frame(width: width)
         .frame(maxHeight: heightLimit)
-        .oplMenuBarSurface(width: 408, accentTint: accentTint)
+        .clipped()
+        .oplMenuBarSurface(width: width, accentTint: accentTint)
     }
 }
 
@@ -710,45 +811,46 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
 
                 headerHUDPills
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer(minLength: 6)
-
-            if onPluginsChanged != nil {
-                Button(action: togglePluginCenter) {
-                    Image(systemName: "puzzlepiece.extension")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(showsPlugins ? Color.accentColor : Color.secondary)
-                        .frame(width: 27, height: 27)
-                        .background(
-                            showsPlugins ? Color.accentColor.opacity(0.12)
-                                : (isDark ? Color.white.opacity(0.07) : Color.white),
-                            in: Circle()
-                        )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("插件管理中心")
-                .help("插件管理中心")
-            }
-
-            Button(action: onRefresh) {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 27, height: 27)
-                    .background(
-                        isDark ? Color.white.opacity(0.07) : Color.white,
-                        in: Circle()
-                    )
-                    .overlay {
-                        Circle()
-                            .strokeBorder(
-                                isDark ? Color.white.opacity(0.09) : Color(red: 0.84, green: 0.87, blue: 0.92),
-                                lineWidth: 0.65
+            HStack(spacing: 6) {
+                if onPluginsChanged != nil {
+                    Button(action: togglePluginCenter) {
+                        Image(systemName: "puzzlepiece.extension")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(showsPlugins ? Color.accentColor : Color.secondary)
+                            .frame(width: 27, height: 27)
+                            .background(
+                                showsPlugins ? Color.accentColor.opacity(0.12)
+                                    : (isDark ? Color.white.opacity(0.07) : Color.white),
+                                in: Circle()
                             )
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("插件管理中心")
+                    .help("插件管理中心")
+                }
+
+                Button(action: onRefresh) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 27, height: 27)
+                        .background(
+                            isDark ? Color.white.opacity(0.07) : Color.white,
+                            in: Circle()
+                        )
+                        .overlay {
+                            Circle()
+                                .strokeBorder(
+                                    isDark ? Color.white.opacity(0.09) : Color(red: 0.84, green: 0.87, blue: 0.92),
+                                    lineWidth: 0.65
+                                )
+                        }
+                }
+                .buttonStyle(.plain)
+                .help("立即刷新全部状态")
             }
-            .buttonStyle(.plain)
-            .help("立即刷新全部状态")
         }
         .padding(.horizontal, 14)
         .padding(.top, 13)
@@ -758,7 +860,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
     @ViewBuilder
     private var headerHUDPills: some View {
         let isDark = colorScheme == .dark
-        HStack(spacing: 5) {
+        BridgePillFlowLayout(horizontalSpacing: 5, verticalSpacing: 4) {
             if let agent = state.agentPayload {
                 let active = agent.tokensPerSecond > 0.05
                 let pulseTint: Color = isDark ? .cyan : .blue
@@ -796,7 +898,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                 if host.totalActiveTasks > 0 {
                     hudPill(
                         icon: "play.fill",
-                        text: queuedTasks > 0 ? "\(host.totalActiveTasks) 运行 · \(queuedTasks) 排队" : "\(host.totalActiveTasks) 运行中",
+                        text: queuedTasks > 0 ? "\(host.totalActiveTasks) 运行 · \(queuedTasks) 排" : "\(host.totalActiveTasks) 运行中",
                         tint: .orange,
                         action: {
                             if state.availableTabs.contains(.fleet) {
@@ -884,6 +986,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                 Text(title)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.primary)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 8.5)
             .padding(.vertical, 4.5)
@@ -4002,34 +4105,42 @@ public struct FleetDispatchTabView: View {
                     }
                 }
 
-                HStack(spacing: 4) {
+                BridgePillFlowLayout(horizontalSpacing: 4, verticalSpacing: 4) {
                     if let slotStatus, slotStatus.shouldDisplayBadge, node.liveState.isOnline || slotStatus.isBusy {
                         let slotTint: Color = slotStatus.isFull
                             ? .orange
                             : (slotStatus.usedSlots > 0 ? .indigo : .teal)
                         let ownerTip = (node.activeLeaseOwner?.isEmpty == false) ? "（占用任务：\(node.activeLeaseOwner!)）" : ""
+                        let heldTip = slotStatus.heldExclusiveTags.isEmpty
+                            ? ""
+                            : " · 已占互斥锁：\(slotStatus.heldExclusiveTags.joined(separator: ", "))"
                         let tagTip = slotStatus.configuredExclusiveTags.isEmpty
                             ? ""
-                            : " · 互斥标签：\(slotStatus.configuredExclusiveTags.joined(separator: ", "))"
-                        Text(slotStatus.compactBadgeLabel)
+                            : " · 配置互斥标签：\(slotStatus.configuredExclusiveTags.joined(separator: ", "))"
+                        Text(slotStatus.uiCompactBadgeLabel)
                             .font(.system(size: 9, weight: .semibold).monospacedDigit())
                             .foregroundStyle(slotTint)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                             .padding(.horizontal, 5.5)
                             .frame(height: 17)
                             .background(slotTint.opacity(isDark ? 0.18 : 0.10), in: Capsule())
-                            .fixedSize()
-                            .help("并发槽位：已用 \(slotStatus.usedSlots) / 共 \(max(1, slotStatus.maxSlots))\(ownerTip)\(tagTip)")
+                            .help("并发槽位：已用 \(slotStatus.usedSlots) / 共 \(max(1, slotStatus.maxSlots))\(ownerTip)\(heldTip)\(tagTip)")
                     } else if let owner = node.activeLeaseOwner, !owner.isEmpty {
                         Text("占用 · \(owner)")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(.indigo)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                             .padding(.horizontal, 6)
                             .frame(height: 17)
                             .background(Color.indigo.opacity(isDark ? 0.18 : 0.10), in: Capsule())
+                            .help("占用任务：\(owner)")
                     } else if node.liveState == .drift {
                         Text("基线待同步")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(.orange)
+                            .lineLimit(1)
                             .padding(.horizontal, 6)
                             .frame(height: 17)
                             .background(Color.orange.opacity(isDark ? 0.18 : 0.11), in: Capsule())
@@ -4275,13 +4386,13 @@ public struct FleetDispatchTabView: View {
         Text(text)
             .font(.system(size: 9.5, weight: .semibold, design: .rounded).monospacedDigit())
             .foregroundStyle(.secondary)
+            .lineLimit(1)
             .padding(.horizontal, 5.5)
             .frame(height: 17)
             .background(
                 isDark ? Color.white.opacity(0.075) : Color.black.opacity(0.045),
                 in: Capsule()
             )
-            .fixedSize()
             .help(tooltip)
             .accessibilityLabel(tooltip)
     }
@@ -4300,20 +4411,20 @@ public struct FleetDispatchTabView: View {
                 }
                 Text(stack.label)
                     .font(.system(size: 9.5, weight: .semibold))
+                    .lineLimit(1)
             }
             .foregroundStyle(stack == .windowsWSL || stack == .windows ? (isDark ? Color.cyan : Color.blue) : .secondary)
             .padding(.horizontal, 6)
             .frame(height: 17)
             .background(neutral, in: Capsule())
-            .fixedSize()
         } else {
             Text("未知平台")
                 .font(.system(size: 9.5, weight: .medium))
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
                 .padding(.horizontal, 6)
                 .frame(height: 17)
                 .background(neutral, in: Capsule())
-                .fixedSize()
         }
     }
 
@@ -4325,7 +4436,7 @@ public struct FleetDispatchTabView: View {
         let symbol = badge.ecosystem == .cuda ? "bolt.fill" : "sparkles"
         return HStack(spacing: 3) {
             Image(systemName: symbol).font(.system(size: 8, weight: .bold))
-            Text(title).font(.system(size: 9.5, weight: .bold))
+            Text(title).font(.system(size: 9.5, weight: .bold)).lineLimit(1)
             HStack(alignment: .bottom, spacing: 1.5) {
                 ForEach(0..<3) { index in
                     Capsule()
@@ -4340,7 +4451,6 @@ public struct FleetDispatchTabView: View {
         .padding(.horizontal, 6)
         .frame(height: 17)
         .background(tint.opacity(isDark ? 0.16 : 0.09), in: Capsule())
-        .fixedSize()
         .accessibilityLabel("\(title) 算力等级 \(badge.bars)/3")
     }
 
@@ -4351,12 +4461,12 @@ public struct FleetDispatchTabView: View {
                 .font(.system(size: 8, weight: .bold))
             Text(text)
                 .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
+                .lineLimit(1)
         }
         .foregroundStyle(gpuColor)
         .padding(.horizontal, 5.5)
         .frame(height: 17)
         .background(gpuColor.opacity(isDark ? 0.16 : 0.095), in: Capsule())
-        .fixedSize()
         .help(tooltip)
         .accessibilityLabel(tooltip)
     }
@@ -4653,20 +4763,25 @@ public struct FleetDispatchTabView: View {
         let pos = item.position ?? fallbackPosition
         let targetText = item.targetDisplayLabel(using: nodes)
         let slotText = item.exclusiveNode ? "独占整机" : "\(item.slots) 槽"
-        let tagText = item.exclusiveTags.isEmpty ? nil : "🔒\(item.exclusiveTags.joined(separator: ","))"
+        let tagText = item.uiCompactExclusiveTagsLabel
 
         return VStack(alignment: .leading, spacing: 3.5) {
             HStack(spacing: 4.5) {
                 Text("#\(pos)")
                     .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
                     .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Text(targetText)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 Text(slotText)
                     .font(.system(size: 9, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 4.5)
                     .padding(.vertical, 1)
                     .background(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05), in: Capsule())
@@ -4674,14 +4789,18 @@ public struct FleetDispatchTabView: View {
                     Text(tagText)
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.orange)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .padding(.horizontal, 4.5)
                         .padding(.vertical, 1)
                         .background(Color.orange.opacity(isDark ? 0.16 : 0.10), in: Capsule())
+                        .help("互斥标签：\(item.exclusiveTags.joined(separator: ", "))")
                 }
                 Text(item.humanWaitReasonLabel)
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(.orange)
                     .lineLimit(1)
+                    .truncationMode(.tail)
 
                 Spacer(minLength: 4)
 
@@ -4697,11 +4816,13 @@ public struct FleetDispatchTabView: View {
                     Text("取消")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 1.5)
                         .background(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
                 .help("从等待队列中取消此任务（\(item.queueId)）")
             }
 
@@ -4758,16 +4879,19 @@ public struct FleetDispatchTabView: View {
                             .font(.system(size: 9, weight: .semibold))
                         Text(item.carrierBadgeTitle)
                             .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
                     }
                     .foregroundStyle(cTint)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(cTint.opacity(isDark ? 0.17 : 0.11), in: Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
 
                     if let chLabel = item.humanRouteChannelLabel {
                         Text(chLabel)
                             .font(.system(size: 9.5, weight: .medium))
                             .foregroundStyle(item.isLocalAgentRunnerJob ? Color.indigo : .secondary)
+                            .lineLimit(1)
                             .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
                             .background(
@@ -4775,6 +4899,7 @@ public struct FleetDispatchTabView: View {
                                     .opacity(isDark ? 0.15 : 0.08),
                                 in: Capsule()
                             )
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
                     Image(systemName: "arrow.right")
@@ -4790,34 +4915,44 @@ public struct FleetDispatchTabView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(-1)
                     } else {
                         Text(targetName)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(-1)
                     }
 
                     if item.woken {
                         Text("⚡唤醒")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(.orange)
+                            .lineLimit(1)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(Color.orange.opacity(0.14), in: Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
                     if item.promotedJobId != nil {
                         Text("转后台")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(.teal)
+                            .lineLimit(1)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(Color.teal.opacity(0.14), in: Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
                     Spacer(minLength: 4)
 
                     dispatchStatusView(item, isExpanded: isDiagnosticExpanded, canExpand: canExpandDiagnostic)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 HStack(spacing: 6) {
