@@ -242,6 +242,93 @@ final class ServicePluginTests: XCTestCase {
         usleep(80_000)
         XCTAssertNotEqual(kill(grandPid, 0), 0, "Grandchild process must be reaped by terminateProcessTree")
     }
+
+    func testProcessReaperMatchesSymlinkedOrphanAndExcludesOwnedAndUnrelatedArguments() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opl-reaper-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let binDir = tmpDir.appendingPathComponent(".local/bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        let symlinkSleep = binDir.appendingPathComponent("opl-test-sleep")
+        try FileManager.default.createSymbolicLink(atPath: symlinkSleep.path, withDestinationPath: "/bin/sleep")
+
+        let spec = ServicePluginProcessSpec(
+            name: "mcp-tunnel",
+            executable: "~/.local/bin/opl-test-sleep",
+            arguments: ["29"]
+        )
+
+        // 1. Spawn a detached orphan (`ppid == 1`) matching `(symlinkSleep, ["29"])`.
+        let orphanPidFile = tmpDir.appendingPathComponent("orphan.pid")
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+        launcher.arguments = [
+            "-c",
+            "\"\(symlinkSleep.path)\" 29 >/dev/null 2>&1 & echo $! > \"\(orphanPidFile.path)\"",
+        ]
+        try launcher.run()
+        launcher.waitUntilExit()
+
+        let orphanPidText = try String(contentsOf: orphanPidFile, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let orphanPid = try XCTUnwrap(pid_t(orphanPidText))
+        defer { _ = kill(orphanPid, SIGKILL) }
+
+        let reparentDeadline = Date().addingTimeInterval(2.0)
+        while Date() < reparentDeadline {
+            if EmbeddedLifecycle.listUserProcesses().first(where: { $0.pid == orphanPid })?.ppid == 1 {
+                break
+            }
+            usleep(20_000)
+        }
+
+        // 2. Spawn an owned process with identical executable + arguments, and an unrelated process with different args.
+        let owned = Process()
+        owned.executableURL = symlinkSleep
+        owned.arguments = ["29"]
+        try owned.run()
+        defer { if owned.isRunning { owned.terminate() } }
+
+        let differentArgs = Process()
+        differentArgs.executableURL = symlinkSleep
+        differentArgs.arguments = ["28"]
+        try differentArgs.run()
+        defer { if differentArgs.isRunning { differentArgs.terminate() } }
+
+        // Startup orphan sweep (`requireOrphanedParent: true`) must catch only the reparented orphan (`ppid == 1`).
+        let startupOrphans = ServicePluginProcessReaper.matchingResidualPIDs(
+            for: [spec],
+            home: tmpDir.path,
+            ownedRootPIDs: [owned.processIdentifier],
+            requireOrphanedParent: true
+        )
+        XCTAssertEqual(startupOrphans, [orphanPid])
+
+        // Explicit restart sweep (`requireOrphanedParent: false`) must catch any unowned matching process
+        // while strictly excluding `owned` and `differentArgs`.
+        let restartResiduals = ServicePluginProcessReaper.matchingResidualPIDs(
+            for: [spec],
+            home: tmpDir.path,
+            ownedRootPIDs: [owned.processIdentifier],
+            requireOrphanedParent: false
+        )
+        XCTAssertEqual(restartResiduals, [orphanPid])
+        XCTAssertFalse(restartResiduals.contains(owned.processIdentifier))
+        XCTAssertFalse(restartResiduals.contains(differentArgs.processIdentifier))
+
+        EmbeddedLifecycle.terminateProcessTree(rootPid: orphanPid, graceSeconds: 0.2)
+        let afterReap = ServicePluginProcessReaper.matchingResidualPIDs(
+            for: [spec],
+            home: tmpDir.path,
+            ownedRootPIDs: [owned.processIdentifier],
+            requireOrphanedParent: false
+        )
+        XCTAssertTrue(afterReap.isEmpty)
+        XCTAssertTrue(owned.isRunning)
+        XCTAssertTrue(differentArgs.isRunning)
+    }
 }
 
 private extension JSONDecoder {

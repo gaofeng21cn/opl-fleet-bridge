@@ -32,6 +32,9 @@ final class ServicePluginManager: ObservableObject {
     private var managedProcesses: [String: [String: Process]] = [:]
     private var retryAfter: [String: Date] = [:]
     private var processErrors: [String: String] = [:]
+    private var transitionEpochs: [String: UInt64] = [:]
+    private var stoppingPluginIDs: Set<String> = []
+    private var didSweepInitialOrphans = false
     private var lastProbeAt: Date = .distantPast
     private var probeInFlight = false
     private var isQuitting = false
@@ -41,17 +44,25 @@ final class ServicePluginManager: ObservableObject {
         manifests = store.loadManifests()
         overrides = store.readEnabledOverrides()
 
+        if !didSweepInitialOrphans && !manifests.isEmpty {
+            didSweepInitialOrphans = true
+            sweepStartupOrphans(for: manifests)
+        }
+
         let activeIDs = Set(manifests.map(\.id))
         for staleID in managedProcesses.keys where !activeIDs.contains(staleID) {
-            stopManagedProcesses(pluginID: staleID)
+            _ = stopManagedProcessesAsync(pluginID: staleID, specs: [])
         }
 
         for manifest in manifests where manifest.driver == .process {
+            if stoppingPluginIDs.contains(manifest.id) {
+                continue
+            }
             let enabled = store.isEnabled(manifest, overrides: overrides)
             if enabled && !isQuitting {
                 ensureProcessesRunning(manifest)
-            } else {
-                stopManagedProcesses(pluginID: manifest.id)
+            } else if managedProcesses[manifest.id] != nil {
+                _ = stopManagedProcessesAsync(pluginID: manifest.id, specs: manifest.processes)
             }
         }
 
@@ -110,20 +121,42 @@ final class ServicePluginManager: ObservableObject {
             return
         }
         if manifest.driver == .process {
-            for key in retryAfter.keys where key.hasPrefix("\(id):") {
-                retryAfter.removeValue(forKey: key)
-            }
+            clearRetryBackoff(for: id)
+            processErrors[id] = nil
             if enabled {
-                ensureProcessesRunning(manifest)
-            } else {
-                stopManagedProcesses(pluginID: id)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.refreshNow(onUpdated: onUpdated)
+                let epoch = advanceEpoch(for: id)
+                if stoppingPluginIDs.contains(id) {
+                    actionQueue.async { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.transitionEpochs[id] == epoch, !self.isQuitting else { return }
+                            self.stoppingPluginIDs.remove(id)
+                            if self.store.isEnabled(manifest, overrides: self.overrides) {
+                                self.ensureProcessesRunning(manifest)
+                            }
+                            self.refreshNow(onUpdated: onUpdated)
+                        }
+                    }
+                    return
                 }
+                ensureProcessesRunning(manifest)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.refreshNow(onUpdated: onUpdated)
+                    }
+                }
+                refreshNow(onUpdated: onUpdated)
+            } else {
+                let epoch = stopManagedProcessesAsync(
+                    pluginID: id,
+                    specs: manifest.processes,
+                    includeResiduals: true
+                ) { [weak self] finishedEpoch in
+                    guard let self, self.transitionEpochs[id] == finishedEpoch else { return }
+                    self.refreshNow(onUpdated: onUpdated)
+                }
+                _ = epoch
+                refreshNow(onUpdated: onUpdated)
             }
-            refreshNow(onUpdated: onUpdated)
             return
         }
 
@@ -148,18 +181,24 @@ final class ServicePluginManager: ObservableObject {
     func restart(id: String, onUpdated: @escaping @MainActor () -> Void) {
         guard let manifest = manifests.first(where: { $0.id == id }) else { return }
         if manifest.driver == .process {
-            stopManagedProcesses(pluginID: id)
-            for key in retryAfter.keys where key.hasPrefix("\(id):") {
-                retryAfter.removeValue(forKey: key)
-            }
+            clearRetryBackoff(for: id)
             processErrors[id] = nil
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if self.store.isEnabled(manifest, overrides: self.overrides) {
-                        self.ensureProcessesRunning(manifest)
+            _ = stopManagedProcessesAsync(
+                pluginID: id,
+                specs: manifest.processes,
+                includeResiduals: true
+            ) { [weak self] finishedEpoch in
+                guard let self, self.transitionEpochs[id] == finishedEpoch, !self.isQuitting else { return }
+                if let latest = self.manifests.first(where: { $0.id == id }),
+                   self.store.isEnabled(latest, overrides: self.overrides) {
+                    self.ensureProcessesRunning(latest)
+                }
+                self.refreshNow(onUpdated: onUpdated)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.transitionEpochs[id] == finishedEpoch, !self.isQuitting else { return }
+                        self.runProbe(onUpdated: onUpdated)
                     }
-                    self.refreshNow(onUpdated: onUpdated)
                 }
             }
             return
@@ -231,6 +270,7 @@ final class ServicePluginManager: ObservableObject {
             .map(\.processIdentifier)
             .filter { $0 > 1 }
         managedProcesses.removeAll()
+        stoppingPluginIDs.removeAll()
         for pid in allPids {
             EmbeddedLifecycle.terminateProcessTree(rootPid: pid, graceSeconds: 2.0)
         }
@@ -238,7 +278,68 @@ final class ServicePluginManager: ObservableObject {
 
     // MARK: - Managed Process Supervision
 
+    private func advanceEpoch(for pluginID: String) -> UInt64 {
+        let next = (transitionEpochs[pluginID] ?? 0) + 1
+        transitionEpochs[pluginID] = next
+        return next
+    }
+
+    private func clearRetryBackoff(for pluginID: String) {
+        for key in retryAfter.keys where key.hasPrefix("\(pluginID):") {
+            retryAfter.removeValue(forKey: key)
+        }
+    }
+
+    private func allOwnedManagedRootPIDs() -> Set<pid_t> {
+        Set(
+            managedProcesses.values
+                .flatMap(\.values)
+                .filter(\.isRunning)
+                .map(\.processIdentifier)
+                .filter { $0 > 1 }
+        )
+    }
+
+    /// Reaps `PPID == 1` orphaned processes left behind by a previous crashed or `SIGKILL`ed
+    /// `OPL Fleet Bridge` instance before spawning fresh managed children (`SM-R1`, `SM-R3`, `SE-R2`).
+    private func sweepStartupOrphans(for loadedManifests: [ServicePluginManifest]) {
+        let owned = allOwnedManagedRootPIDs()
+        let home = NSHomeDirectory()
+        for manifest in loadedManifests where manifest.driver == .process && !manifest.processes.isEmpty {
+            let orphans = ServicePluginProcessReaper.matchingResidualPIDs(
+                for: manifest.processes,
+                home: home,
+                ownedRootPIDs: owned,
+                requireOrphanedParent: true
+            )
+            guard !orphans.isEmpty else { continue }
+            let pluginID = manifest.id
+            let epoch = advanceEpoch(for: pluginID)
+            stoppingPluginIDs.insert(pluginID)
+            for pid in orphans {
+                _ = kill(pid, SIGTERM)
+            }
+            actionQueue.async { [weak self] in
+                for pid in orphans {
+                    EmbeddedLifecycle.terminateProcessTree(rootPid: pid, graceSeconds: 2.0)
+                }
+                Task { @MainActor [weak self] in
+                    guard let self, self.transitionEpochs[pluginID] == epoch else { return }
+                    self.stoppingPluginIDs.remove(pluginID)
+                    guard !self.isQuitting,
+                          let current = self.manifests.first(where: { $0.id == pluginID }),
+                          self.store.isEnabled(current, overrides: self.overrides) else {
+                        return
+                    }
+                    self.ensureProcessesRunning(current)
+                    self.runProbe {}
+                }
+            }
+        }
+    }
+
     private func ensureProcessesRunning(_ manifest: ServicePluginManifest) {
+        guard !stoppingPluginIDs.contains(manifest.id) else { return }
         var current = managedProcesses[manifest.id] ?? [:]
         let now = Date()
         for spec in manifest.processes {
@@ -282,7 +383,9 @@ final class ServicePluginManager: ObservableObject {
                     guard let self else { return }
                     guard self.managedProcesses[pluginID]?[procName] === terminated else { return }
                     self.managedProcesses[pluginID]?.removeValue(forKey: procName)
-                    if !self.isQuitting && self.store.isEnabled(manifest, overrides: self.overrides) {
+                    if !self.isQuitting,
+                       !self.stoppingPluginIDs.contains(pluginID),
+                       self.store.isEnabled(manifest, overrides: self.overrides) {
                         self.retryAfter["\(pluginID):\(procName)"] = Date().addingTimeInterval(delay)
                         self.processErrors[pluginID] = "\(procName) 已退出（\(code)），正在重启"
                     }
@@ -305,18 +408,56 @@ final class ServicePluginManager: ObservableObject {
         managedProcesses[manifest.id] = current
     }
 
-    private func stopManagedProcesses(pluginID: String) {
-        guard let map = managedProcesses.removeValue(forKey: pluginID) else { return }
-        let pids = map.values.filter(\.isRunning).map(\.processIdentifier).filter { $0 > 1 }
-        for pid in pids {
+    /// Stops all owned processes (and, when `includeResiduals` is `true`, any residual/orphaned
+    /// processes matching `specs`) off `@MainActor`, gating `stoppingPluginIDs` until target trees
+    /// are confirmed terminated (`SM-R1`, `SM-R3`, `SE-R2`).
+    @discardableResult
+    private func stopManagedProcessesAsync(
+        pluginID: String,
+        specs: [ServicePluginProcessSpec],
+        includeResiduals: Bool = false,
+        onCompleted: (@MainActor (UInt64) -> Void)? = nil
+    ) -> UInt64 {
+        let epoch = advanceEpoch(for: pluginID)
+        let ownedMap = managedProcesses.removeValue(forKey: pluginID) ?? [:]
+        let ownedPids = ownedMap.values.filter(\.isRunning).map(\.processIdentifier).filter { $0 > 1 }
+        let otherOwnedRoots = allOwnedManagedRootPIDs()
+        let residualPids: [pid_t]
+        if includeResiduals && !specs.isEmpty {
+            residualPids = ServicePluginProcessReaper.matchingResidualPIDs(
+                for: specs,
+                ownedRootPIDs: otherOwnedRoots.union(ownedPids),
+                requireOrphanedParent: false
+            )
+        } else {
+            residualPids = []
+        }
+        let targetPids = Array(Set(ownedPids + residualPids)).sorted()
+        guard !targetPids.isEmpty else {
+            stoppingPluginIDs.remove(pluginID)
+            if let onCompleted {
+                onCompleted(epoch)
+            }
+            return epoch
+        }
+
+        stoppingPluginIDs.insert(pluginID)
+        for pid in targetPids {
             _ = kill(pid, SIGTERM)
         }
-        guard !pids.isEmpty else { return }
-        actionQueue.async {
-            for pid in pids {
+        actionQueue.async { [weak self] in
+            for pid in targetPids {
                 EmbeddedLifecycle.terminateProcessTree(rootPid: pid, graceSeconds: 2.0)
             }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.transitionEpochs[pluginID] == epoch {
+                    self.stoppingPluginIDs.remove(pluginID)
+                }
+                onCompleted?(epoch)
+            }
         }
+        return epoch
     }
 
     private func openAppendLog(_ rawPath: String?) -> FileHandle? {

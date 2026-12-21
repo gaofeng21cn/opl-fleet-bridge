@@ -83,29 +83,42 @@ public enum EmbeddedLifecycle {
         }
     }
 
-    /// Collects all live descendant PIDs rooted at `rootPid` (excluding `rootPid` itself).
+    /// Lists live processes owned by `uid` in-kernel via `proc_listallpids` + `proc_pidinfo`
+    /// without spawning `/bin/ps` (`SE-R2`).
+    public static func listUserProcesses(uid: uid_t = getuid()) -> [(pid: pid_t, ppid: pid_t)] {
+        let estimated = proc_listallpids(nil, 0)
+        guard estimated > 0 else { return [] }
+        let capacity = Int(estimated) + 64
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let bytes = pids.withUnsafeMutableBufferPointer { buf -> Int32 in
+            guard let base = buf.baseAddress else { return 0 }
+            return proc_listallpids(base, Int32(capacity * MemoryLayout<pid_t>.stride))
+        }
+        guard bytes > 0 else { return [] }
+        let count = min(capacity, Int(bytes) / MemoryLayout<pid_t>.stride)
+        let infoSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        var out: [(pid: pid_t, ppid: pid_t)] = []
+        out.reserveCapacity(count)
+        for i in 0..<count {
+            let pid = pids[i]
+            guard pid > 1 else { continue }
+            var info = proc_bsdinfo()
+            let got = withUnsafeMutablePointer(to: &info) { ptr in
+                proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, ptr, infoSize)
+            }
+            guard got == infoSize, info.pbi_uid == uid else { continue }
+            out.append((pid: pid, ppid: pid_t(info.pbi_ppid)))
+        }
+        return out
+    }
+
+    /// Collects all live descendant PIDs rooted at `rootPid` (excluding `rootPid` itself)
+    /// using in-kernel `proc_pidinfo` (`SE-R2`, zero `/bin/ps` subprocesses).
     public static func descendantPIDs(of rootPid: pid_t) -> [pid_t] {
         guard rootPid > 1 else { return [] }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
-        proc.arguments = ["-axo", "pid=,ppid="]
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        guard (try? proc.run()) != nil else { return [] }
-        try? pipe.fileHandleForWriting.close()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard let text = String(data: data, encoding: .utf8) else { return [] }
-
         var childrenByParent: [pid_t: [pid_t]] = [:]
-        for line in text.split(whereSeparator: \.isNewline) {
-            let parts = line.split(whereSeparator: \.isWhitespace)
-            guard parts.count == 2,
-                  let pid = pid_t(parts[0]),
-                  let ppid = pid_t(parts[1]),
-                  pid != proc.processIdentifier else { continue }
-            childrenByParent[ppid, default: []].append(pid)
+        for entry in listUserProcesses() {
+            childrenByParent[entry.ppid, default: []].append(entry.pid)
         }
 
         var result: [pid_t] = []

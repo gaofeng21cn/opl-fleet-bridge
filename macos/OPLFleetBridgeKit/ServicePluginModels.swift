@@ -543,4 +543,92 @@ public struct ServicePluginConfigStore: Sendable {
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
     }
 }
+
+public enum ServicePluginProcessReaper {
+    private struct CompiledSpec {
+        let expandedExecutable: String
+        let resolvedExecutable: String
+        let expandedArguments: [String]
+    }
+
+    private static func canonicalPath(_ rawPath: String) -> String {
+        URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
+    /// Identifies live user processes matching any `ServicePluginProcessSpec` `(executable, arguments)`
+    /// that are NOT owned by the current Bridge (`ownedRootPIDs` or their descendants).
+    /// When `requireOrphanedParent` is `true`, only processes reparented to `launchd` (`ppid == 1`)
+    /// are returned (safe startup sweep after Bridge crash / `SIGKILL`); when `false` (explicit user
+    /// restart or disable), any unowned process matching the exact command signature is returned.
+    public static func matchingResidualPIDs(
+        for specs: [ServicePluginProcessSpec],
+        home: String = NSHomeDirectory(),
+        ownedRootPIDs: Set<pid_t> = [],
+        requireOrphanedParent: Bool
+    ) -> [pid_t] {
+        guard !specs.isEmpty else { return [] }
+        let compiled: [CompiledSpec] = specs.compactMap { spec in
+            let exe = ServicePluginConfigStore.expandTilde(spec.executable, home: home)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !exe.isEmpty else { return nil }
+            let resolved = canonicalPath(exe)
+            let args = spec.arguments.map { ServicePluginConfigStore.expandTilde($0, home: home) }
+            return CompiledSpec(expandedExecutable: exe, resolvedExecutable: resolved, expandedArguments: args)
+        }
+        guard !compiled.isEmpty else { return [] }
+
+        let allProcs = EmbeddedLifecycle.listUserProcesses()
+        guard !allProcs.isEmpty else { return [] }
+
+        var childrenByParent: [pid_t: [pid_t]] = [:]
+        for entry in allProcs {
+            childrenByParent[entry.ppid, default: []].append(entry.pid)
+        }
+
+        var excluded = ownedRootPIDs
+        excluded.insert(getpid())
+        var queue = Array(ownedRootPIDs)
+        while !queue.isEmpty {
+            let next = queue.removeFirst()
+            for child in childrenByParent[next] ?? [] where excluded.insert(child).inserted {
+                queue.append(child)
+            }
+        }
+
+        var matched: [pid_t] = []
+        for entry in allProcs {
+            let pid = entry.pid
+            guard pid > 1, !excluded.contains(pid) else { continue }
+            if requireOrphanedParent && entry.ppid != 1 {
+                continue
+            }
+            let argv = FleetBridgeRuntime.arguments(pid: pid)
+            guard !argv.isEmpty else { continue }
+            let candidateArgs = Array(argv.dropFirst())
+            let argv0 = argv[0]
+            let execPath = FleetBridgeRuntime.executablePath(pid: pid)
+
+            let isMatch = compiled.contains { spec in
+                guard candidateArgs == spec.expandedArguments else { return false }
+                if argv0 == spec.expandedExecutable || argv0 == spec.resolvedExecutable {
+                    return true
+                }
+                if let execPath, (execPath == spec.expandedExecutable || execPath == spec.resolvedExecutable) {
+                    return true
+                }
+                if argv0.hasPrefix("/") && canonicalPath(argv0) == spec.resolvedExecutable {
+                    return true
+                }
+                if let execPath, canonicalPath(execPath) == spec.resolvedExecutable {
+                    return true
+                }
+                return false
+            }
+            if isMatch {
+                matched.append(pid)
+            }
+        }
+        return matched.sorted()
+    }
+}
 #endif
