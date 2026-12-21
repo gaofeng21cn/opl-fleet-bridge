@@ -65,8 +65,8 @@ switch_launch_agent() (
 
 quit_bridge_and_wait() {
     local pids=() pid elapsed=0
-    if [[ -x "$target/Contents/MacOS/OPLFleetBridge" ]]; then
-        "$target/Contents/MacOS/OPLFleetBridge" --mark-updating 90 >/dev/null 2>&1 || true
+    if [[ -x "$source_app/Contents/MacOS/OPLFleetBridge" ]]; then
+        ( "$source_app/Contents/MacOS/OPLFleetBridge" --mark-updating 90 >/dev/null 2>&1 & local mpid=$!; /bin/sleep 1; kill -KILL "$mpid" 2>/dev/null || true ) || true
     fi
     while IFS= read -r pid; do
         [[ -n "$pid" ]] && pids+=("$pid")
