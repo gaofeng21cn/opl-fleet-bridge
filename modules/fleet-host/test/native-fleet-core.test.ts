@@ -342,3 +342,87 @@ test('remote-compute routes remote SSH hosts through native opl-remote-worker an
     fs.rmSync(scratchRoot, { recursive: true, force: true });
   }
 });
+
+test('SM-R4 adversarial lifecycle: concurrent contention/CAS, interrupted crash/lease orphan reap, and post-terminal late events', async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-rw-smr4-'));
+  const jobsRoot = path.join(tmpHome, '.opl-remote-jobs');
+  const snapFile = path.join(tmpHome, 'lease_snapshot.json');
+  fs.mkdirSync(jobsRoot, { recursive: true, mode: 0o700 });
+  const env = { ...process.env, HOME: tmpHome, OPL_FLEET_LEASE_SNAPSHOT: snapFile };
+
+  try {
+    // 1. Concurrent contention / CAS on update_lease: exactly one concurrent writer wins
+    const casJobId = '1797910000001-0123456789abcdef';
+    const casDir = path.join(jobsRoot, casJobId);
+    fs.mkdirSync(casDir, { mode: 0o700 });
+    fs.writeFileSync(path.join(casDir, 'pid'), `${process.pid}\n`, { mode: 0o600 });
+    const initialLease = { lease_id: 'l-1', generation: 1, nonce: 'n-1', owner_task: 't-1' };
+    fs.writeFileSync(path.join(casDir, 'meta.json'), JSON.stringify({ lease: initialLease }), { mode: 0o600 });
+
+    const casOutcomes = await Promise.all(
+      [1, 2, 3, 4].map(
+        (idx) =>
+          new Promise<number>((resolve) => {
+            const p = spawn(
+              remoteWorkerBin,
+              [
+                'update_lease',
+                JSON.stringify({
+                  id: casJobId,
+                  previous_lease: initialLease,
+                  lease: { lease_id: 'l-1', generation: 2, nonce: `n-2-${idx}`, owner_task: 't-1' },
+                }),
+              ],
+              { env, stdio: 'ignore' },
+            );
+            p.on('close', (code) => resolve(code ?? 1));
+          }),
+      ),
+    );
+    assert.equal(casOutcomes.filter((c) => c === 0).length, 1, 'CAS contention must elect a single winner');
+
+    // 2. Interrupted crash/lease resume: crashed supervisor unlocked running is reaped atomically, and keepawake reflects lease snapshot
+    const crashJobId = '1797910000002-fedcba9876543210';
+    const crashDir = path.join(jobsRoot, crashJobId);
+    fs.mkdirSync(crashDir, { mode: 0o700 });
+    fs.writeFileSync(path.join(crashDir, 'pid'), '999991\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(crashDir, 'meta.json'), '{}', { mode: 0o600 });
+    fs.writeFileSync(path.join(crashDir, 'running'), '', { mode: 0o600 });
+
+    const reapRes = spawnSync(remoteWorkerBin, ['reap_orphans', '{}'], { env, encoding: 'utf8' });
+    assert.equal(reapRes.status, 0);
+    const reapPayload = JSON.parse(reapRes.stdout);
+    assert.equal(reapPayload.reaped_count, 1);
+    assert.deepEqual(reapPayload.reaped_jobs, [crashJobId]);
+    assert.equal(fs.readFileSync(path.join(crashDir, 'exit_code'), 'utf8').trim(), '137');
+    assert.equal(fs.readFileSync(path.join(crashDir, 'timeout_reason'), 'utf8').trim(), 'supervisor_crash_reaped');
+
+    fs.writeFileSync(snapFile, JSON.stringify({ leases: [{ state: 'leased' }] }), { mode: 0o600 });
+    const kaRes = spawnSync(
+      remoteWorkerBin,
+      ['keepawake_status', JSON.stringify({ probe_daemons: false, idle_release_seconds: 900 })],
+      { env, encoding: 'utf8' },
+    );
+    assert.equal(kaRes.status, 0);
+    const kaPayload = JSON.parse(kaRes.stdout);
+    assert.equal(kaPayload.active_leases, 1);
+    assert.equal(kaPayload.keepawake_required, true);
+
+    // 3. Post-terminal late event: second reap or late kill on terminal job preserves terminal exit_code & idempotency
+    const secondReap = spawnSync(remoteWorkerBin, ['reap_orphans', '{}'], { env, encoding: 'utf8' });
+    assert.equal(secondReap.status, 0);
+    assert.equal(JSON.parse(secondReap.stdout).reaped_count, 0);
+
+    fs.writeFileSync(path.join(casDir, 'exit_code'), '0\n', { mode: 0o600 });
+    const lateKill = spawnSync(remoteWorkerBin, ['kill', JSON.stringify({ id: casJobId })], {
+      env,
+      encoding: 'utf8',
+    });
+    assert.equal(lateKill.status, 0);
+    const lateKillPayload = JSON.parse(lateKill.stdout);
+    assert.equal(lateKillPayload.status, 'completed');
+    assert.equal(lateKillPayload.exit_code, 0);
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});

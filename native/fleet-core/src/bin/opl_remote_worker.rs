@@ -995,6 +995,7 @@ fn job_worker(dir: &Path, options: &Value, lock_fd: i32) {
         write_terminal_exit(dir, 126, None);
         return;
     };
+    let _ = atomic_text(&dir.join("child_pgid"), &child.id().to_string());
 
     let mut last_activity = Instant::now();
     let mut prev_bytes = 0u64;
@@ -1062,7 +1063,233 @@ fn job_worker(dir: &Path, options: &Value, lock_fd: i32) {
     }
 }
 
+fn reap_crashed_orphan_job(dir: &Path, kill_orphan_pgid: bool) -> bool {
+    if dir.join("exit_code").exists() {
+        return false;
+    }
+    let running_path = dir.join("running");
+    let Ok(lock_file) = OpenOptions::new().read(true).write(true).open(&running_path) else {
+        return false;
+    };
+    let lock_fd = lock_file.as_raw_fd();
+    if unsafe { libc::flock(lock_fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return false;
+    }
+    struct FlockRelease(i32);
+    impl Drop for FlockRelease {
+        fn drop(&mut self) {
+            unsafe {
+                libc::flock(self.0, libc::LOCK_UN);
+            }
+        }
+    }
+    let _guard = FlockRelease(lock_fd);
+
+    if dir.join("exit_code").exists() {
+        return false;
+    }
+
+    if kill_orphan_pgid {
+        if let Some(cpgid) = number_file(&dir.join("child_pgid")) {
+            let my_pgid = unsafe { libc::getpgrp() } as i64;
+            if cpgid > 1 && cpgid != my_pgid {
+                unsafe {
+                    if libc::killpg(cpgid as i32, 0) == 0 {
+                        libc::killpg(cpgid as i32, libc::SIGTERM);
+                        thread::sleep(Duration::from_millis(40));
+                        let _ = libc::killpg(cpgid as i32, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+
+    if OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join("worktree_cleaned"))
+        .is_ok()
+    {
+        if let Ok(raw) = fs::read_to_string(dir.join("meta.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                cleanup_job_worktree(&v);
+            }
+        }
+    }
+
+    write_terminal_exit(dir, 137, Some("supervisor_crash_reaped"));
+    true
+}
+
+fn reap_orphans_in_root(root: &Path, kill_orphan_pgid: bool) -> Vec<String> {
+    let mut reaped = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return reaped;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_valid_job_id(&name) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        if reap_crashed_orphan_job(&entry.path(), kill_orphan_pgid) {
+            reaped.push(name);
+            if reaped.len() >= 256 {
+                break;
+            }
+        }
+    }
+    reaped.sort();
+    reaped
+}
+
+fn count_active_jobs_in_root(root: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(root) else {
+        return 0;
+    };
+    let mut active = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_valid_job_id(&name) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let dir = entry.path();
+        if dir.join("exit_code").exists() {
+            continue;
+        }
+        if let Ok(lock_file) = File::open(dir.join("running")) {
+            let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                active += 1;
+            } else {
+                unsafe {
+                    libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+                }
+            }
+        }
+    }
+    active
+}
+
+fn probe_local_daemon_busy(port: u16, field: &str, timeout_ms: u64) -> u64 {
+    use std::net::{SocketAddr, TcpStream};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let dur = Duration::from_millis(timeout_ms.max(40));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, dur) else {
+        return 0;
+    };
+    let enable: libc::c_int = 1;
+    unsafe {
+        let _ = libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            &enable as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&enable) as libc::socklen_t,
+        );
+    }
+    let _ = stream.set_read_timeout(Some(dur));
+    let _ = stream.set_write_timeout(Some(dur));
+    let req = format!(
+        "GET /healthz HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return 0;
+    }
+    let mut raw = String::new();
+    if stream.read_to_string(&mut raw).is_err() {
+        return 0;
+    }
+    let Some((_, body)) = raw.split_once("\r\n\r\n").or_else(|| raw.split_once("\n\n")) else {
+        return 0;
+    };
+    serde_json::from_str::<Value>(body.trim())
+        .ok()
+        .and_then(|v| v.get(field).and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
+fn read_local_active_leases_from_snapshot(snap_override: Option<&Path>) -> u64 {
+    let snap_path = match snap_override {
+        Some(p) => p.to_path_buf(),
+        None => {
+            if let Ok(explicit) = env::var("OPL_FLEET_LEASE_SNAPSHOT") {
+                if !explicit.trim().is_empty() {
+                    expand_tilde(explicit.trim())
+                } else {
+                    expand_tilde("~/.local/state/opl-flow/fleet/controller/lease_snapshot.json")
+                }
+            } else if let Ok(sr) = env::var("OPL_FLEET_STATE_ROOT") {
+                if !sr.trim().is_empty() {
+                    expand_tilde(sr.trim()).join("controller/lease_snapshot.json")
+                } else {
+                    expand_tilde("~/.local/state/opl-flow/fleet/controller/lease_snapshot.json")
+                }
+            } else {
+                expand_tilde("~/.local/state/opl-flow/fleet/controller/lease_snapshot.json")
+            }
+        }
+    };
+    let Ok(raw) = fs::read_to_string(&snap_path) else {
+        return 0;
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return 0;
+    };
+    doc.get("leases")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|item| item.get("state").and_then(Value::as_str) == Some("leased"))
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
+fn compute_keepawake_status_for_root(
+    root: &Path,
+    snap_override: Option<&Path>,
+    probe_daemons: bool,
+    idle_release_seconds: u64,
+) -> Value {
+    let active_worker_jobs = count_active_jobs_in_root(root) as u64;
+    let active_leases = read_local_active_leases_from_snapshot(snap_override);
+    let (renderd_busy, voxcpm_busy) = if probe_daemons {
+        (
+            probe_local_daemon_busy(18930, "busyJobs", 250),
+            probe_local_daemon_busy(18940, "workers_busy", 250),
+        )
+    } else {
+        (0, 0)
+    };
+    let keepawake_required =
+        active_worker_jobs > 0 || active_leases > 0 || renderd_busy > 0 || voxcpm_busy > 0;
+    json!({
+        "schema": "opl_remote_worker_keepawake.v1",
+        "ok": true,
+        "active_worker_jobs": active_worker_jobs,
+        "active_leases": active_leases,
+        "renderd_busy_jobs": renderd_busy,
+        "voxcpm_busy_workers": voxcpm_busy,
+        "keepawake_required": keepawake_required,
+        "idle_release_seconds": idle_release_seconds
+    })
+}
+
 fn clean_jobs(root: &Path) {
+    let _ = reap_orphans_in_root(root, true);
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -1097,6 +1324,34 @@ fn clean_jobs(root: &Path) {
 
 fn job_tool(action: &str, options: &mut Value) -> Result<Value, ToolError> {
     let root = job_root(action == "start")?;
+    if action == "reap_orphans" {
+        let reaped = if root.is_dir() {
+            reap_orphans_in_root(&root, true)
+        } else {
+            Vec::new()
+        };
+        return Ok(json!({
+            "ok": true,
+            "reaped_count": reaped.len(),
+            "reaped_jobs": reaped
+        }));
+    }
+    if action == "keepawake_status" {
+        let idle_sec = options
+            .get("idle_release_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(900);
+        let probe_daemons = options
+            .get("probe_daemons")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        return Ok(compute_keepawake_status_for_root(
+            &root,
+            None,
+            probe_daemons,
+            idle_sec,
+        ));
+    }
     if action == "list" {
         if !root.is_dir() {
             return Ok(json!({ "jobs": [] }));
@@ -1268,6 +1523,16 @@ fn job_tool(action: &str, options: &mut Value) -> Result<Value, ToolError> {
             .get("previous_lease")
             .and_then(Value::as_object)
             .ok_or_else(|| ToolError("租约 CAS 参数不完整。".to_string()))?;
+        let meta_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .open(dir.join("meta.lock"))
+            .map_err(|e| ToolError(e.to_string()))?;
+        if unsafe { libc::flock(meta_lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(ToolError("租约元数据加锁失败。".to_string()));
+        }
         let meta_path = dir.join("meta.json");
         let mut meta: Map<String, Value> = fs::read_to_string(&meta_path)
             .ok()
@@ -1565,5 +1830,128 @@ mod tests {
         });
         let code = exec_command(&opts).unwrap();
         assert_eq!(code, 0);
+    }
+
+    fn temp_job_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("opl-rw-test-{tag}-{}-{nanos}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_sm_r4a_concurrent_reap_crashed_orphan_single_winner() {
+        use std::sync::Barrier;
+        let root = Arc::new(temp_job_root("r4a"));
+        let job_id = "1797900000001-0123456789abcdef";
+        let job_dir = root.join(job_id);
+        fs::DirBuilder::new().mode(0o700).create(&job_dir).unwrap();
+        atomic_text(&job_dir.join("pid"), "999999").unwrap();
+        atomic_text(&job_dir.join("meta.json"), "{}").unwrap();
+        let _ = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(job_dir.join("running"))
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let jd = job_dir.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                reap_crashed_orphan_job(&jd, false)
+            }));
+        }
+        let winners = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&w| w)
+            .count();
+        assert_eq!(winners, 1);
+        assert_eq!(number_file(&job_dir.join("exit_code")), Some(137));
+        assert_eq!(
+            text_file(&job_dir.join("timeout_reason")).as_deref(),
+            Some("supervisor_crash_reaped")
+        );
+        let _ = fs::remove_dir_all(&*root);
+    }
+
+    #[test]
+    fn test_sm_r4b_active_flock_immune_and_keepawake_transitions() {
+        let root = temp_job_root("r4b");
+        let job_id = "1797900000002-fedcba9876543210";
+        let job_dir = root.join(job_id);
+        fs::DirBuilder::new().mode(0o700).create(&job_dir).unwrap();
+        atomic_text(&job_dir.join("pid"), &process::id().to_string()).unwrap();
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(job_dir.join("running"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+
+        assert!(!reap_crashed_orphan_job(&job_dir, false));
+        assert!(!job_dir.join("exit_code").exists());
+
+        let snap_file = root.join("lease_snapshot.json");
+        atomic_text(&snap_file, r#"{"leases":[{"state":"expired"}]}"#).unwrap();
+        let ka_live = compute_keepawake_status_for_root(&root, Some(&snap_file), false, 900);
+        assert_eq!(ka_live["active_worker_jobs"], json!(1));
+        assert_eq!(ka_live["keepawake_required"], json!(true));
+
+        unsafe {
+            libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+        }
+        drop(lock_file);
+        let reaped = reap_orphans_in_root(&root, false);
+        assert_eq!(reaped, vec![job_id.to_string()]);
+        let ka_after = compute_keepawake_status_for_root(&root, Some(&snap_file), false, 900);
+        assert_eq!(ka_after["active_worker_jobs"], json!(0));
+        assert_eq!(ka_after["keepawake_required"], json!(false));
+
+        atomic_text(&snap_file, r#"{"leases":[{"state":"leased"}]}"#).unwrap();
+        let ka_leased = compute_keepawake_status_for_root(&root, Some(&snap_file), false, 900);
+        assert_eq!(ka_leased["active_leases"], json!(1));
+        assert_eq!(ka_leased["keepawake_required"], json!(true));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_sm_r4c_post_terminal_completed_job_immune_to_reap() {
+        let root = temp_job_root("r4c");
+        let job_id = "1797900000003-abcdef0123456789";
+        let job_dir = root.join(job_id);
+        fs::DirBuilder::new().mode(0o700).create(&job_dir).unwrap();
+        atomic_text(&job_dir.join("pid"), "888888").unwrap();
+        let _ = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(job_dir.join("running"))
+            .unwrap();
+        write_terminal_exit(&job_dir, 0, None);
+
+        assert!(!reap_crashed_orphan_job(&job_dir, false));
+        assert_eq!(number_file(&job_dir.join("exit_code")), Some(0));
+        assert!(text_file(&job_dir.join("timeout_reason")).is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 }
