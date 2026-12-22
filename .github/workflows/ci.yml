@@ -42,7 +42,7 @@ jobs:
 
   macos-swift:
     name: macOS Swift Build & Tests
-    runs-on: macos-15
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
