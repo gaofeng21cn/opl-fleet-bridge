@@ -1916,6 +1916,9 @@ mod tests {
         assert_eq!(ka_live["active_worker_jobs"], json!(1));
         assert_eq!(ka_live["keepawake_required"], json!(true));
 
+        unsafe {
+            libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+        }
         drop(lock_file);
         let reaped = reap_orphans_in_root(&root, false);
         assert_eq!(reaped, vec![job_id.to_string()]);
