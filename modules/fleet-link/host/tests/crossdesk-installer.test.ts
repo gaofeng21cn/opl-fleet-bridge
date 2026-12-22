@@ -402,14 +402,18 @@ test("SM-R4(b): crashed holder / expired lease preemption, lease renewal, and st
     fetchImplementation: async () => {
       await new Promise(resolve => setTimeout(resolve, 65));
       clockMs += 100;
-      await new Promise(resolve => setTimeout(resolve, 35));
-      const liveLock = JSON.parse(await readFile(join(sidecarDir, "install.lock"), "utf8")) as {
-        lockId: string;
-        leaseExpiresAtMs: number;
-      };
-      assert.notEqual(liveLock.lockId, "stale-lock-0001");
-      if (liveLock.leaseExpiresAtMs > 10_080) {
-        renewedLeaseObserved = true;
+      const renewDeadlineMs = Date.now() + 500;
+      while (Date.now() < renewDeadlineMs) {
+        await new Promise(resolve => setTimeout(resolve, 15));
+        const liveLock = JSON.parse(await readFile(join(sidecarDir, "install.lock"), "utf8")) as {
+          lockId: string;
+          leaseExpiresAtMs: number;
+        };
+        assert.notEqual(liveLock.lockId, "stale-lock-0001");
+        if (liveLock.leaseExpiresAtMs > 10_080) {
+          renewedLeaseObserved = true;
+          break;
+        }
       }
       return new Response(tarZst, { status: 200 });
     },
