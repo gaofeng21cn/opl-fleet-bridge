@@ -20,6 +20,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
     @Published private(set) var popoverHeightLimit: CGFloat = FleetBridgeUnifiedPopover<EmptyView>.computePopoverHeightLimit()
     @Published private(set) var autoApproveEnabled = true
     @Published private(set) var mcpPolicy = "unattended"
+    @Published private(set) var geminiMcpPreset = "default"
     @Published private(set) var axTrusted = false
     @Published private(set) var screenRecordingGranted = CGPreflightScreenCaptureAccess()
     @Published private(set) var fdaGranted = FleetBridgeRuntime.hasFullDiskAccess()
@@ -1073,6 +1074,11 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
                     syncAutoApproverPublishedState()
                 }
             }
+        case "set_gemini_mcp_preset":
+            if let preset = command.arguments["preset"], ["default", "remote_only"].contains(preset) {
+                updateGeminiMcpPreset(preset)
+                provisionMcp(policy: mcpPolicy)
+            }
         case "copy_mcp_path":
             copyMcpPath(command.arguments["kind"] ?? command.arguments["path"] ?? command.arguments["role"] ?? "fleet")
         case "copy_http_mcp_url":
@@ -1175,8 +1181,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         let screenRecording = CGPreflightScreenCaptureAccess()
         let fda = FleetBridgeRuntime.hasFullDiskAccess()
         let login = SMAppService.mainApp.status == .enabled
+        let parsedGeminiPreset = Self.resolveGeminiMcpPreset(from: policy)
         if autoApproveEnabled != enabled { autoApproveEnabled = enabled }
         if mcpPolicy != approvalPolicy { mcpPolicy = approvalPolicy }
+        if geminiMcpPreset != parsedGeminiPreset { geminiMcpPreset = parsedGeminiPreset }
         if axTrusted != trusted { axTrusted = trusted }
         if screenRecordingGranted != screenRecording { screenRecordingGranted = screenRecording }
         if fdaGranted != fda { fdaGranted = fda }
@@ -1227,6 +1235,42 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
                 subtitle: item.subtitle,
                 body: item.body
             )
+        }
+    }
+
+    private static func resolveGeminiMcpPreset(from policy: [String: Any]) -> String {
+        guard let clientServices = policy["client_services"] as? [String: Any],
+              let geminiDomains = clientServices["gemini"] as? [String] else {
+            return "default"
+        }
+        let normalized = Set(geminiDomains.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        return normalized == ["remote"] ? "remote_only" : "default"
+    }
+
+    private func updateGeminiMcpPreset(_ preset: String) {
+        var policy = readMcpPolicy()
+        var clientServices = (policy["client_services"] as? [String: Any]) ?? [:]
+        if preset == "remote_only" {
+            clientServices["gemini"] = ["remote"]
+        } else {
+            clientServices.removeValue(forKey: "gemini")
+        }
+        policy["schema"] = "opl.fleet.host.mcp-policy.v1"
+        policy["approval_policy"] = mcpPolicy
+        policy["updated_at"] = ISO8601DateFormatter().string(from: Date())
+        if clientServices.isEmpty {
+            policy.removeValue(forKey: "client_services")
+        } else {
+            policy["client_services"] = clientServices
+        }
+        do {
+            try FileManager.default.createDirectory(at: hostSettings, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try JSONSerialization.data(withJSONObject: policy)
+                .write(to: hostSettings.appendingPathComponent("mcp-policy.json"), options: .atomic)
+            refreshHostSettings()
+        } catch {
+            showActionError(error.localizedDescription)
         }
     }
 
@@ -1345,6 +1389,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
 
     fileprivate var mcpPolicyTitle: String {
         "MCP 注解策略 · \(mcpPolicy == "strict" ? "严格确认" : "免审")"
+    }
+
+    fileprivate var geminiMcpPresetTitle: String {
+        "Gemini MCP 服务 · \(geminiMcpPreset == "remote_only" ? "仅 Remote Compute" : "默认全部")"
     }
 
     fileprivate func hostAction(_ action: String, _ arguments: [String: String] = [:]) {
@@ -1512,6 +1560,14 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         let policyItem = NSMenuItem(title: mcpPolicyTitle, action: nil, keyEquivalent: "")
         policyItem.submenu = policies
         menu.addItem(policyItem)
+        let geminiPresets = NSMenu()
+        for (preset, label) in [("default", "默认全部（Runner + Remote + Desktop）"), ("remote_only", "Remote Compute Only（仅本机/远端算力）")] {
+            addHostMenuItem(label, "set_gemini_mcp_preset", arguments: ["preset": preset],
+                            checked: geminiMcpPreset == preset, enabled: hostEnabled && !provisioningMcp, to: geminiPresets)
+        }
+        let geminiPresetItem = NSMenuItem(title: geminiMcpPresetTitle, action: nil, keyEquivalent: "")
+        geminiPresetItem.submenu = geminiPresets
+        menu.addItem(geminiPresetItem)
         let paths = NSMenu()
         for (kind, title) in Self.mcpPaths {
             addHostMenuItem(title, "copy_mcp_path", arguments: ["kind": kind],
@@ -1725,6 +1781,16 @@ struct BridgeView: View {
                     app.hostAction("provision_mcp")
                 }
                 .disabled(app.provisioningMcp)
+            }
+            .disabled(!hostEnabled)
+            Menu(app.geminiMcpPresetTitle) {
+                ForEach(["default", "remote_only"], id: \.self) { preset in
+                    Toggle(preset == "remote_only" ? "Remote Compute Only（仅本机/远端算力）" : "默认全部（Runner + Remote + Desktop）",
+                           isOn: Binding(get: { app.geminiMcpPreset == preset }, set: { _ in
+                        app.hostAction("set_gemini_mcp_preset", ["preset": preset])
+                    }))
+                    .disabled(app.provisioningMcp)
+                }
             }
             .disabled(!hostEnabled)
             Menu("复制 MCP 路径与地址") {

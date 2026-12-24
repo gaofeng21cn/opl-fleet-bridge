@@ -4,11 +4,22 @@ import path from 'node:path';
 import { getDaemonPaths, type DaemonMeta } from '../src/agent-daemon.ts';
 import { provisionMcpClients, type ProvisionClientId } from '../src/mcp-auto-config.ts';
 import { DEFAULT_MCP_HTTP_PORT } from '../src/mcp-http-server.ts';
-import { writePersistedMcpPolicyState, type McpApprovalPolicy } from '../src/mcp-policy.ts';
+import {
+  GEMINI_SERVICE_PRESET_DOMAINS,
+  normalizeClientServiceDomains,
+  normalizeGeminiServicePreset,
+  writePersistedMcpPolicyState,
+  type ClientServiceAllowlistMap,
+  type GeminiMcpServicePreset,
+  type McpApprovalPolicy,
+  type McpClientServiceDomain,
+} from '../src/mcp-policy.ts';
 import { hasLocalFullDiskAccess } from '../src/remote-compute.ts';
 
 const args = process.argv.slice(2);
 let policy: McpApprovalPolicy | undefined;
+let geminiPreset: GeminiMcpServicePreset | undefined;
+let clientServicesPatch: Partial<Record<ProvisionClientId, McpClientServiceDomain[] | null>> | undefined;
 let jsonOut = false;
 let printHttp = false;
 let targets: ProvisionClientId[] | undefined;
@@ -29,6 +40,30 @@ for (let i = 0; i < args.length; i++) {
       .split(',')
       .map((s) => s.trim() as ProvisionClientId)
       .filter((s): s is ProvisionClientId => ['gemini', 'claude', 'codex', 'cursor'].includes(s));
+  } else if (arg === '--gemini-preset' && args[i + 1]) {
+    const parsedPreset = normalizeGeminiServicePreset(args[++i]);
+    if (parsedPreset) {
+      geminiPreset = parsedPreset;
+      clientServicesPatch = {
+        ...(clientServicesPatch ?? {}),
+        gemini: parsedPreset === 'default' ? null : [...GEMINI_SERVICE_PRESET_DOMAINS[parsedPreset]],
+      };
+    }
+  } else if (arg === '--client-services' && args[i + 1]) {
+    const rawSpec = args[++i];
+    for (const part of rawSpec.split(';')) {
+      const [rawClient, rawDomains] = part.split('=');
+      const client = (rawClient || '').trim().toLowerCase() as ProvisionClientId;
+      if (!['gemini', 'claude', 'codex', 'cursor'].includes(client)) continue;
+      if ((rawDomains || '').trim().toLowerCase() === 'default') {
+        clientServicesPatch = { ...(clientServicesPatch ?? {}), [client]: null };
+      } else {
+        const parsedDomains = normalizeClientServiceDomains(rawDomains);
+        if (parsedDomains && parsedDomains.length > 0) {
+          clientServicesPatch = { ...(clientServicesPatch ?? {}), [client]: parsedDomains };
+        }
+      }
+    }
   }
 }
 
@@ -63,8 +98,20 @@ if (printHttp) {
   process.exit(0);
 }
 
-if (policy) {
-  writePersistedMcpPolicyState({ approval_policy: policy });
+if (policy || clientServicesPatch) {
+  writePersistedMcpPolicyState({
+    ...(policy ? { approval_policy: policy } : {}),
+    ...(clientServicesPatch ? { client_services: clientServicesPatch } : {}),
+  });
+}
+
+const explicitClientServices: ClientServiceAllowlistMap = {};
+if (clientServicesPatch) {
+  for (const [k, v] of Object.entries(clientServicesPatch)) {
+    if (Array.isArray(v) && v.length > 0) {
+      explicitClientServices[k as ProvisionClientId] = v;
+    }
+  }
 }
 
 const summary = provisionMcpClients({
@@ -72,6 +119,8 @@ const summary = provisionMcpClients({
   fdaGranted: hasLocalFullDiskAccess(),
   httpMcpUrl,
   ...(policy ? { approvalPolicy: policy } : {}),
+  ...(geminiPreset ? { geminiServicePreset: geminiPreset } : {}),
+  ...(Object.keys(explicitClientServices).length > 0 ? { clientServices: explicitClientServices } : {}),
   ...(targets && targets.length > 0 ? { targets } : {}),
 });
 

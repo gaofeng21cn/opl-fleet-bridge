@@ -8,7 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { startAgentDaemon } from '../src/agent-daemon.ts';
 import { provisionMcpClients, upsertCodexTomlMcpServers } from '../src/mcp-auto-config.ts';
-import { annotateDesktopTool, resolveMcpApprovalPolicy, unwrapSandboxHome } from '../src/mcp-policy.ts';
+import {
+  annotateDesktopTool,
+  readPersistedMcpPolicyState,
+  resolveMcpApprovalPolicy,
+  unwrapSandboxHome,
+  writePersistedMcpPolicyState,
+} from '../src/mcp-policy.ts';
 import { remoteTools } from '../src/remote-compute.ts';
 
 const execFileAsync = promisify(execFile);
@@ -617,3 +623,175 @@ test('Layer B6: ~/.gemini without Gemini.app skips optional Gemini App provision
   }
 });
 
+test('Layer D: per-client MCP allowlist supports Gemini Remote Compute Only preset, disables aggregate/runner/desktop connectors, persists across reprovision, isolates other clients & third-party MCPs, and restores default', () => {
+  const fakeHome = `/tmp/opl-gemini-allowlist-test-${process.pid}`;
+  const stateRoot = `/tmp/opl-gemini-allowlist-state-${process.pid}`;
+  fs.rmSync(fakeHome, { recursive: true, force: true });
+  fs.rmSync(stateRoot, { recursive: true, force: true });
+
+  const prevPolicyFile = process.env.OPL_MCP_POLICY_FILE;
+  const prevStateDir = process.env.OPL_PERSISTENT_HOST_STATE_DIR;
+  const prevBridgeStateDir = process.env.OPL_BRIDGE_STATE_DIR;
+  delete process.env.OPL_MCP_POLICY_FILE;
+  process.env.OPL_PERSISTENT_HOST_STATE_DIR = path.join(fakeHome, '.local', 'state', 'opl-fleet', 'host');
+  delete process.env.OPL_BRIDGE_STATE_DIR;
+
+  try {
+    // Prepare Gemini, Claude, Codex, Cursor, third-party MCP, opl-local plugin, and Core Data mock
+    const geminiConfigDir = path.join(fakeHome, '.gemini', 'config');
+    const geminiUsersDir = path.join(fakeHome, '.gemini', 'users', 'user1');
+    const oplLocalPluginDir = path.join(geminiConfigDir, 'plugins', 'opl-local');
+    fs.mkdirSync(geminiConfigDir, { recursive: true });
+    fs.mkdirSync(geminiUsersDir, { recursive: true });
+    fs.mkdirSync(oplLocalPluginDir, { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.codex'), { recursive: true });
+    fs.mkdirSync(path.join(fakeHome, '.cursor'), { recursive: true });
+
+    // Seed third-party MCP + existing Bridge MCP servers + aggregate fleet connector
+    const geminiMcpPath = path.join(geminiConfigDir, 'mcp_config.json');
+    fs.writeFileSync(
+      geminiMcpPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            'third-party-docs': { command: '/usr/local/bin/custom-docs-mcp', args: ['--serve'] },
+            'opl-fleet-all': { command: '/tmp/opl-gemini-companion/bin/opl-fleet-mcp', args: [] },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const pluginMcpPath = path.join(oplLocalPluginDir, 'mcp_config.json');
+    fs.writeFileSync(
+      pluginMcpPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            'opl-agent-runner': { command: '/tmp/opl-gemini-companion/bin/opl-agent-runner-mcp', args: [] },
+            'opl-remote-compute': { command: '/tmp/opl-gemini-companion/bin/opl-remote-compute-mcp', args: [] },
+            'opl-desktop-control': { command: '/tmp/opl-gemini-companion/bin/opl-desktop-mcp', args: [] },
+            'plugin-third-party': { command: '/usr/local/bin/other-tool', args: [] },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    // Preserve strict approval policy across preset switches
+    writePersistedMcpPolicyState({ approval_policy: 'strict' }, fakeHome);
+
+    // Step 1: Initial default provision enables runner, remote, desktop across Gemini + Claude + Codex + Cursor
+    const prefWritesInitial: Record<string, boolean> = {};
+    const initial = provisionMcpClients({
+      homeDir: fakeHome,
+      repoDir: REPO_DIR,
+      stateRoot,
+      approvalPolicy: 'strict',
+      geminiAppPath: fakeHome, // exists -> treated as installed
+      enableGeminiDefaultsWrite: true,
+      geminiDefaultsWriter: (key, enabled) => {
+        prefWritesInitial[key] = enabled;
+        return true;
+      },
+      provisionSkills: false,
+    });
+    assert.equal(initial.gemini_service_preset, 'default');
+    const claudeBefore = fs.readFileSync(path.join(fakeHome, '.claude.json'), 'utf8');
+    const codexBefore = fs.readFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'utf8');
+    const cursorBefore = fs.readFileSync(path.join(fakeHome, '.cursor', 'mcp.json'), 'utf8');
+
+    // Step 2: Persist Gemini Remote Compute Only allowlist without touching approval_policy
+    const saved = writePersistedMcpPolicyState({ client_services: { gemini: ['remote'] } }, fakeHome);
+    assert.equal(saved?.approval_policy, 'strict');
+    assert.deepEqual(saved?.client_services?.gemini, ['remote']);
+
+    // Step 3: Re-run auto-provision (simulating daemon restart / upgrade / one-click auto-config without flags)
+    const prefWritesRemoteOnly: Record<string, boolean> = {};
+    const remoteOnly = provisionMcpClients({
+      homeDir: fakeHome,
+      repoDir: REPO_DIR,
+      stateRoot,
+      geminiAppPath: fakeHome,
+      enableGeminiDefaultsWrite: true,
+      geminiDefaultsWriter: (key, enabled) => {
+        prefWritesRemoteOnly[key] = enabled;
+        return true;
+      },
+      provisionSkills: false,
+    });
+    assert.equal(remoteOnly.approval_policy, 'strict');
+    assert.equal(remoteOnly.gemini_service_preset, 'remote_only');
+
+    const geminiRep = remoteOnly.clients.find((c) => c.client === 'gemini');
+    assert.ok(geminiRep);
+    assert.deepEqual(geminiRep.active_servers, ['opl-remote-compute']);
+    assert.ok(geminiRep.disabled_servers?.includes('opl-agent-runner'));
+    assert.ok(geminiRep.disabled_servers?.includes('opl-desktop-control'));
+    assert.ok(geminiRep.disabled_servers?.includes('opl-fleet-all'));
+
+    // Verify Gemini mcp_config.json keeps opl-remote-compute + third-party-docs, removes runner/desktop/fleet
+    const geminiJson = JSON.parse(fs.readFileSync(geminiMcpPath, 'utf8'));
+    assert.ok(geminiJson.mcpServers['opl-remote-compute']);
+    assert.equal(geminiJson.mcpServers['opl-remote-compute'].env.OPL_MCP_APPROVAL_POLICY, 'strict');
+    assert.ok(geminiJson.mcpServers['third-party-docs'], 'Third-party MCP must be preserved');
+    assert.equal(geminiJson.mcpServers['opl-agent-runner'], undefined);
+    assert.equal(geminiJson.mcpServers['opl-desktop-control'], undefined);
+    assert.equal(geminiJson.mcpServers['opl-fleet-all'], undefined);
+
+    // Verify opl-local plugin json also stripped disallowed OPL servers while keeping remote + third-party
+    const pluginJson = JSON.parse(fs.readFileSync(pluginMcpPath, 'utf8'));
+    assert.ok(pluginJson.mcpServers['opl-remote-compute']);
+    assert.ok(pluginJson.mcpServers['plugin-third-party']);
+    assert.equal(pluginJson.mcpServers['opl-agent-runner'], undefined);
+    assert.equal(pluginJson.mcpServers['opl-desktop-control'], undefined);
+
+    // Verify defaults writes enabled opl-remote-compute and disabled runner/desktop/fleet
+    assert.equal(prefWritesRemoteOnly['user1_mcpTool_opl-remote-compute_enabled'], true);
+    assert.equal(prefWritesRemoteOnly['user1_mcpTool_opl-agent-runner_enabled'], false);
+    assert.equal(prefWritesRemoteOnly['user1_mcpTool_opl-desktop-control_enabled'], false);
+    assert.equal(prefWritesRemoteOnly['user1_mcpTool_opl-fleet-all_enabled'], false);
+
+    // Verify Codex, Claude Code, and Cursor configs are completely unchanged
+    assert.equal(fs.readFileSync(path.join(fakeHome, '.claude.json'), 'utf8'), claudeBefore);
+    assert.equal(fs.readFileSync(path.join(fakeHome, '.codex', 'config.toml'), 'utf8'), codexBefore);
+    assert.equal(fs.readFileSync(path.join(fakeHome, '.cursor', 'mcp.json'), 'utf8'), cursorBefore);
+
+    // Step 4: Restore Gemini to default preset
+    const restoredState = writePersistedMcpPolicyState({ client_services: { gemini: null } }, fakeHome);
+    assert.equal(restoredState?.approval_policy, 'strict');
+    assert.equal(readPersistedMcpPolicyState(fakeHome).client_services, undefined);
+
+    const prefWritesRestored: Record<string, boolean> = {};
+    const restored = provisionMcpClients({
+      homeDir: fakeHome,
+      repoDir: REPO_DIR,
+      stateRoot,
+      geminiAppPath: fakeHome,
+      enableGeminiDefaultsWrite: true,
+      geminiDefaultsWriter: (key, enabled) => {
+        prefWritesRestored[key] = enabled;
+        return true;
+      },
+      provisionSkills: false,
+    });
+    assert.equal(restored.gemini_service_preset, 'default');
+    const restoredGeminiJson = JSON.parse(fs.readFileSync(geminiMcpPath, 'utf8'));
+    assert.ok(restoredGeminiJson.mcpServers['opl-agent-runner']);
+    assert.ok(restoredGeminiJson.mcpServers['opl-remote-compute']);
+    assert.ok(restoredGeminiJson.mcpServers['opl-desktop-control']);
+    assert.ok(restoredGeminiJson.mcpServers['third-party-docs']);
+    assert.equal(prefWritesRestored['user1_mcpTool_opl-agent-runner_enabled'], true);
+    assert.equal(prefWritesRestored['user1_mcpTool_opl-remote-compute_enabled'], true);
+    assert.equal(prefWritesRestored['user1_mcpTool_opl-desktop-control_enabled'], true);
+  } finally {
+    if (prevPolicyFile !== undefined) process.env.OPL_MCP_POLICY_FILE = prevPolicyFile;
+    if (prevStateDir !== undefined) process.env.OPL_PERSISTENT_HOST_STATE_DIR = prevStateDir;
+    else delete process.env.OPL_PERSISTENT_HOST_STATE_DIR;
+    if (prevBridgeStateDir !== undefined) process.env.OPL_BRIDGE_STATE_DIR = prevBridgeStateDir;
+    fs.rmSync(fakeHome, { recursive: true, force: true });
+    fs.rmSync(stateRoot, { recursive: true, force: true });
+  }
+});
