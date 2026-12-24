@@ -3,7 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveMcpApprovalPolicy, type McpApprovalPolicy } from './mcp-policy.ts';
+import {
+  inferGeminiServicePreset,
+  readPersistedMcpPolicyState,
+  resolveClientAllowedDomains,
+  resolveMcpApprovalPolicy,
+  type ClientServiceAllowlistMap,
+  type GeminiMcpServicePreset,
+  type McpApprovalPolicy,
+  type McpClientServiceDomain,
+} from './mcp-policy.ts';
 
 export type McpDomainId = 'runner' | 'remote' | 'desktop' | 'fleet';
 export type ProvisionClientId = 'gemini' | 'claude' | 'codex' | 'cursor';
@@ -14,6 +23,8 @@ export interface ClientProvisionReport {
   status: 'configured' | 'unchanged' | 'skipped' | 'error';
   config_path: string;
   active_servers: string[];
+  disabled_servers?: string[];
+  allowed_domains?: McpClientServiceDomain[];
   mode?: 'core_data_existing' | 'mcp_config_json' | 'hybrid' | 'native';
   connectors_enabled?: boolean;
   detail?: string;
@@ -34,6 +45,8 @@ export interface ProvisionMcpSummary {
   schema: 'opl.fleet.host.mcp-provision.v1';
   updated_at: string;
   approval_policy: McpApprovalPolicy;
+  gemini_service_preset?: GeminiMcpServicePreset | 'custom';
+  client_services?: ClientServiceAllowlistMap;
   http_mcp_url: string | null;
   symlinks: Record<McpDomainId, string>;
   skill_paths?: string[];
@@ -54,6 +67,9 @@ export interface ProvisionMcpOptions {
   geminiPlistPath?: string;
   geminiAppPath?: string;
   provisionSkills?: boolean;
+  clientServices?: ClientServiceAllowlistMap;
+  geminiServicePreset?: GeminiMcpServicePreset;
+  geminiDefaultsWriter?: (prefKey: string, enabled: boolean) => boolean;
 }
 
 const __filename = fileURLToPath(import.meta.url);
@@ -610,26 +626,58 @@ function provisionGeminiApp(
         ? { ...(rootObj.mcpServers as Record<string, unknown>) }
         : {};
 
-    const hasCoreDataFleet = coreDataByDomain.has('fleet');
-    const targetDomains: Array<'runner' | 'remote' | 'desktop'> = ['runner', 'remote', 'desktop'];
-    const activeServerIds: string[] = [...(coreDataByDomain.get('fleet') ?? [])];
+    const allowedDomains = resolveClientAllowedDomains('gemini', {
+      explicitDomains: opts.clientServices?.gemini,
+      geminiPreset: opts.geminiServicePreset,
+      explicitHome: homeDir,
+    });
+    const allowedSet = new Set<McpClientServiceDomain>(allowedDomains);
+    const allowAggregateFleet =
+      allowedSet.has('runner') && allowedSet.has('remote') && allowedSet.has('desktop');
+
+    const hasCoreDataFleet = allowAggregateFleet && coreDataByDomain.has('fleet');
+    const targetDomains: McpClientServiceDomain[] = ['runner', 'remote', 'desktop'];
+    const activeServerIds: string[] = hasCoreDataFleet ? [...(coreDataByDomain.get('fleet') ?? [])] : [];
+    const disabledServerIds: string[] = [];
     let usedCoreData = hasCoreDataFleet;
     let usedConfigJson = false;
+
+    if (!allowAggregateFleet) {
+      disabledServerIds.push(...(coreDataByDomain.get('fleet') ?? []));
+      for (const [k, val] of Object.entries(existingServers)) {
+        if (val && typeof val === 'object') {
+          const vObj = val as Record<string, unknown>;
+          if (classifyCommandDomain(vObj.command, vObj.args) === 'fleet') {
+            delete existingServers[k];
+            disabledServerIds.push(k);
+          }
+        }
+      }
+    }
 
     for (const domain of targetDomains) {
       const spec = DOMAIN_SPECS.find((s) => s.domain === domain)!;
       const coreIds = coreDataByDomain.get(domain) ?? [];
 
-      // Find if user already has this domain in mcp_config.json under any key
-      let existingKeyInJson: string | null = null;
+      // Find all keys in mcp_config.json that belong to this OPL Bridge domain (never touching third-party servers)
+      const existingKeysInJson: string[] = [];
       for (const [k, val] of Object.entries(existingServers)) {
         if (val && typeof val === 'object') {
           const vObj = val as Record<string, unknown>;
           if (classifyCommandDomain(vObj.command, vObj.args) === domain) {
-            existingKeyInJson = k;
-            break;
+            existingKeysInJson.push(k);
           }
         }
+      }
+      const existingKeyInJson = existingKeysInJson[0] ?? null;
+
+      if (!allowedSet.has(domain)) {
+        for (const k of existingKeysInJson) {
+          delete existingServers[k];
+          disabledServerIds.push(k);
+        }
+        disabledServerIds.push(...coreIds, spec.serverKey);
+        continue;
       }
 
       if (hasCoreDataFleet || coreIds.length > 0) {
@@ -690,18 +738,24 @@ function provisionGeminiApp(
             const vObj = v as Record<string, unknown>;
             const dom = classifyCommandDomain(vObj.command, vObj.args);
             if (dom) {
-              const prevEnv =
-                vObj.env && typeof vObj.env === 'object' ? (vObj.env as Record<string, unknown>) : {};
-              pServers[k] = {
-                ...vObj,
-                command: symlinks[dom],
-                env: {
-                  ...prevEnv,
-                  OPL_USER_HOME: homeDir,
-                  OPL_DAEMON_MODE: 'auto',
-                  OPL_MCP_APPROVAL_POLICY: approvalPolicy,
-                },
-              };
+              const domAllowed = dom === 'fleet' ? allowAggregateFleet : allowedSet.has(dom);
+              if (!domAllowed) {
+                delete pServers[k];
+                disabledServerIds.push(k);
+              } else {
+                const prevEnv =
+                  vObj.env && typeof vObj.env === 'object' ? (vObj.env as Record<string, unknown>) : {};
+                pServers[k] = {
+                  ...vObj,
+                  command: symlinks[dom],
+                  env: {
+                    ...prevEnv,
+                    OPL_USER_HOME: homeDir,
+                    OPL_DAEMON_MODE: 'auto',
+                    OPL_MCP_APPROVAL_POLICY: approvalPolicy,
+                  },
+                };
+              }
             }
           }
           changedPluginJson = atomicWriteWithBackup(
@@ -715,38 +769,56 @@ function provisionGeminiApp(
       }
     }
 
-    // Ensure <user>_mcpTool_<serverId>_enabled = true in com.google.GeminiMacOS preferences via cfprefsd.
+    const dedupedActiveIds = [...new Set(activeServerIds)];
+    const activeIdSet = new Set(dedupedActiveIds);
+    const dedupedDisabledIds = [...new Set(disabledServerIds)].filter((id) => !activeIdSet.has(id));
+
+    // Ensure <user>_mcpTool_<serverId>_enabled = true for allowed connectors and = false for disallowed OPL connectors.
     // Non-containerized ~/Library/Preferences/com.google.GeminiMacOS.plist never triggers macOS TCC prompts,
     // so brand-new installs automatically pre-enable the injected connectors even before FDA is granted.
     let changedPrefs = false;
     let allConnectorsEnabled = false;
     const allowDefaultsWrite =
       opts.enableGeminiDefaultsWrite ??
-      (process.platform === 'darwin' && fs.existsSync('/usr/bin/defaults'));
-    if (allowDefaultsWrite && activeServerIds.length > 0) {
+      (Boolean(opts.geminiDefaultsWriter) ||
+        (process.platform === 'darwin' && fs.existsSync('/usr/bin/defaults')));
+    const writeGeminiPref =
+      opts.geminiDefaultsWriter ??
+      ((prefKey: string, enabled: boolean): boolean => {
+        const res = spawnSync(
+          '/usr/bin/defaults',
+          ['write', 'com.google.GeminiMacOS', prefKey, '-bool', enabled ? 'true' : 'false'],
+          { encoding: 'utf8', timeout: 3000 },
+        );
+        return res.status === 0;
+      });
+    if (allowDefaultsWrite && (dedupedActiveIds.length > 0 || dedupedDisabledIds.length > 0)) {
       const { prefixes, enabledMap } = readGeminiUserPrefixesFromPlist(
         canInspectAppLibrary ? plistPath : '',
         path.join(geminiDir, 'users'),
       );
-      allConnectorsEnabled = true;
+      allConnectorsEnabled = dedupedActiveIds.length > 0;
       for (const prefix of prefixes) {
-        for (const serverId of activeServerIds) {
+        for (const serverId of dedupedActiveIds) {
           const prefKey = `${prefix}_mcpTool_${serverId}_enabled`;
           if (enabledMap[prefKey] !== true) {
-            const res = spawnSync(
-              '/usr/bin/defaults',
-              ['write', 'com.google.GeminiMacOS', prefKey, '-bool', 'true'],
-              { encoding: 'utf8', timeout: 3000 },
-            );
-            if (res.status === 0) {
+            if (writeGeminiPref(prefKey, true)) {
               changedPrefs = true;
             } else {
               allConnectorsEnabled = false;
             }
           }
         }
+        for (const serverId of dedupedDisabledIds) {
+          const prefKey = `${prefix}_mcpTool_${serverId}_enabled`;
+          if (enabledMap[prefKey] !== false) {
+            if (writeGeminiPref(prefKey, false)) {
+              changedPrefs = true;
+            }
+          }
+        }
       }
-    } else if (!allowDefaultsWrite && activeServerIds.length > 0) {
+    } else if (!allowDefaultsWrite && dedupedActiveIds.length > 0) {
       allConnectorsEnabled = true;
     }
 
@@ -756,19 +828,24 @@ function provisionGeminiApp(
         : usedCoreData
           ? 'core_data_existing'
           : 'mcp_config_json';
+    const presetLabel = inferGeminiServicePreset(allowedDomains);
 
     return {
       client: 'gemini',
       available: true,
       status: changedMainJson || changedPluginJson || changedPrefs ? 'configured' : 'unchanged',
       config_path: configPath,
-      active_servers: [...new Set(activeServerIds)],
+      active_servers: dedupedActiveIds,
+      ...(dedupedDisabledIds.length > 0 ? { disabled_servers: dedupedDisabledIds } : {}),
+      allowed_domains: allowedDomains,
       mode,
       connectors_enabled: allConnectorsEnabled,
       detail:
-        mode === 'core_data_existing'
-          ? '检测到已有 Connectors，已对齐免审策略并激活开关（零重复挂载）'
-          : '已全自动写入 ~/.gemini/config/mcp_config.json 并激活免审策略与开关',
+        presetLabel === 'remote_only'
+          ? '已按 Remote Compute Only 白名单仅启用 opl-remote-compute 并停用其他 OPL 服务'
+          : mode === 'core_data_existing'
+            ? '检测到已有 Connectors，已对齐免审策略并激活开关（零重复挂载）'
+            : '已全自动写入 ~/.gemini/config/mcp_config.json 并激活免审策略与开关',
     };
   } catch (err) {
     return {
@@ -1023,7 +1100,7 @@ export function provisionMcpClients(options: ProvisionMcpOptions = {}): Provisio
   const homeDir = options.homeDir || process.env.OPL_USER_HOME || os.homedir();
   const repoDir = options.repoDir || process.env.OPL_COMPANION_RUNTIME_DIR || DEFAULT_REPO_DIR;
   const stateRoot = options.stateRoot || process.env.OPL_BRIDGE_STATE_DIR || DEFAULT_STATE_ROOT;
-  const approvalPolicy = options.approvalPolicy ?? resolveMcpApprovalPolicy();
+  const approvalPolicy = options.approvalPolicy ?? resolveMcpApprovalPolicy(options.homeDir ? { ...process.env, OPL_USER_HOME: options.homeDir } : process.env);
   const targets = options.targets ?? ['gemini', 'claude', 'codex', 'cursor'];
   const geminiInstalled = targets.includes('gemini') && isGeminiInstalledForHome(homeDir, options);
 
@@ -1057,7 +1134,10 @@ export function provisionMcpClients(options: ProvisionMcpOptions = {}): Provisio
         'claude',
         claudePath,
         claudeAvailable,
-        ['runner', 'remote', 'desktop'],
+        resolveClientAllowedDomains('claude', {
+          explicitDomains: options.clientServices?.claude,
+          explicitHome: homeDir,
+        }),
         symlinks,
         homeDir,
         approvalPolicy,
@@ -1087,7 +1167,10 @@ export function provisionMcpClients(options: ProvisionMcpOptions = {}): Provisio
         'cursor',
         cursorPath,
         cursorAvailable,
-        ['runner', 'remote', 'desktop'],
+        resolveClientAllowedDomains('cursor', {
+          explicitDomains: options.clientServices?.cursor,
+          explicitHome: homeDir,
+        }),
         symlinks,
         homeDir,
         approvalPolicy,
@@ -1149,10 +1232,20 @@ export function provisionMcpClients(options: ProvisionMcpOptions = {}): Provisio
         active_servers: [],
       };
 
+  const persistedClientServices = readPersistedMcpPolicyState(homeDir).client_services;
+  const effectiveGeminiDomains =
+    geminiReport?.allowed_domains ??
+    resolveClientAllowedDomains('gemini', {
+      explicitDomains: options.clientServices?.gemini,
+      geminiPreset: options.geminiServicePreset,
+      explicitHome: homeDir,
+    });
   return {
     schema: 'opl.fleet.host.mcp-provision.v1',
     updated_at: new Date().toISOString(),
     approval_policy: approvalPolicy,
+    gemini_service_preset: inferGeminiServicePreset(effectiveGeminiDomains),
+    ...(persistedClientServices ? { client_services: persistedClientServices } : {}),
     http_mcp_url: options.httpMcpUrl ?? null,
     symlinks,
     skill_paths: skillPaths,
