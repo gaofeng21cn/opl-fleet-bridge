@@ -11,6 +11,7 @@ while [ -L "$SCRIPT_PATH" ]; do
   esac
 done
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename -- "$SCRIPT_PATH")"
 REPO_DIR="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
@@ -27,7 +28,24 @@ if [ "${OPL_DISABLE_NATIVE_HOST_EXEC:-0}" != "1" ]; then
     "$REPO_DIR/../../native/fleet-core/target/release/opl-host-exec" \
     "${_home:+$_home/.local/bin/opl-host-exec}"; do
     if [ -n "$_native_bin" ] && [ -f "$_native_bin" ] && [ -x "$_native_bin" ]; then
-      exec "$_native_bin" "$@"
+      _native_real="$_native_bin"
+      while [ -L "$_native_real" ]; do
+        _n_dir="$(CDPATH= cd -- "$(dirname -- "$_native_real")" && pwd)"
+        _n_tgt="$(readlink "$_native_real")"
+        case "$_n_tgt" in
+          /*) _native_real="$_n_tgt" ;;
+          *) _native_real="$_n_dir/$_n_tgt" ;;
+        esac
+      done
+      _native_real="$(CDPATH= cd -- "$(dirname -- "$_native_real")" && pwd)/$(basename -- "$_native_real")"
+      if [ "$_native_real" = "$SCRIPT_PATH" ]; then
+        continue
+      fi
+      _magic="$(LC_ALL=C dd if="$_native_real" bs=2 count=1 2>/dev/null || true)"
+      if [ "$_magic" = "#!" ]; then
+        continue
+      fi
+      exec "$_native_real" "$@"
     fi
   done
 fi
