@@ -63,7 +63,7 @@ struct MonitorPanel: View {
             help: "立即刷新",
             isDisabled: store.isRefreshing
           ) {
-            Task { await store.refresh() }
+            Task { await store.forceRefresh() }
           }
 
           Menu {

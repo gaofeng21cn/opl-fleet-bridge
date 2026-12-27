@@ -20,8 +20,9 @@ struct AgentPopoverContainerView: View {
         onToggleCooperation: { enabled in store.setBridgeCooperationEnabled(enabled) },
         onSelectStripMode: { mode in store.setBridgeStripMode(mode) },
         onToggleNotifications: { enabled in store.setFleetNotificationsEnabled(enabled) },
-        onRefresh: { Task { await store.refresh() } },
-        onQuit: { store.quit() }
+        onRefresh: { Task { await store.forceRefresh() } },
+        onQuit: { store.quit() },
+        isRefreshing: store.isRefreshing
       ) {
         Button("打开 Codex 会话目录", action: store.openSessionsDirectory)
         Button("打开 Antigravity 会话目录", action: store.openAntigravityDirectory)

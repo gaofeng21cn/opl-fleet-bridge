@@ -1466,4 +1466,92 @@ final class DualTrackFuelCollectorTests: XCTestCase {
       webPlugin.fetchQuota(for: FuelProviderID.geminiApp, now: now.addingTimeInterval(1800))
     )
   }
+
+  func testGeminiWebQuotaPluginInvalidatesBackoffOnCookieMtimeChangeAndExplicitCacheReset() throws {
+    let now = Date(timeIntervalSince1970: 1_798_350_000)
+    let iso = ISO8601DateFormatter()
+    let resets5h = iso.string(from: now.addingTimeInterval(3 * 3600))
+    let resets7d = iso.string(from: now.addingTimeInterval(5 * 86_400))
+
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("gemini-web-mtime-reset-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let cfgDir = root.appendingPathComponent(".config/opl-fleet", isDirectory: true)
+    try FileManager.default.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+    let headerURL = cfgDir.appendingPathComponent("gemini-app-header.txt")
+    try Data("SID=expired; __Secure-1PSID=expired".utf8).write(to: headerURL)
+    try FileManager.default.setAttributes(
+      [.modificationDate: now.addingTimeInterval(-600)],
+      ofItemAtPath: headerURL.path
+    )
+
+    final class ProbeState: @unchecked Sendable {
+      var calls = 0
+      var mode = "signed_out"
+    }
+    let state = ProbeState()
+
+    let webPlugin = GeminiWebQuotaPlugin(
+      homeDirectory: root,
+      refreshInterval: 180,
+      enableLiveNetworkProbe: false,
+      customFetcher: { _, _ in
+        state.calls += 1
+        if state.mode == "signed_out" {
+          return (200, nil, Data(#"[{"data":{"viewer":null},"path":[]}]"#.utf8))
+        }
+        let pct5h = state.mode == "forced" ? 0.10 : 0.25
+        let pct7d = state.mode == "forced" ? 0.20 : 0.30
+        let body = """
+          [{"data":{"viewer":{"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"pools":[
+            {"poolType":"GXU_FIVE_HOURLY","percentageUsed":\(pct5h),"gxu":{"windowRefreshesAt":"\(resets5h)"}},
+            {"poolType":"GXU_WEEKLY","percentageUsed":\(pct7d),"gxu":{"windowRefreshesAt":"\(resets7d)"}}
+          ]}}}}},"path":[]}]
+          """
+        return (200, nil, Data(body.utf8))
+      }
+    )
+
+    // 1. Signed-out response enters 5m backoff; retry 10s later with unchanged header mtime skips network
+    XCTAssertNil(webPlugin.fetchQuota(for: FuelProviderID.geminiApp, now: now))
+    XCTAssertEqual(state.calls, 1)
+    XCTAssertNil(webPlugin.fetchQuota(for: FuelProviderID.geminiApp, now: now.addingTimeInterval(10)))
+    XCTAssertEqual(state.calls, 1)
+
+    // 2. Updating header file mtime/size immediately invalidates backoff without waiting 5m
+    state.mode = "ok"
+    try Data("SID=fresh; __Secure-1PSID=fresh; __Secure-1PSIDTS=ts-new".utf8).write(to: headerURL)
+    try FileManager.default.setAttributes(
+      [.modificationDate: now.addingTimeInterval(15)],
+      ofItemAtPath: headerURL.path
+    )
+    let afterLogin = try XCTUnwrap(
+      webPlugin.fetchQuota(for: FuelProviderID.geminiApp, now: now.addingTimeInterval(15))
+    )
+    XCTAssertEqual(state.calls, 2)
+    XCTAssertEqual(try XCTUnwrap(afterLogin.primaryWindow?.remainingPercent), 75.0, accuracy: 0.01)
+    XCTAssertEqual(try XCTUnwrap(afterLogin.secondaryWindow?.remainingPercent), 70.0, accuracy: 0.01)
+
+    // 3. Within refreshInterval, routine collection hits memo cache; invalidateQuotaCaches() forces live re-probe
+    let collector = DualTrackFuelCollector(
+      homeDirectory: root,
+      enableLiveAntigravityServerProbe: false,
+      plugins: [webPlugin]
+    )
+    state.mode = "forced"
+    let cachedResult = try XCTUnwrap(
+      collector.resolvePluginQuota(for: FuelProviderID.geminiApp, now: now.addingTimeInterval(20))
+    )
+    XCTAssertEqual(state.calls, 2)
+    XCTAssertEqual(try XCTUnwrap(cachedResult.primaryWindow?.remainingPercent), 75.0, accuracy: 0.01)
+
+    collector.invalidateQuotaCaches()
+    let forcedResult = try XCTUnwrap(
+      collector.resolvePluginQuota(for: FuelProviderID.geminiApp, now: now.addingTimeInterval(21))
+    )
+    XCTAssertEqual(state.calls, 3)
+    XCTAssertEqual(try XCTUnwrap(forcedResult.primaryWindow?.remainingPercent), 90.0, accuracy: 0.01)
+    XCTAssertEqual(try XCTUnwrap(forcedResult.secondaryWindow?.remainingPercent), 80.0, accuracy: 0.01)
+  }
 }

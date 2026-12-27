@@ -5946,44 +5946,93 @@ export function parseGeminiWebGraphQLResponse(
 const GEMINI_APP_SIDECAR_FRESH_WINDOW_MS = 150_000;
 const GEMINI_APP_RATE_LIMIT_BACKOFF_MS = 15 * 60_000;
 const GEMINI_APP_TRANSIENT_BACKOFF_MS = 5 * 60_000;
-const geminiAppBackoffUntilByCacheDir = new Map<string, number>();
+const geminiAppBackoffByCacheDir = new Map<
+  string,
+  { untilMs: number; sourceFingerprint: string }
+>();
 
 export function resetGeminiAppBackoffForTests(cacheDir?: string): void {
   if (cacheDir) {
-    geminiAppBackoffUntilByCacheDir.delete(cacheDir);
+    geminiAppBackoffByCacheDir.delete(cacheDir);
   } else {
-    geminiAppBackoffUntilByCacheDir.clear();
+    geminiAppBackoffByCacheDir.clear();
   }
+}
+
+function resolveGeminiAppCookieFingerprint(userHome: string, fdaGranted: boolean): string {
+  const explicitHeaderFile = process.env.OPL_GEMINI_APP_HEADER_FILE?.trim();
+  const headerPath =
+    explicitHeaderFile || path.join(userHome, '.config/opl-fleet/gemini-app-header.txt');
+  try {
+    const st = fs.statSync(headerPath);
+    if (st.isFile() && st.size > 0) {
+      return `header:${st.mtimeMs}:${st.size}`;
+    }
+  } catch {
+    // optional header file absent
+  }
+
+  if (fdaGranted) {
+    const safariCookiesPath = path.join(
+      userHome,
+      'Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies',
+    );
+    try {
+      const st = fs.statSync(safariCookiesPath);
+      if (st.isFile() && st.size > 0 && st.size <= 16 * 1024 * 1024) {
+        return `safari:${st.mtimeMs}:${st.size}`;
+      }
+    } catch {
+      // ignore missing/unreadable Safari cookies
+    }
+  }
+  return 'none';
+}
+
+export interface RefreshFuelQuotaOptions {
+  force?: boolean;
 }
 
 async function syncGeminiAppNativeSidecar(
   userHome: string,
   cacheDir: string,
   fdaGranted: boolean,
+  options?: RefreshFuelQuotaOptions,
 ): Promise<boolean> {
+  const force = options?.force === true;
   const nowMs = Date.now();
-  const backoffUntil = geminiAppBackoffUntilByCacheDir.get(cacheDir) ?? 0;
-  if (nowMs < backoffUntil) {
-    return false;
+  const sourceFingerprint = resolveGeminiAppCookieFingerprint(userHome, fdaGranted);
+  const existingBackoff = geminiAppBackoffByCacheDir.get(cacheDir);
+  if (existingBackoff) {
+    if (!force && existingBackoff.sourceFingerprint === sourceFingerprint && nowMs < existingBackoff.untilMs) {
+      return false;
+    }
+    geminiAppBackoffByCacheDir.delete(cacheDir);
   }
 
   const sidecarFile = path.join(cacheDir, 'gemini_app.json');
-  try {
-    const existingStat = fs.statSync(sidecarFile);
-    if (
-      existingStat.isFile() &&
-      existingStat.size > 0 &&
-      nowMs - existingStat.mtimeMs >= 0 &&
-      nowMs - existingStat.mtimeMs < GEMINI_APP_SIDECAR_FRESH_WINDOW_MS
-    ) {
-      return true;
+  if (!force) {
+    try {
+      const existingStat = fs.statSync(sidecarFile);
+      const ageMs = nowMs - existingStat.mtimeMs;
+      if (
+        existingStat.isFile() &&
+        existingStat.size > 0 &&
+        ageMs >= -5_000 &&
+        ageMs < GEMINI_APP_SIDECAR_FRESH_WINDOW_MS
+      ) {
+        return true;
+      }
+    } catch {
+      // sidecar absent; proceed to fetch
     }
-  } catch {
-    // sidecar absent; proceed to fetch
   }
 
   const setBackoff = (ms: number): false => {
-    geminiAppBackoffUntilByCacheDir.set(cacheDir, Date.now() + ms);
+    geminiAppBackoffByCacheDir.set(cacheDir, {
+      untilMs: Date.now() + ms,
+      sourceFingerprint,
+    });
     return false;
   };
 
@@ -6078,7 +6127,7 @@ async function syncGeminiAppNativeSidecar(
 
       const result = parseGeminiWebGraphQLResponse(body);
       if (result.status === 'ok') {
-        geminiAppBackoffUntilByCacheDir.delete(cacheDir);
+        geminiAppBackoffByCacheDir.delete(cacheDir);
         return writeFuelSidecarAtomically(cacheDir, 'gemini_app.json', result.payload);
       }
       if (result.status === 'retry_next_account') {
@@ -6104,14 +6153,17 @@ async function syncGeminiAppNativeSidecar(
  * Fail-open background sync for `~/.local/state/opl-fleet/fuel-plugins/{antigravity,codex,gemini_app}.json`
  * (native protocol collectors first, with optional `codexbar` cache merge fallback).
  */
-export async function refreshFuelQuotaCacheOnce(userHome = home()): Promise<boolean> {
+export async function refreshFuelQuotaCacheOnce(
+  userHome = home(),
+  options?: RefreshFuelQuotaOptions,
+): Promise<boolean> {
   const cacheDir = path.join(userHome, '.local/state/opl-fleet/fuel-plugins');
   const fdaGranted = hasLocalFullDiskAccess(userHome);
 
   const [agyOk, codexOk, geminiOk] = await Promise.all([
     syncAntigravityNativeSidecar(userHome, cacheDir).catch(() => false),
     syncCodexOAuthNativeSidecar(userHome, cacheDir).catch(() => false),
-    syncGeminiAppNativeSidecar(userHome, cacheDir, fdaGranted).catch(() => false),
+    syncGeminiAppNativeSidecar(userHome, cacheDir, fdaGranted, options).catch(() => false),
   ]);
 
   const nativeSucceeded = new Set<string>();

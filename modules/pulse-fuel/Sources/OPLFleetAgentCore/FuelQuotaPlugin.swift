@@ -123,12 +123,15 @@ public protocol FuelQuotaPlugin: Sendable {
   var supportedProviderIDs: Set<String> { get }
   func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot?
   func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot?
+  func invalidateCache()
 }
 
 public extension FuelQuotaPlugin {
   func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
     nil
   }
+
+  func invalidateCache() {}
 }
 
 // MARK: - 1. Native Codex Session JSONL Plugin (Zero External Dependencies)
@@ -302,6 +305,10 @@ public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
     let probed = Self.probeRunningLocalServers(homeDirectory: homeDirectory, now: now)
     cache.store(snapshot: probed, now: now)
     return probed
+  }
+
+  public func invalidateCache() {
+    cache.invalidate()
   }
 
   public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
@@ -973,6 +980,12 @@ private final class ProbeMemoCache: @unchecked Sendable {
     guard !lastGood.snapshot.hasAllWindowsExpired(at: now) else { return nil }
     return lastGood.snapshot.withStaleState(isStale: true, now: now)
   }
+
+  func invalidate() {
+    lock.lock()
+    entry = nil
+    lock.unlock()
+  }
 }
 
 // MARK: - 3. CodexBar CLI & Non-TCC Snapshot Plugin (Optional, Strictly Separated, Fail-Open)
@@ -1093,6 +1106,10 @@ public struct CodexBarQuotaPlugin: FuelQuotaPlugin {
       Self.persistCLICacheAtomically(cliData, to: cliCacheFileURL())
     }
     return parsedMap[providerID]?.hasWindows == true ? parsedMap[providerID] : nil
+  }
+
+  public func invalidateCache() {
+    CodexBarCLIMemoCache.shared.invalidate(key: homeDirectory.standardizedFileURL.path)
   }
 
   public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
@@ -1537,6 +1554,12 @@ private final class CodexBarCLIMemoCache: @unchecked Sendable {
     entries[key] = Entry(snapshots: snapshots, expiresAt: now.addingTimeInterval(ttl))
     lock.unlock()
   }
+
+  func invalidate(key: String) {
+    lock.lock()
+    entries.removeValue(forKey: key)
+    lock.unlock()
+  }
 }
 
 // MARK: - 3B. Native Codex OAuth Usage Plugin (Read-Only auth.json -> wham/usage, Fail-Open)
@@ -1564,6 +1587,10 @@ public struct CodexOAuthQuotaPlugin: FuelQuotaPlugin {
     self.enableLiveNetworkProbe =
       enableLiveNetworkProbe ?? (codexHome.standardizedFileURL == defaultCodexHome)
     self.customFetcher = customFetcher
+  }
+
+  public func invalidateCache() {
+    CodexOAuthMemoCache.shared.invalidate(homeKey: codexHome.standardizedFileURL.path)
   }
 
   public func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
@@ -1761,6 +1788,13 @@ private final class CodexOAuthMemoCache: @unchecked Sendable {
     guard !entry.snapshot.hasAllWindowsExpired(at: now) else { return nil }
     return entry.snapshot.withStaleState(isStale: true, now: now)
   }
+
+  func invalidate(homeKey: String) {
+    let prefix = homeKey + "#"
+    lock.lock()
+    entries = entries.filter { !$0.key.hasPrefix(prefix) && $0.key != homeKey }
+    lock.unlock()
+  }
 }
 
 // MARK: - 3C. Native Gemini App Web Quota Plugin (Safari / Optional Header -> GEMINI_WEB_GRAPHQL)
@@ -1807,17 +1841,23 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
     self.customFetcher = customFetcher
   }
 
+  public func invalidateCache() {
+    GeminiWebMemoCache.shared.invalidate(homeKey: homeDirectory.standardizedFileURL.path)
+  }
+
   public func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
     guard providerID == FuelProviderID.geminiApp else { return nil }
     guard customFetcher != nil || enableLiveNetworkProbe else { return nil }
 
-    let cacheKey = homeDirectory.standardizedFileURL.path
+    let homeKey = homeDirectory.standardizedFileURL.path
+    let cookieFingerprint = resolveCookieSourceFingerprint()
+    let cacheKey = "\(homeKey)#\(cookieFingerprint)"
     if let cached = GeminiWebMemoCache.shared.lookup(key: cacheKey, now: now) {
       if let snap = cached.snapshot, snap.hasWindows {
         return snap.withStaleState(isStale: snap.isStale, now: now)
       }
       if !cached.signedOut,
-        let stale = GeminiWebMemoCache.shared.lookupLastGood(key: cacheKey, now: now)
+        let stale = GeminiWebMemoCache.shared.lookupLastGood(homeKey: homeKey, now: now)
       {
         return stale
       }
@@ -1890,6 +1930,7 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
     if let resolved, resolved.hasWindows {
       GeminiWebMemoCache.shared.storeSuccess(
         key: cacheKey,
+        homeKey: homeKey,
         snapshot: resolved,
         ttl: refreshInterval,
         now: now
@@ -1901,18 +1942,23 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
     }
 
     if explicitSignedOut {
-      GeminiWebMemoCache.shared.clearLastGood(key: cacheKey, ttl: backoffSeconds, now: now)
+      GeminiWebMemoCache.shared.clearLastGood(
+        key: cacheKey,
+        homeKey: homeKey,
+        ttl: backoffSeconds,
+        now: now
+      )
       return nil
     }
 
     GeminiWebMemoCache.shared.storeFailureBackoff(key: cacheKey, ttl: backoffSeconds, now: now)
-    return GeminiWebMemoCache.shared.lookupLastGood(key: cacheKey, now: now)
+    return GeminiWebMemoCache.shared.lookupLastGood(homeKey: homeKey, now: now)
   }
 
   public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
     guard providerID == FuelProviderID.geminiApp else { return nil }
-    let cacheKey = homeDirectory.standardizedFileURL.path
-    return GeminiWebMemoCache.shared.lookupLastGood(key: cacheKey, now: now)
+    let homeKey = homeDirectory.standardizedFileURL.path
+    return GeminiWebMemoCache.shared.lookupLastGood(homeKey: homeKey, now: now)
   }
 
   private static func persistSidecarAtomically(
@@ -1961,15 +2007,47 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
     }
   }
 
-  private func resolveCookieHeader() -> String? {
+  private func resolvedHeaderFileURL() -> URL {
     let envHeader = ProcessInfo.processInfo.environment["OPL_GEMINI_APP_HEADER_FILE"]?
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    let headerURL: URL
     if let envHeader, !envHeader.isEmpty {
-      headerURL = URL(fileURLWithPath: NSString(string: envHeader).expandingTildeInPath)
-    } else {
-      headerURL = homeDirectory.appendingPathComponent(".config/opl-fleet/gemini-app-header.txt")
+      return URL(fileURLWithPath: NSString(string: envHeader).expandingTildeInPath)
     }
+    return homeDirectory.appendingPathComponent(".config/opl-fleet/gemini-app-header.txt")
+  }
+
+  private func resolveCookieSourceFingerprint() -> String {
+    let headerURL = resolvedHeaderFileURL()
+    if FileManager.default.fileExists(atPath: headerURL.path),
+      let vals = try? headerURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+      let size = vals.fileSize,
+      size > 0
+    {
+      let mtime = vals.contentModificationDate?.timeIntervalSince1970 ?? 0
+      return "header:\(mtime):\(size)"
+    }
+
+    if Self.hasSilentFullDiskAccess(homeDirectory: homeDirectory) {
+      let safariCookiesURL = homeDirectory.appendingPathComponent(
+        "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"
+      )
+      if FileManager.default.fileExists(atPath: safariCookiesURL.path),
+        let vals = try? safariCookiesURL.resourceValues(
+          forKeys: [.contentModificationDateKey, .fileSizeKey]
+        ),
+        let size = vals.fileSize,
+        size > 0,
+        size <= 16 * 1024 * 1024
+      {
+        let mtime = vals.contentModificationDate?.timeIntervalSince1970 ?? 0
+        return "safari:\(mtime):\(size)"
+      }
+    }
+    return "none"
+  }
+
+  private func resolveCookieHeader() -> String? {
+    let headerURL = resolvedHeaderFileURL()
     if FileManager.default.fileExists(atPath: headerURL.path),
       let text = (try? String(contentsOf: headerURL, encoding: .utf8))?
         .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2485,7 +2563,7 @@ private final class GeminiWebMemoCache: @unchecked Sendable {
 
   private let lock = NSLock()
   private var entries: [String: Entry] = [:]
-  private var lastGoodByKey: [String: (snapshot: FuelQuotaPluginSnapshot, observedAt: Date)] = [:]
+  private var lastGoodByHome: [String: (snapshot: FuelQuotaPluginSnapshot, observedAt: Date)] = [:]
 
   func lookup(key: String, now: Date) -> (snapshot: FuelQuotaPluginSnapshot?, signedOut: Bool)? {
     lock.lock()
@@ -2496,13 +2574,14 @@ private final class GeminiWebMemoCache: @unchecked Sendable {
 
   func storeSuccess(
     key: String,
+    homeKey: String,
     snapshot: FuelQuotaPluginSnapshot,
     ttl: TimeInterval,
     now: Date
   ) {
     lock.lock()
     entries[key] = Entry(snapshot: snapshot, signedOut: false, expiresAt: now.addingTimeInterval(ttl))
-    lastGoodByKey[key] = (snapshot, now)
+    lastGoodByHome[homeKey] = (snapshot, now)
     lock.unlock()
   }
 
@@ -2518,26 +2597,34 @@ private final class GeminiWebMemoCache: @unchecked Sendable {
 
   func clearLastGood(
     key: String,
+    homeKey: String,
     ttl: TimeInterval,
     now: Date
   ) {
     lock.lock()
-    lastGoodByKey.removeValue(forKey: key)
+    lastGoodByHome.removeValue(forKey: homeKey)
     entries[key] = Entry(snapshot: nil, signedOut: true, expiresAt: now.addingTimeInterval(ttl))
     lock.unlock()
   }
 
   func lookupLastGood(
-    key: String,
+    homeKey: String,
     now: Date,
     maxAge: TimeInterval = maxStaleSnapshotAgeSeconds
   ) -> FuelQuotaPluginSnapshot? {
     lock.lock()
     defer { lock.unlock() }
-    guard let entry = lastGoodByKey[key] else { return nil }
+    guard let entry = lastGoodByHome[homeKey] else { return nil }
     guard now.timeIntervalSince(entry.observedAt) <= maxAge else { return nil }
     guard !entry.snapshot.hasAllWindowsExpired(at: now) else { return nil }
     return entry.snapshot.withStaleState(isStale: true, now: now)
+  }
+
+  func invalidate(homeKey: String) {
+    let prefix = homeKey + "#"
+    lock.lock()
+    entries = entries.filter { !$0.key.hasPrefix(prefix) && $0.key != homeKey }
+    lock.unlock()
   }
 }
 

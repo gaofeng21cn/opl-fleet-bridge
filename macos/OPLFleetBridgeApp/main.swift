@@ -27,6 +27,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
     @Published private(set) var approvedCount = 0
     @Published private(set) var launchAtLogin = false
     @Published private(set) var provisioningMcp = false
+    @Published private(set) var isManualRefreshing = false
     @Published var notificationsEnabled = FleetBridgeNotificationRouter.shared.notificationsEnabled
 
     private let autoApprover = GeminiAutoApprover()
@@ -50,6 +51,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
     private var hostWork: Task<Void, Never>?
     private var provisioningWork: Task<Void, Never>?
     private var restartWork: Task<Void, Never>?
+    private var manualRefreshTask: Task<Void, Never>?
     private var actionMessageDismissTask: Task<Void, Never>?
     private var isQuitting = false
     private var pendingDaemonRestart = false
@@ -483,6 +485,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
 
     private struct DaemonMetadata: Decodable {
         let pid: Int32
+        let version: String?
         let http_mcp_url: String?
     }
 
@@ -558,10 +561,22 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         FleetBridgeRuntime.isOutdatedUpgradePath(path, bundlePath: Bundle.main.bundleURL.path)
     }
 
-    private func isOutdatedDaemon(pid: pid_t) -> Bool {
+    private func isOutdatedDaemon(_ meta: DaemonMetadata) -> Bool {
+        let pid = meta.pid
         guard let script = daemonScript(pid: pid),
               !script.hasPrefix(FleetBridgeRuntime.legacyHostPath) else { return false }
         if isOutdated(script) { return true }
+        let bundlePath = Bundle.main.bundleURL.path
+        if bundlePath == FleetBridgeRuntime.installedBundlePath,
+           script.hasPrefix(bundlePath + "/Contents/"),
+           let expectedVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !expectedVersion.isEmpty,
+           let runningVersion = meta.version?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !runningVersion.isEmpty,
+           runningVersion != expectedVersion {
+            return true
+        }
         // After an atomic swap argv may retain the canonical path while the loaded Node binary moved.
         return FleetBridgeRuntime.executablePath(pid: pid).map {
             $0.hasSuffix("/Contents/Helpers/node") && isOutdated($0)
@@ -634,7 +649,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
             let activePid = slots[slotID]?.pid
             let oldHelper = activePid.flatMap { helperPath(plugin, pid: $0) }.map(isOutdated) ?? false
             if plugin == .fleetHost, !legacyHost {
-                if oldHelper || daemonMetadata.map({ isOutdatedDaemon(pid: $0.pid) }) == true {
+                if oldHelper || daemonMetadata.map({ isOutdatedDaemon($0) }) == true {
                     pendingDaemonRestart = true
                 }
                 if let summary = reconcileDaemonRestart(hostPid: activePid) {
@@ -1454,6 +1469,67 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         }
     }
 
+    func triggerManualRefresh() {
+        guard !isManualRefreshing else { return }
+        isManualRefreshing = true
+        let startedAt = Date()
+
+        refreshHostSettings()
+        servicePlugins.refreshNow { [weak self] in
+            guard let self else { return }
+            self.reconcile(self.bus.readPreferences())
+        }
+        if state.enabledPlugins.contains(.pulseFuel) {
+            try? bus.enqueueAction(FleetBridgeActionCommand(targetSlot: .agent, action: "refresh_fuel"))
+        }
+        if state.enabledPlugins.contains(.gateway),
+           state.gatewayPayload?.signedIn == true,
+           state.gatewayPayload?.isBusy != true {
+            try? bus.enqueueAction(FleetBridgeActionCommand(targetSlot: .gateway, action: "refresh_gateway"))
+        }
+        reconcile(bus.readPreferences())
+
+        let nodeExe = bundledNode
+        let companionDir = companion
+        let bridgeStateDir = stateDir
+        let baseEnv: [String: String] = {
+            guard let nodeExe else { return [:] }
+            var env = makeProcess(nodeExe, []).environment ?? [:]
+            env["OPL_BRIDGE_STATE_DIR"] = bridgeStateDir
+            return env
+        }()
+
+        manualRefreshTask?.cancel()
+        manualRefreshTask = Task { @MainActor [weak self] in
+            if let nodeExe,
+               FileManager.default.isExecutableFile(atPath: nodeExe.path),
+               FileManager.default.fileExists(atPath: companionDir.appendingPathComponent("src/remote-compute.ts").path) {
+                let script = "import { refreshFuelQuotaCacheOnce, probeFleetNodesForBridge } from './src/remote-compute.ts'; await Promise.allSettled([refreshFuelQuotaCacheOnce(undefined, { force: true }), probeFleetNodesForBridge(process.env.OPL_BRIDGE_STATE_DIR)]);"
+                _ = await Task.detached(priority: .userInitiated) {
+                    EmbeddedLifecycle.captureProcessOutput(
+                        nodeExe,
+                        arguments: ["--input-type=module", "-e", script],
+                        environment: baseEnv,
+                        currentDirectoryURL: companionDir,
+                        timeoutSeconds: 15.0
+                    )
+                }.value
+            }
+
+            guard let self else { return }
+            if self.state.enabledPlugins.contains(.pulseFuel) {
+                try? self.bus.enqueueAction(FleetBridgeActionCommand(targetSlot: .agent, action: "refresh_fuel"))
+            }
+            let elapsed = Date().timeIntervalSince(startedAt)
+            if elapsed < 0.55 {
+                try? await Task.sleep(nanoseconds: UInt64((0.55 - elapsed) * 1_000_000_000))
+            }
+            self.refreshHostSettings()
+            self.reconcile(self.bus.readPreferences())
+            self.isManualRefreshing = false
+        }
+    }
+
     private func scheduleImmediateBridgeProbe(delays: [Double]) {
         guard let nodeExe = bundledNode else { return }
         let companionDir = companion
@@ -1695,14 +1771,9 @@ struct BridgeView: View {
             onToggleCooperation: { _ in },
             onSelectStripMode: app.selectStripMode,
             onToggleNotifications: app.setNotifications,
-            onRefresh: {
-                app.refreshHostSettings()
-                app.servicePlugins.refreshNow {
-                    app.reconcile(app.bus.readPreferences())
-                }
-                app.reconcile(app.bus.readPreferences())
-            },
+            onRefresh: { app.triggerManualRefresh() },
             onQuit: { app.requestUserQuit() },
+            isRefreshing: app.isManualRefreshing,
             preferencesBus: app.bus,
             pluginStatus: app.pluginStatus,
             onPluginsChanged: app.reconcile,

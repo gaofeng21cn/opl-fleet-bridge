@@ -195,6 +195,12 @@ public struct DualTrackFuelCollector: Sendable {
     return nil
   }
 
+  public func invalidateQuotaCaches() {
+    for plugin in plugins {
+      plugin.invalidateCache()
+    }
+  }
+
   // MARK: - Codex
 
   private func collectCodexFuel(

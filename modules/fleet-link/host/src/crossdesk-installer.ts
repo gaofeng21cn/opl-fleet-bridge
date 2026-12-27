@@ -942,17 +942,24 @@ export class CrossDeskInstaller {
     }
 
     let released = false;
+    let inFlightRenewal: Promise<void> | undefined;
     const renewTimer = setInterval(() => {
-      if (released) return;
-      void (async () => {
+      if (released || inFlightRenewal) return;
+      const renewal = (async () => {
         const current = await this.readLockRecord();
         if (released || current?.lockId !== lockId) return;
         const t = this.now();
+        if (released) return;
         await this.writeLockAtomically({
           ...nextRecord,
           leaseExpiresAtMs: t + this.lockLeaseMs,
         }).catch(() => {});
-      })();
+      })().finally(() => {
+        if (inFlightRenewal === renewal) {
+          inFlightRenewal = undefined;
+        }
+      });
+      inFlightRenewal = renewal;
     }, this.lockRenewMs);
     renewTimer.unref?.();
 
@@ -962,6 +969,9 @@ export class CrossDeskInstaller {
         if (released) return;
         released = true;
         clearInterval(renewTimer);
+        if (inFlightRenewal) {
+          await inFlightRenewal.catch(() => {});
+        }
         const current = await this.readLockRecord();
         if (current?.lockId === lockId) {
           await rm(lockPath, { force: true }).catch(() => {});

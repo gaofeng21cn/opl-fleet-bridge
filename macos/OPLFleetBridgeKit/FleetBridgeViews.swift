@@ -200,6 +200,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
     public let onToggleNotifications: (Bool) -> Void
     public let notificationsEnabled: Bool
     public let onRefresh: () -> Void
+    public let isRefreshing: Bool
     public let onPluginsChanged: ((FleetBridgePreferences) -> Void)?
     public let onToggleServicePlugin: ((String, Bool) -> Void)?
     public let onRestartServicePlugin: ((String) -> Void)?
@@ -234,6 +235,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         onToggleNotifications: @escaping (Bool) -> Void,
         onRefresh: @escaping () -> Void,
         onQuit: @escaping () -> Void,
+        isRefreshing: Bool = false,
         preferencesBus: FleetBridgeBus = FleetBridgeBus(),
         pluginStatus: [FleetBridgePluginID: String] = [:],
         onPluginsChanged: ((FleetBridgePreferences) -> Void)? = nil,
@@ -278,6 +280,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         self.onSelectStripMode = onSelectStripMode
         self.onToggleNotifications = onToggleNotifications
         self.onRefresh = onRefresh
+        self.isRefreshing = isRefreshing
         self.onQuit = onQuit
         self.extraDiagnostics = extraDiagnostics()
     }
@@ -832,24 +835,34 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                 }
 
                 Button(action: onRefresh) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 27, height: 27)
-                        .background(
-                            isDark ? Color.white.opacity(0.07) : Color.white,
-                            in: Circle()
-                        )
-                        .overlay {
-                            Circle()
-                                .strokeBorder(
-                                    isDark ? Color.white.opacity(0.09) : Color(red: 0.84, green: 0.87, blue: 0.92),
-                                    lineWidth: 0.65
-                                )
-                        }
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isRefreshing)) { context in
+                        let angle = isRefreshing
+                            ? (context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.8) / 0.8) * 360.0
+                            : 0.0
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(isRefreshing ? Color.accentColor : Color.secondary)
+                            .rotationEffect(.degrees(angle))
+                            .frame(width: 27, height: 27)
+                            .background(
+                                isDark ? Color.white.opacity(0.07) : Color.white,
+                                in: Circle()
+                            )
+                            .overlay {
+                                Circle()
+                                    .strokeBorder(
+                                        isRefreshing
+                                            ? Color.accentColor.opacity(0.45)
+                                            : (isDark ? Color.white.opacity(0.09) : Color(red: 0.84, green: 0.87, blue: 0.92)),
+                                        lineWidth: 0.65
+                                    )
+                            }
+                    }
                 }
                 .buttonStyle(.plain)
-                .help("立即刷新全部状态")
+                .disabled(isRefreshing)
+                .accessibilityLabel(isRefreshing ? "正在刷新全部状态" : "立即刷新全部状态")
+                .help(isRefreshing ? "正在刷新全部状态…" : "立即刷新全部状态")
             }
         }
         .padding(.horizontal, 14)
