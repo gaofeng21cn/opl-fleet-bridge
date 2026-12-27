@@ -288,13 +288,25 @@ final class GatewayCompanionStore: ObservableObject {
         var quotas: [GatewayGroupQuotaItem] = []
         for (slug, meta) in state.managedGroupKeys.sorted(by: { $0.key < $1.key }) {
             let preserved = meta.preservedAttributes
-            let unlimited = preserved?["unlimited_quota"]?.boolValue
-                ?? preserved?["unlimitedQuota"]?.boolValue
-                ?? (preserved?["remain_quota"] == nil && preserved?["quota"] == nil)
-            let remainRaw = preserved?["remain_quota"]?.doubleValue
-                ?? preserved?["remainQuota"]?.doubleValue
+            let unlimited = !GatewayManagedKey.hasPositiveQuotaLimit(in: preserved)
             let usedRaw = preserved?["used_quota"]?.doubleValue
                 ?? preserved?["usedQuota"]?.doubleValue
+                ?? preserved?["quota_used"]?.doubleValue
+                ?? preserved?["quotaUsed"]?.doubleValue
+            let explicitRemain = preserved?["remain_quota"]?.doubleValue
+                ?? preserved?["remainQuota"]?.doubleValue
+            let totalQuota = preserved?["quota"]?.doubleValue
+                ?? preserved?["quota_limit"]?.doubleValue
+                ?? preserved?["quotaLimit"]?.doubleValue
+            let remainRaw: Double? = {
+                if let explicitRemain {
+                    return explicitRemain
+                }
+                if let totalQuota, totalQuota > 0 {
+                    return max(0, totalQuota - (usedRaw ?? 0))
+                }
+                return nil
+            }()
             let normalizeQuota: (Double?) -> Double? = { val in
                 guard let val, val >= 0 else { return nil }
                 return val > 10_000 ? (val / 500_000.0) : val

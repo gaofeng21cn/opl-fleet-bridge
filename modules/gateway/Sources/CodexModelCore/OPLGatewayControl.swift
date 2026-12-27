@@ -1115,8 +1115,8 @@ public final class OPLGatewayCoordinator: @unchecked Sendable {
                 }) {
                     return (hostMatch, false)
                 }
-                if adoptExistingInGroup, let firstActive = groupActiveKeys.first {
-                    return (firstActive, false)
+                if adoptExistingInGroup, let adoptable = groupActiveKeys.first(where: \.isEligibleForGroupAdoption) {
+                    return (adoptable, false)
                 }
             }
             let minted = try await client.createKey(

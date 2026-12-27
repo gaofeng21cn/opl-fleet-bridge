@@ -47,7 +47,7 @@ public struct CodexAdapter: AgentTargetAdapter {
     public func planDiff(context: AgentDistributionContext) throws -> AgentPlanDiff {
         let status = detectInstalled()
         let enabled = context.gatewayState.isAgentEnabled(targetID)
-        let apiKey = context.key(forGroupSlug: "codex")
+        let apiKey = resolvedKeyForApply(context: context)
         let models = context.gatewayState.effectiveModels(forGroupSlug: "codex")
 
         guard !enabled || apiKey != nil else {
@@ -89,7 +89,7 @@ public struct CodexAdapter: AgentTargetAdapter {
 
     public func applyAtomicallyWithBackup(context: AgentDistributionContext) throws -> AgentApplyResult {
         let enabled = context.gatewayState.isAgentEnabled(targetID)
-        let apiKey = context.key(forGroupSlug: "codex")
+        let apiKey = resolvedKeyForApply(context: context)
         if enabled && apiKey == nil {
             return AgentApplyResult(
                 targetID: targetID,
@@ -203,6 +203,33 @@ public struct CodexAdapter: AgentTargetAdapter {
             return .officialSubscription
         }
         return gflab != nil ? .officialSubscription : .unconfigured
+    }
+
+    private func existingSameOriginCodexKey(inferenceOrigin: String) -> String? {
+        guard FileManager.default.fileExists(atPath: configTOMLURL.path),
+              let content = try? String(contentsOf: configTOMLURL, encoding: .utf8),
+              let root = try? TOMLTable(string: content),
+              let gflab = root["model_providers"]?.tomlValue.table?["gflab"]?.tomlValue.table,
+              let baseURL = gflab["base_url"]?.tomlValue.string,
+              let token = gflab["experimental_bearer_token"]?.tomlValue.string else {
+            return nil
+        }
+        let normalizedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        let expectedV1 = "\(inferenceOrigin.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")))/v1".lowercased()
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalizedBase == expectedV1, !trimmedToken.isEmpty else {
+            return nil
+        }
+        return trimmedToken
+    }
+
+    private func resolvedKeyForApply(context: AgentDistributionContext) -> String? {
+        if context.preserveExistingTargetKeys,
+           let preserved = existingSameOriginCodexKey(inferenceOrigin: context.gatewayState.inferenceOrigin) {
+            return preserved
+        }
+        return context.key(forGroupSlug: "codex")
     }
 
     private func resolveEffectiveCodexKey(context: AgentDistributionContext) -> String? {
@@ -477,7 +504,7 @@ public struct ClaudeCodeAdapter: AgentTargetAdapter {
     public func planDiff(context: AgentDistributionContext) throws -> AgentPlanDiff {
         let status = detectInstalled()
         let enabled = context.gatewayState.isAgentEnabled(targetID)
-        let apiKey = context.key(forGroupSlug: "claude")
+        let apiKey = resolvedKeyForApply(context: context)
         let models = context.gatewayState.effectiveModels(forGroupSlug: "claude")
 
         guard !enabled || apiKey != nil else {
@@ -517,7 +544,7 @@ public struct ClaudeCodeAdapter: AgentTargetAdapter {
 
     public func applyAtomicallyWithBackup(context: AgentDistributionContext) throws -> AgentApplyResult {
         let enabled = context.gatewayState.isAgentEnabled(targetID)
-        let apiKey = context.key(forGroupSlug: "claude")
+        let apiKey = resolvedKeyForApply(context: context)
         if enabled && apiKey == nil {
             return AgentApplyResult(
                 targetID: targetID,
@@ -627,6 +654,34 @@ public struct ClaudeCodeAdapter: AgentTargetAdapter {
             return .gatewayActive
         }
         return .officialSubscription
+    }
+
+    private func existingSameOriginClaudeKey(inferenceOrigin: String) -> String? {
+        guard FileManager.default.fileExists(atPath: settingsURL.path),
+              let data = try? Data(contentsOf: settingsURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let env = root["env"] as? [String: Any],
+              let baseURL = env["ANTHROPIC_BASE_URL"] as? String,
+              let token = env["ANTHROPIC_AUTH_TOKEN"] as? String else {
+            return nil
+        }
+        let normalizedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        let expectedOrigin = inferenceOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard normalizedBase == expectedOrigin, !trimmedToken.isEmpty else {
+            return nil
+        }
+        return trimmedToken
+    }
+
+    private func resolvedKeyForApply(context: AgentDistributionContext) -> String? {
+        if context.preserveExistingTargetKeys,
+           let preserved = existingSameOriginClaudeKey(inferenceOrigin: context.gatewayState.inferenceOrigin) {
+            return preserved
+        }
+        return context.key(forGroupSlug: "claude")
     }
 
     private func resolveEffectiveClaudeKey(context: AgentDistributionContext) -> String? {
@@ -757,7 +812,7 @@ public struct DeepSeekHarnessAdapter: AgentTargetAdapter {
     public func planDiff(context: AgentDistributionContext) throws -> AgentPlanDiff {
         let status = detectInstalled()
         let enabled = context.gatewayState.isAgentEnabled(targetID)
-        let apiKey = context.key(forGroupSlug: "deepseek")
+        let apiKey = resolvedKeyForApply(context: context)
         let models = resolvedDeepSeekModels(from: context)
 
         guard !enabled || apiKey != nil else {
@@ -798,7 +853,7 @@ public struct DeepSeekHarnessAdapter: AgentTargetAdapter {
 
     public func applyAtomicallyWithBackup(context: AgentDistributionContext) throws -> AgentApplyResult {
         let enabled = context.gatewayState.isAgentEnabled(targetID)
-        let apiKey = context.key(forGroupSlug: "deepseek")
+        let apiKey = resolvedKeyForApply(context: context)
         if enabled && apiKey == nil {
             return AgentApplyResult(
                 targetID: targetID,
@@ -933,24 +988,38 @@ public struct DeepSeekHarnessAdapter: AgentTargetAdapter {
         return .officialSubscription
     }
 
+    private func existingCredentialsDeepSeekKey() -> String? {
+        guard let text = try? String(contentsOf: credentialsURL, encoding: .utf8) else {
+            return nil
+        }
+        for line in text.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("DEEPSEEK_API_KEY:") {
+                var value = String(trimmed.dropFirst("DEEPSEEK_API_KEY:".count))
+                    .trimmingCharacters(in: .whitespaces)
+                if (value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'")) {
+                    value = String(value.dropFirst().dropLast())
+                }
+                if !value.isEmpty { return value }
+            }
+        }
+        return nil
+    }
+
+    private func resolvedKeyForApply(context: AgentDistributionContext) -> String? {
+        if context.preserveExistingTargetKeys,
+           currentRoutingMode() == .gatewayActive,
+           let preserved = existingCredentialsDeepSeekKey() {
+            return preserved
+        }
+        return context.key(forGroupSlug: "deepseek")
+    }
+
     private func resolveEffectiveDeepSeekKey(context: AgentDistributionContext) -> String? {
         if let fromVault = context.key(forGroupSlug: "deepseek") {
             return fromVault
         }
-        if let text = try? String(contentsOf: credentialsURL, encoding: .utf8) {
-            for line in text.components(separatedBy: "\n") {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("DEEPSEEK_API_KEY:") {
-                    var value = String(trimmed.dropFirst("DEEPSEEK_API_KEY:".count))
-                        .trimmingCharacters(in: .whitespaces)
-                    if (value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'")) {
-                        value = String(value.dropFirst().dropLast())
-                    }
-                    if !value.isEmpty { return value }
-                }
-            }
-        }
-        return nil
+        return existingCredentialsDeepSeekKey()
     }
 
     private func buildPlannedWrites(

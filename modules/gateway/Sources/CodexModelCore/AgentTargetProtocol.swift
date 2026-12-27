@@ -296,6 +296,7 @@ public struct AgentDistributionContext: Sendable {
     public let gatewayState: GatewayMetadataState
     public let groupKeys: [String: String]
     public let environmentPaths: AgentEnvironmentPaths
+    public let preserveExistingTargetKeys: Bool
     /// Optional fault-injection callback invoked mid-transaction for testing automatic rollback.
     public let faultInjector: (@Sendable (URL) throws -> Void)?
 
@@ -303,11 +304,13 @@ public struct AgentDistributionContext: Sendable {
         gatewayState: GatewayMetadataState,
         groupKeys: [String: String],
         environmentPaths: AgentEnvironmentPaths,
+        preserveExistingTargetKeys: Bool = false,
         faultInjector: (@Sendable (URL) throws -> Void)? = nil
     ) {
         self.gatewayState = gatewayState
         self.groupKeys = groupKeys
         self.environmentPaths = environmentPaths
+        self.preserveExistingTargetKeys = preserveExistingTargetKeys
         self.faultInjector = faultInjector
     }
 
@@ -671,6 +674,7 @@ public struct AgentDistributionOrchestrator: Sendable {
     public func makeContext(
         overrideState: GatewayMetadataState? = nil,
         groupSlugs: Set<String>? = nil,
+        preserveExistingTargetKeys: Bool = false,
         faultInjector: (@Sendable (URL) throws -> Void)? = nil
     ) -> AgentDistributionContext {
         let state = overrideState ?? metadataStore.load()
@@ -697,6 +701,7 @@ public struct AgentDistributionOrchestrator: Sendable {
             gatewayState: state,
             groupKeys: groupKeys,
             environmentPaths: environmentPaths,
+            preserveExistingTargetKeys: preserveExistingTargetKeys,
             faultInjector: faultInjector
         )
     }
@@ -718,7 +723,8 @@ public struct AgentDistributionOrchestrator: Sendable {
     /// an uninstalled or failing target never blocks other targets.
     public func apply(
         targets: [AgentTargetID] = AgentTargetID.allCases,
-        onlyInstalled: Bool = false
+        onlyInstalled: Bool = false,
+        preserveExistingTargetKeys: Bool = false
     ) -> [AgentApplyResult] {
         var state = metadataStore.load()
         let adaptersWithStatus = targets.map { id -> (AgentTargetID, any AgentTargetAdapter, Bool) in
@@ -729,7 +735,8 @@ public struct AgentDistributionOrchestrator: Sendable {
         let activeTargets = adaptersWithStatus.filter(\.2).map(\.0)
         let context = makeContext(
             overrideState: state,
-            groupSlugs: Set(activeTargets.flatMap(\.requiredGroupSlugs))
+            groupSlugs: Set(activeTargets.flatMap(\.requiredGroupSlugs)),
+            preserveExistingTargetKeys: preserveExistingTargetKeys
         )
         var results: [AgentApplyResult] = []
 
@@ -840,7 +847,7 @@ public struct AgentDistributionOrchestrator: Sendable {
         let orderedTargets = AgentTargetID.allCases.filter {
             affectedSet.contains($0) && state.isAgentEnabled($0)
         }
-        let results = apply(targets: orderedTargets, onlyInstalled: true)
+        let results = apply(targets: orderedTargets, onlyInstalled: true, preserveExistingTargetKeys: true)
         let anyFailed = results.contains { $0.status == "failed" }
         if !anyFailed {
             var latest = metadataStore.load()
