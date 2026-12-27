@@ -357,6 +357,80 @@ public struct GatewayManagedKey: Equatable, Sendable {
         self.raw = raw
     }
 
+    public var hasQuotaLimit: Bool {
+        Self.hasPositiveQuotaLimit(in: raw)
+    }
+
+    public var isEligibleForGroupAdoption: Bool {
+        status.lowercased() == "active"
+            && !hasQuotaLimit
+            && !Self.isRestrictedAutomationKeyName(name)
+            && !Self.hasNonEmptyIPRestriction(in: raw)
+            && !Self.hasExplicitExpiration(in: raw)
+    }
+
+    public static func hasPositiveQuotaLimit(in attributes: [String: JSONValue]?) -> Bool {
+        guard let attributes else { return false }
+        let windowRateKeys = [
+            "rate_limit_5h", "rate_limit_1d", "rate_limit_7d",
+            "rateLimit5h", "rateLimit1d", "rateLimit7d"
+        ]
+        for key in windowRateKeys {
+            if let value = attributes[key]?.doubleValue, value > 0 {
+                return true
+            }
+        }
+        if attributes["unlimited_quota"]?.boolValue == true
+            || attributes["unlimitedQuota"]?.boolValue == true {
+            return false
+        }
+        let hardQuotaKeys = [
+            "quota", "quota_limit", "quotaLimit",
+            "remain_quota", "remainQuota"
+        ]
+        for key in hardQuotaKeys {
+            if let value = attributes[key]?.doubleValue, value > 0 {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func isRestrictedAutomationKeyName(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        let pattern = #"(?:^|[^a-z0-9])(ci|ci/cd|cicd|github[\s_-]*actions|gitlab[\s_-]*ci|actions[\s_-]*runner|automation)(?:$|[^a-z0-9])"#
+        return lower.range(of: pattern, options: .regularExpression) != nil
+    }
+
+    public static func hasNonEmptyIPRestriction(in attributes: [String: JSONValue]?) -> Bool {
+        guard let attributes else { return false }
+        for key in ["ip_whitelist", "ipWhitelist"] {
+            guard let val = attributes[key] else { continue }
+            if let list = val.arrayValue, !list.isEmpty {
+                return true
+            }
+            if let str = val.stringValue, !str.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func hasExplicitExpiration(in attributes: [String: JSONValue]?) -> Bool {
+        guard let attributes else { return false }
+        for key in ["expires_at", "expiresAt"] {
+            guard let val = attributes[key], val != .null else { continue }
+            if let str = val.stringValue, !str.isEmpty {
+                return true
+            }
+            if let num = val.doubleValue, num > 0 {
+                return true
+            }
+        }
+        return false
+    }
+
     public func toMetadata(groupSlug: String, now: Date = Date()) -> GatewayManagedKeyMetadata {
         var sanitizedRaw = raw
         sanitizedRaw.removeValue(forKey: "key")

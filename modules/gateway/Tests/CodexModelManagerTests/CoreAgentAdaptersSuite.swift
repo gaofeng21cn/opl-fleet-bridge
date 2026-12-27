@@ -170,4 +170,91 @@ struct CoreAgentAdaptersSuite {
         #expect(batchResults[0].status == "failed")
         #expect(batchResults[1].status == "no_change")
     }
+
+    @Test("Model whitelist sync preserves manual same-origin Codex key while explicit apply overwrites")
+    func verifyModelSyncPreservesManualCodexKey() throws {
+        let fx = try IsolatedAdapterSandbox()
+        defer { fx.cleanup() }
+
+        try FileManager.default.createDirectory(at: fx.envPaths.codexHome, withIntermediateDirectories: true)
+        let orchestrator = fx.makeOrchestrator()
+        let vaultKey = try #require(orchestrator.makeContext().key(forGroupSlug: "codex"))
+        let manualKey = SyntheticTestFixture.key("manual")
+        let configURL = fx.envPaths.codexHome.appendingPathComponent("config.toml")
+
+        let sameOriginTOML = """
+        model_provider = "gflab"
+        model_catalog_json = "\(fx.envPaths.codexMergedCatalog.path)"
+
+        [model_providers.gflab]
+        name = "gflab"
+        base_url = "https://gateway.medopl.com/v1"
+        wire_api = "responses"
+        experimental_bearer_token = "\(manualKey)"
+        requires_openai_auth = true
+        """ + "\n"
+        try Data(sameOriginTOML.utf8).write(to: configURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+
+        var state = fx.metadataStore.load()
+        state.pendingModelChanges = [
+            GatewayModelWhitelistDiff(
+                groupSlug: "codex",
+                groupDisplayName: "Codex",
+                addedModels: ["gpt-6.3-astra"],
+                removedModels: [],
+                previousModels: ["gpt-6.2-sol"],
+                currentModels: ["gpt-6.2-sol", "gpt-6.3-astra"],
+                affectedTargets: [.codex]
+            )
+        ]
+        try fx.metadataStore.save(state)
+
+        // Whitelist sync preserves manual same-origin key and clears pendingModelChanges
+        let syncResults = orchestrator.syncAffectedAgentsForPendingModelChanges()
+        #expect(syncResults.count == 1)
+        #expect(syncResults[0].status == "no_change")
+        let afterSync = try TOMLTable(string: String(contentsOf: configURL, encoding: .utf8))
+        #expect(afterSync["model_providers"]?.tomlValue.table?["gflab"]?.tomlValue.table?["experimental_bearer_token"]?.tomlValue.string == manualKey)
+        #expect(fx.metadataStore.load().pendingModelChanges.isEmpty)
+
+        // Explicit apply (preserveExistingTargetKeys == false) writes vault key
+        let explicitResults = orchestrator.apply(targets: [.codex], onlyInstalled: true)
+        #expect(explicitResults.count == 1)
+        #expect(explicitResults[0].status == "applied")
+        let afterExplicit = try TOMLTable(string: String(contentsOf: configURL, encoding: .utf8))
+        #expect(afterExplicit["model_providers"]?.tomlValue.table?["gflab"]?.tomlValue.table?["experimental_bearer_token"]?.tomlValue.string == vaultKey)
+
+        // Different base_url does NOT preserve foreign token during model sync
+        let differentOriginTOML = """
+        model_provider = "gflab"
+
+        [model_providers.gflab]
+        name = "gflab"
+        base_url = "https://other.example.org/v1"
+        wire_api = "responses"
+        experimental_bearer_token = "\(manualKey)"
+        requires_openai_auth = true
+        """
+        try Data(differentOriginTOML.utf8).write(to: configURL)
+        var state2 = fx.metadataStore.load()
+        state2.pendingModelChanges = [
+            GatewayModelWhitelistDiff(
+                groupSlug: "codex",
+                groupDisplayName: "Codex",
+                addedModels: ["gpt-6.3-astra"],
+                removedModels: [],
+                previousModels: [],
+                currentModels: ["gpt-6.3-astra"],
+                affectedTargets: [.codex]
+            )
+        ]
+        try fx.metadataStore.save(state2)
+
+        let diffOriginSync = orchestrator.syncAffectedAgentsForPendingModelChanges()
+        #expect(diffOriginSync.count == 1)
+        #expect(diffOriginSync[0].status == "applied")
+        let afterDiffOrigin = try TOMLTable(string: String(contentsOf: configURL, encoding: .utf8))
+        #expect(afterDiffOrigin["model_providers"]?.tomlValue.table?["gflab"]?.tomlValue.table?["experimental_bearer_token"]?.tomlValue.string == vaultKey)
+    }
 }

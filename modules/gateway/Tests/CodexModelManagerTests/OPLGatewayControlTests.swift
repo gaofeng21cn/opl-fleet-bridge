@@ -457,4 +457,98 @@ struct OPLGatewayControlTests {
         let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
         #expect((perms & 0o777) == 0o600)
     }
+
+    @Test("Auto-adopt skips quota-limited, CI-named, IP-restricted, and expiring keys")
+    func autoAdoptSkipsRestrictedKeys() async throws {
+        // Direct predicate checks
+        #expect(GatewayManagedKey.hasPositiveQuotaLimit(in: ["quota": .int(0)]) == false)
+        #expect(GatewayManagedKey.hasPositiveQuotaLimit(in: ["quota": .double(10.0)]) == true)
+        #expect(GatewayManagedKey.hasPositiveQuotaLimit(in: ["rate_limit_1d": .int(5)]) == true)
+        #expect(GatewayManagedKey.hasPositiveQuotaLimit(in: ["unlimited_quota": .bool(true), "quota": .int(100)]) == false)
+        #expect(GatewayManagedKey.isRestrictedAutomationKeyName("Codex · GitHub Actions CI") == true)
+        #expect(GatewayManagedKey.isRestrictedAutomationKeyName("Official Codex") == false)
+        #expect(GatewayManagedKey.isRestrictedAutomationKeyName("Primary-CI-Runner") == true)
+        #expect(GatewayManagedKey.isRestrictedAutomationKeyName("automation key") == true)
+        #expect(GatewayManagedKey.isRestrictedAutomationKeyName("social-media") == false)
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        let quotaKey = SyntheticTestFixture.key("qlimit")
+        let ciKey = SyntheticTestFixture.key("ciname")
+        let ipKey = SyntheticTestFixture.key("iponly")
+        let expKey = SyntheticTestFixture.key("expiry")
+        let goodKey = SyntheticTestFixture.key("unlimt")
+        let mintedKey = SyntheticTestFixture.key("minted")
+
+        final class KeyListBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: [[String: Any]]
+            init(_ initial: [[String: Any]]) { value = initial }
+            func get() -> [[String: Any]] { lock.lock(); defer { lock.unlock() }; return value }
+            func set(_ next: [[String: Any]]) { lock.lock(); defer { lock.unlock() }; value = next }
+        }
+        let listBox = KeyListBox([
+            ["id": 10, "name": "Limited Key", "key": quotaKey, "status": "active", "group_id": 3, "quota": 10],
+            ["id": 11, "name": "Codex · GitHub Actions CI", "key": ciKey, "status": "active", "group_id": 3, "quota": 0],
+            ["id": 12, "name": "Office Key", "key": ipKey, "status": "active", "group_id": 3, "quota": 0, "ip_whitelist": ["203.0.113.10"]],
+            ["id": 13, "name": "Temp Key", "key": expKey, "status": "active", "group_id": 3, "quota": 0, "expires_at": "2027-01-01T00:00:00Z"],
+            ["id": 14, "name": "Primary Codex", "key": goodKey, "status": "active", "group_id": 3, "quota": 0, "rate_limit_1d": 0]
+        ])
+
+        let transport = MockGatewayTransport { request in
+            let path = request.url!.path
+            switch (request.httpMethod ?? "GET", path) {
+            case ("GET", "/api/v1/keys"):
+                return (200, ["code": 0, "data": ["keys": listBox.get()]])
+            case ("POST", "/api/v1/keys"):
+                let body = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as? [String: Any] ?? [:]
+                return (200, [
+                    "code": 0,
+                    "data": [
+                        "id": 99,
+                        "name": body["name"] as? String ?? "minted",
+                        "key": mintedKey,
+                        "status": "active",
+                        "group_id": 3,
+                        "quota": 0
+                    ]
+                ])
+            default:
+                return (404, ["code": 404])
+            }
+        }
+
+        let secretStore = InMemorySecretStore()
+        try secretStore.writeSession(GatewaySession(accessToken: "tok", refreshToken: "ref"))
+        let metadataStore = GatewayMetadataStore(fileURL: tempDir.appendingPathComponent("gateway-state.json"))
+        try metadataStore.save(GatewayMetadataState(
+            hostIdentifier: "workstation",
+            availableGroups: [GatewayAvailableGroup(id: "3", slug: "codex", label: "Codex")]
+        ))
+
+        let coordinator = OPLGatewayCoordinator(
+            secretStore: secretStore,
+            metadataStore: metadataStore,
+            transport: transport
+        )
+
+        // Scenario 1: skips limited/CI/IP/expiring keys and adopts unlimited key #14
+        let first = try await coordinator.claimOrCreateGroupKey(groupSlug: "codex", adoptExistingInGroup: true)
+        #expect(first.created == false)
+        #expect(first.metadata.keyId == "14")
+        #expect(try secretStore.readGroupKey("codex") == goodKey)
+
+        // Scenario 2: only restricted/CI keys remain -> mints a fresh host key instead of adopting
+        listBox.set([
+            ["id": 10, "name": "Limited Key", "key": quotaKey, "status": "active", "group_id": 3, "quota": 10],
+            ["id": 11, "name": "Codex · GitHub Actions CI", "key": ciKey, "status": "active", "group_id": 3, "quota": 0]
+        ])
+
+        let second = try await coordinator.claimOrCreateGroupKey(groupSlug: "codex", adoptExistingInGroup: true)
+        #expect(second.created == true)
+        #expect(second.metadata.keyId == "99")
+        #expect(try secretStore.readGroupKey("codex") == mintedKey)
+    }
 }
