@@ -130,6 +130,72 @@ final class MonitorStoreSourceTests: XCTestCase {
     )
   }
 
+  func testMigratesLegacyStandaloneAgentCockpitPreferencesOnce() throws {
+    let isolated = try OPLIsolatedTestDefaults(prefix: "opl-fleet-agent-migration-tests")
+    let defaults = isolated.defaults
+    defer { isolated.cleanup() }
+
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("opl-fleet-legacy-cockpit-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let manualEndpoint = ["ht", "tp", "://", "192.168.1.170:8787"].joined()
+    let legacyDomain: [String: Any] = [
+      "ambientOpsEnabled": true,
+      "ambientOpsAutoDiscover": false,
+      "ambientOpsManualURL": manualEndpoint,
+      "ambientOpsInstanceID": "ao-5fe778791a09f38c",
+      "ambientOpsPet": "none",
+    ]
+
+    let store = MonitorStore(
+      codexHome: root.appendingPathComponent("codex", isDirectory: true),
+      antigravityBrainRoots: [root.appendingPathComponent("agy/brain", isDirectory: true)],
+      userDefaults: defaults,
+      legacyAmbientDefaults: legacyDomain,
+      enableGatewayIntegration: false
+    )
+
+    XCTAssertTrue(store.ambientEnabled)
+    XCTAssertFalse(store.ambientAutoDiscover)
+    XCTAssertEqual(store.ambientManualURL, manualEndpoint)
+    XCTAssertEqual(store.ambientPet, .none)
+
+    store.setAmbientAutoDiscover(true)
+    let reloaded = MonitorStore(
+      codexHome: root.appendingPathComponent("codex", isDirectory: true),
+      antigravityBrainRoots: [root.appendingPathComponent("agy/brain", isDirectory: true)],
+      userDefaults: defaults,
+      legacyAmbientDefaults: legacyDomain,
+      enableGatewayIntegration: false
+    )
+    XCTAssertTrue(reloaded.ambientAutoDiscover)
+  }
+
+  func testLegacyMigrationRejectsFalseAutoDiscoverWhenManualURLIsEmpty() throws {
+    let isolated = try OPLIsolatedTestDefaults(prefix: "opl-fleet-agent-migration-tests")
+    let defaults = isolated.defaults
+    defer { isolated.cleanup() }
+
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("opl-fleet-legacy-empty-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let store = MonitorStore(
+      codexHome: root.appendingPathComponent("codex", isDirectory: true),
+      antigravityBrainRoots: [root.appendingPathComponent("agy/brain", isDirectory: true)],
+      userDefaults: defaults,
+      legacyAmbientDefaults: [
+        "ambientOpsAutoDiscover": false,
+        "ambientOpsManualURL": "   ",
+      ],
+      enableGatewayIntegration: false
+    )
+
+    XCTAssertTrue(store.ambientAutoDiscover)
+    XCTAssertEqual(store.ambientManualURL, "")
+  }
+
   private func writeCodexLog(in codexHome: URL, now: Date, total: Int64) throws {
     let sessions = codexHome.appendingPathComponent("sessions", isDirectory: true)
     try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)

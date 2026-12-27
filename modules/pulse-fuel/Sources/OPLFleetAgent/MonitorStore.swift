@@ -82,12 +82,14 @@ final class MonitorStore: ObservableObject {
   private static let ambientManualURLDefaultsKey = "ambientOpsManualURL"
   private static let ambientInstanceIDDefaultsKey = "ambientOpsInstanceID"
   private static let ambientPetDefaultsKey = "ambientOpsPet"
+  private static let legacyAmbientMigrationDefaultsKey = "ambientOpsLegacySettingsMigratedV1"
 
   init(
     codexHome: URL = SessionScanner.defaultCodexHome(),
     antigravityBrainRoots: [URL] = AntigravitySessionScanner.defaultBrainRoots(),
     geminiTasksURL: URL? = nil,
     userDefaults: UserDefaults = .standard,
+    legacyAmbientDefaults: [String: Any]? = nil,
     enableGatewayIntegration: Bool = true,
     enableFleetBridgeIntegration: Bool? = nil,
     fleetBridgeBus: FleetBridgeBus = FleetBridgeBus(),
@@ -112,6 +114,23 @@ final class MonitorStore: ObservableObject {
     let resolvedKeychain = ambientKeychain ?? AmbientOpsKeychain()
     self.ambientKeychain = resolvedKeychain
     self.gatewayStatusClient = gatewayStatusClient
+
+    let effectiveLegacyDefaults: [String: Any]?
+    if let legacyAmbientDefaults {
+      effectiveLegacyDefaults = legacyAmbientDefaults
+    } else if userDefaults === UserDefaults.standard,
+      Bundle.main.bundleIdentifier != AmbientOpsMachineIdentity.defaultsDomain
+    {
+      effectiveLegacyDefaults = UserDefaults.standard.persistentDomain(
+        forName: AmbientOpsMachineIdentity.defaultsDomain
+      )
+    } else {
+      effectiveLegacyDefaults = nil
+    }
+    Self.migrateLegacyAmbientDefaultsIfNeeded(
+      into: userDefaults,
+      from: effectiveLegacyDefaults
+    )
 
     let sharedPrefs = fleetBridgeBus.readPreferences()
     self.bridgeCooperationEnabled = sharedPrefs.cooperationEnabled
@@ -199,6 +218,61 @@ final class MonitorStore: ObservableObject {
       )
       refreshLaunchAtLoginStatus()
       configureAmbientDiscovery()
+    }
+  }
+
+  static func migrateLegacyAmbientDefaultsIfNeeded(
+    into target: UserDefaults,
+    from legacy: [String: Any]?
+  ) {
+    guard !target.bool(forKey: legacyAmbientMigrationDefaultsKey),
+      let legacy
+    else { return }
+    defer {
+      target.set(true, forKey: legacyAmbientMigrationDefaultsKey)
+    }
+
+    if target.object(forKey: ambientEnabledDefaultsKey) == nil,
+      let enabled = legacy[ambientEnabledDefaultsKey] as? Bool
+    {
+      target.set(enabled, forKey: ambientEnabledDefaultsKey)
+    }
+
+    let rawManual =
+      (legacy[ambientManualURLDefaultsKey] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let hasValidLegacyManual = AmbientOpsManualEndpoint.resolve(rawManual) != nil
+    if target.object(forKey: ambientManualURLDefaultsKey) == nil,
+      hasValidLegacyManual
+    {
+      target.set(rawManual, forKey: ambientManualURLDefaultsKey)
+    }
+
+    if target.object(forKey: ambientAutoDiscoverDefaultsKey) == nil,
+      let autoDiscover = legacy[ambientAutoDiscoverDefaultsKey] as? Bool
+    {
+      let effectiveManual =
+        target.string(forKey: ambientManualURLDefaultsKey)?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if autoDiscover || AmbientOpsManualEndpoint.resolve(effectiveManual) != nil {
+        target.set(autoDiscover, forKey: ambientAutoDiscoverDefaultsKey)
+      }
+    }
+
+    if target.object(forKey: ambientInstanceIDDefaultsKey) == nil,
+      let instanceID = (legacy[ambientInstanceIDDefaultsKey] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+      !instanceID.isEmpty
+    {
+      target.set(instanceID, forKey: ambientInstanceIDDefaultsKey)
+    }
+
+    if target.object(forKey: ambientPetDefaultsKey) == nil,
+      let pet = (legacy[ambientPetDefaultsKey] as? String)?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+      !pet.isEmpty
+    {
+      target.set(pet, forKey: ambientPetDefaultsKey)
     }
   }
 
