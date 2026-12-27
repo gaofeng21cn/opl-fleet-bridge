@@ -97,6 +97,7 @@ export interface DaemonRpcRequest {
   approval_policy?: McpApprovalPolicy;
   auto_approve_ui?: boolean;
   targets?: ProvisionClientId[];
+  force?: boolean;
 }
 
 export interface DaemonRpcResponse {
@@ -572,6 +573,17 @@ export async function startAgentDaemon({
             remote_tool_names: remoteToolNames,
           },
         };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { id: req.id ?? null, ok: false, error: message };
+      }
+    }
+    if (req.action === 'refresh_fuel_quota') {
+      try {
+        const refreshed = await refreshFuelQuotaCacheOnce(undefined, {
+          force: req.force !== false,
+        });
+        return { id: req.id ?? null, ok: true, result: { refreshed } };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         return { id: req.id ?? null, ok: false, error: message };

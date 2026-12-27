@@ -51,6 +51,7 @@ final class MonitorStore: ObservableObject {
   private var ambientConflictDetector = AmbientOpsIdentityConflictDetector()
   private var runtimeIdentityMigrationCount = 0
   private var pendingRefresh = false
+  private var pendingQuotaCacheInvalidation = false
   private var refreshLoop: Task<Void, Never>?
   private var bridgeWatcher: FleetBridgeDirectoryWatcher?
   private var bridgeHeartbeatLoop: Task<Void, Never>?
@@ -500,7 +501,7 @@ final class MonitorStore: ObservableObject {
   private func applyBridgeAction(_ cmd: FleetBridgeActionCommand) {
     switch cmd.action {
     case "refresh_fuel":
-      Task { await self.refresh() }
+      Task { await self.forceRefresh() }
     case "set_metric_window":
       if let raw = cmd.arguments["window"], let win = MetricWindow(rawValue: raw) {
         setMetricWindow(win)
@@ -556,7 +557,7 @@ final class MonitorStore: ObservableObject {
         guard let self else { return }
         defer { self.bridgeDelivery = nil }
         let count = await self.fleetBridgeBus.processActions(for: .agent) { cmd in
-          if cmd.action == "refresh_fuel" { await self.refresh() }
+          if cmd.action == "refresh_fuel" { await self.forceRefresh() }
           else { self.applyBridgeAction(cmd) }
         }
         if count > 0 { self.updateBridgeAgentPayload(now: Date()) }
@@ -768,6 +769,11 @@ final class MonitorStore: ObservableObject {
     }
   }
 
+  func forceRefresh(now: Date? = nil) async {
+    pendingQuotaCacheInvalidation = true
+    await refresh(now: now)
+  }
+
   func refresh(now: Date? = nil) async {
     if isRefreshing {
       pendingRefresh = true
@@ -778,6 +784,8 @@ final class MonitorStore: ObservableObject {
 
     repeat {
       pendingRefresh = false
+      let shouldInvalidateQuotaCaches = pendingQuotaCacheInvalidation
+      pendingQuotaCacheInvalidation = false
       let effectiveNow = now ?? Date()
       let multi = await scanner.refresh(now: effectiveNow)
       snapshot = multi.combined
@@ -789,7 +797,10 @@ final class MonitorStore: ObservableObject {
       let collector = self.fuelCollector
       let taskCounter = self.geminiAppTaskCounter
       let offMainFuel = await Task.detached(priority: .utility) {
-        (
+        if shouldInvalidateQuotaCaches {
+          collector.invalidateQuotaCaches()
+        }
+        return (
           collector.collect(gatewayRoutingModes: routingModes, now: effectiveNow),
           taskCounter.activeSessionCount(now: effectiveNow)
         )

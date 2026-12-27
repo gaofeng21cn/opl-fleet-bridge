@@ -21,6 +21,7 @@ import {
   refreshFuelQuotaCacheOnce,
   remoteTools,
   remoteToolTimeout,
+  resetGeminiAppBackoffForTests,
   resetWakeGuardForTests,
 } from '../src/remote-compute.ts';
 import {
@@ -2330,4 +2331,122 @@ test('host=auto with allow_wake=true scales out to wake offline secondary CUDA h
 
   await remoteCall('remote_job_kill', { host: fleetId, job_id: job1.job_id });
   await remoteCall('remote_job_kill', { host: secondId, job_id: job2.job_id });
+});
+
+test('refreshFuelQuotaCacheOnce invalidates Gemini App backoff on cookie mtime update and supports force refresh', async (t) => {
+  resetGeminiAppBackoffForTests();
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-gemini-refresh-'));
+  const cfgDir = path.join(tmpHome, '.config/opl-fleet');
+  fs.mkdirSync(cfgDir, { recursive: true });
+  const headerFile = path.join(cfgDir, 'gemini-app-header.txt');
+  fs.writeFileSync(headerFile, 'SID=expired-session; __Secure-1PSID=expired-psid\n', 'utf8');
+  const t0 = new Date('2026-12-26T05:00:00Z');
+  fs.utimesSync(headerFile, t0, t0);
+
+  const prevFetch = globalThis.fetch;
+  const prevHeaderEnv = process.env.OPL_GEMINI_APP_HEADER_FILE;
+  delete process.env.OPL_GEMINI_APP_HEADER_FILE;
+
+  let geminiFetchCalls = 0;
+  let mode: 'signed_out' | 'ok_initial' | 'ok_forced' = 'signed_out';
+  const resets5h = new Date(Date.now() + 3 * 3600_000).toISOString();
+  const resets7d = new Date(Date.now() + 5 * 86_400_000).toISOString();
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!url.includes('GEMINI_WEB_GRAPHQL')) {
+      return new Response('not found', { status: 404 });
+    }
+    geminiFetchCalls += 1;
+    if (mode === 'signed_out') {
+      return new Response(JSON.stringify([{ data: { viewer: null }, path: [] }]), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    const used5h = mode === 'ok_forced' ? 0.12 : 0.25;
+    const used7d = mode === 'ok_forced' ? 0.34 : 0.22;
+    return new Response(
+      JSON.stringify([
+        {
+          data: {
+            viewer: {
+              if_can_see_usage_limits: {
+                rpcs: {
+                  getUsageInfo: {
+                    pools: [
+                      {
+                        poolType: 'GXU_FIVE_HOURLY',
+                        percentageUsed: used5h,
+                        gxu: { windowRefreshesAt: resets5h },
+                      },
+                      {
+                        poolType: 'GXU_WEEKLY',
+                        percentageUsed: used7d,
+                        gxu: { windowRefreshesAt: resets7d },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+          path: [],
+        },
+      ]),
+      {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      },
+    );
+  }) as typeof globalThis.fetch;
+
+  t.after(() => {
+    globalThis.fetch = prevFetch;
+    if (prevHeaderEnv === undefined) {
+      delete process.env.OPL_GEMINI_APP_HEADER_FILE;
+    } else {
+      process.env.OPL_GEMINI_APP_HEADER_FILE = prevHeaderEnv;
+    }
+    resetGeminiAppBackoffForTests();
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  });
+
+  // 1. Expired cookie enters backoff; immediate retry with unchanged mtime skips network
+  await refreshFuelQuotaCacheOnce(tmpHome);
+  assert.equal(geminiFetchCalls, 1);
+  const sidecarPath = path.join(tmpHome, '.local/state/opl-fleet/fuel-plugins/gemini_app.json');
+  assert.equal(fs.existsSync(sidecarPath), false);
+
+  await refreshFuelQuotaCacheOnce(tmpHome);
+  assert.equal(geminiFetchCalls, 1);
+
+  // 2. Updating cookie file mtime/size immediately breaks backoff without waiting 5 minutes
+  mode = 'ok_initial';
+  fs.writeFileSync(
+    headerFile,
+    'SID=fresh-session; __Secure-1PSID=fresh-psid; __Secure-1PSIDTS=fresh-ts\n',
+    'utf8',
+  );
+  const t1 = new Date('2026-12-26T05:01:00Z');
+  fs.utimesSync(headerFile, t1, t1);
+
+  const refreshedAfterLogin = await refreshFuelQuotaCacheOnce(tmpHome);
+  assert.equal(refreshedAfterLogin, true);
+  assert.equal(geminiFetchCalls, 2);
+  assert.equal(fs.existsSync(sidecarPath), true);
+  const initialSidecar = JSON.parse(fs.readFileSync(sidecarPath, 'utf8'));
+  assert.ok(Math.abs(initialSidecar.primary.usedPercent - 25) < 0.01);
+
+  // 3. Routine poll within 150s fresh window skips network, while { force: true } re-fetches immediately
+  mode = 'ok_forced';
+  await refreshFuelQuotaCacheOnce(tmpHome);
+  assert.equal(geminiFetchCalls, 2);
+
+  const forcedOk = await refreshFuelQuotaCacheOnce(tmpHome, { force: true });
+  assert.equal(forcedOk, true);
+  assert.equal(geminiFetchCalls, 3);
+  const forcedSidecar = JSON.parse(fs.readFileSync(sidecarPath, 'utf8'));
+  assert.ok(Math.abs(forcedSidecar.primary.usedPercent - 12) < 0.01);
+  assert.ok(Math.abs(forcedSidecar.secondary.usedPercent - 34) < 0.01);
 });

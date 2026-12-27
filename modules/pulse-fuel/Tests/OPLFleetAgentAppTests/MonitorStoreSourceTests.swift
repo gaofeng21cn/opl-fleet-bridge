@@ -196,6 +196,70 @@ final class MonitorStoreSourceTests: XCTestCase {
     XCTAssertEqual(store.ambientManualURL, "")
   }
 
+  func testForceRefreshInvalidatesFuelPluginCaches() async throws {
+    let root = FileManager.default.temporaryDirectory
+      .appendingPathComponent("monitor-store-force-refresh-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let codexHome = root.appendingPathComponent("codex", isDirectory: true)
+    let agyBrain = root.appendingPathComponent("brain", isDirectory: true)
+    let suiteName = "MonitorStoreForceRefresh-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    final class CountingQuotaPlugin: FuelQuotaPlugin, @unchecked Sendable {
+      let pluginID = "counting-test"
+      let supportedProviderIDs: Set<String> = [FuelProviderID.geminiApp]
+      var invalidateCount = 0
+      var fetchCount = 0
+
+      func invalidateCache() {
+        invalidateCount += 1
+      }
+
+      func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+        fetchCount += 1
+        return FuelQuotaPluginSnapshot(
+          pluginID: pluginID,
+          primaryWindow: SubscriptionRateWindow(
+            label: "5h 会话窗口",
+            usedPercent: 20,
+            resetsAt: now.addingTimeInterval(3600),
+            resetHint: "1h 0m 后重置"
+          ),
+          secondaryWindow: nil,
+          observedAt: now,
+          accountHint: nil
+        )
+      }
+    }
+
+    let plugin = CountingQuotaPlugin()
+    let collector = DualTrackFuelCollector(
+      homeDirectory: root,
+      codexHome: codexHome,
+      enableLiveAntigravityServerProbe: false,
+      plugins: [plugin]
+    )
+    let store = MonitorStore(
+      codexHome: codexHome,
+      antigravityBrainRoots: [agyBrain],
+      userDefaults: defaults,
+      legacyAmbientDefaults: [:],
+      enableGatewayIntegration: false,
+      fuelCollector: collector
+    )
+
+    let now = Date(timeIntervalSince1970: 1_798_350_000)
+    await store.refresh(now: now)
+    XCTAssertEqual(plugin.invalidateCount, 0)
+    XCTAssertGreaterThanOrEqual(plugin.fetchCount, 1)
+
+    await store.forceRefresh(now: now.addingTimeInterval(5))
+    XCTAssertEqual(plugin.invalidateCount, 1)
+    XCTAssertGreaterThanOrEqual(plugin.fetchCount, 2)
+  }
+
   private func writeCodexLog(in codexHome: URL, now: Date, total: Int64) throws {
     let sessions = codexHome.appendingPathComponent("sessions", isDirectory: true)
     try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: true)
