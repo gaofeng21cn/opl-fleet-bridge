@@ -210,7 +210,7 @@ public static class OplFleetAgentProtocol
     public const string ProductName = "OPL Fleet Agent";
     public const string GatewayProductName = "OPL Fleet Gateway";
     public const string GatewayShortName = "Fleet Gateway";
-    public const string DefaultAgentVersion = "1.2.11";
+    public const string DefaultAgentVersion = "1.2.12";
     public static string AgentVersion => ResolveAgentVersion();
 
     public static string ResolveAgentVersion(
