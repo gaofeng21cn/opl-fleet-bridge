@@ -4,6 +4,7 @@ import OPLMacMenuBarKit
 
 public enum ServicePluginCategory: String, Codable, CaseIterable, Identifiable, Sendable {
     case infrastructure = "infrastructure"
+    case telemetry = "telemetry"
     case daemon = "daemon"
     case personal = "personal"
     case scheduled = "scheduled"
@@ -13,6 +14,7 @@ public enum ServicePluginCategory: String, Codable, CaseIterable, Identifiable, 
     public var title: String {
         switch self {
         case .infrastructure: return "基础设施"
+        case .telemetry: return "遥测上报"
         case .daemon: return "常驻服务"
         case .personal: return "本机工具"
         case .scheduled: return "定时任务"
@@ -22,9 +24,10 @@ public enum ServicePluginCategory: String, Codable, CaseIterable, Identifiable, 
     public var sortOrder: Int {
         switch self {
         case .infrastructure: return 0
-        case .daemon: return 1
-        case .personal: return 2
-        case .scheduled: return 3
+        case .telemetry: return 1
+        case .daemon: return 2
+        case .personal: return 3
+        case .scheduled: return 4
         }
     }
 }
@@ -267,6 +270,7 @@ public struct ServicePluginManifest: Codable, Equatable, Identifiable, Sendable 
         }
         switch category {
         case .infrastructure: return "server.rack"
+        case .telemetry: return "antenna.radiowaves.left.and.right"
         case .daemon: return "bolt.horizontal.circle"
         case .personal: return "wrench.and.screwdriver"
         case .scheduled: return "clock.arrow.circlepath"

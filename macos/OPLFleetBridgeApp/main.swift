@@ -36,6 +36,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
     private var statusItem: NSStatusItem?
     private var pendingURLTab: FleetBridgeTab?
     private var pendingOpenMatrix = false
+    private var pendingMatrixURLs: [URL] = []
     private var timer: Timer?
     private var signalSource: DispatchSourceSignal?
     private var directoryWatcher: FleetBridgeDirectoryWatcher?
@@ -167,6 +168,13 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
             pendingOpenMatrix = false
             openMatrixViewport()
         }
+        if !pendingMatrixURLs.isEmpty {
+            let queued = pendingMatrixURLs
+            pendingMatrixURLs.removeAll()
+            for url in queued {
+                handleMatrixDeepLink(url)
+            }
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -174,6 +182,14 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls {
+            if url.scheme?.lowercased() == MatrixDeepLinkRouter.scheme {
+                if statusItem == nil {
+                    pendingMatrixURLs.append(url)
+                } else {
+                    handleMatrixDeepLink(url)
+                }
+                continue
+            }
             if url.scheme?.lowercased() == "opl-fleet-bridge", url.host?.lowercased() == "matrix" {
                 if statusItem == nil {
                     pendingOpenMatrix = true
@@ -195,6 +211,40 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
                 openTab(tab)
             }
         }
+    }
+
+    private func handleMatrixDeepLink(_ url: URL) {
+        switch MatrixDeepLinkRouter.parseRoute(from: url) {
+        case .failure(let error):
+            reportMatrixDeepLinkFailure(error.userFacingMessage)
+        case .success(.review(let episodeKey)):
+            switch MatrixDeepLinkRouter.buildReviewConsoleURL(episodeKey: episodeKey) {
+            case .success(let reviewURL):
+                NSWorkspace.shared.open(reviewURL)
+            case .failure(let error):
+                reportMatrixDeepLinkFailure(error.userFacingMessage)
+            }
+        case .success(.reveal(let episodeKey)):
+            Task { @MainActor [weak self] in
+                let resolved = await MatrixDeepLinkRouter.resolveRevealTargetURL(episodeKey: episodeKey)
+                switch resolved {
+                case .success(let targetURL):
+                    NSWorkspace.shared.activateFileViewerSelecting([targetURL])
+                case .failure(let error):
+                    self?.reportMatrixDeepLinkFailure(error.userFacingMessage)
+                }
+            }
+        }
+    }
+
+    private func reportMatrixDeepLinkFailure(_ message: String) {
+        showActionError(message)
+        FleetBridgeNotificationRouter.shared.post(
+            dedupKey: "opl-matrix-deeplink-\(UUID().uuidString)",
+            category: .flowAttention,
+            title: "OPL Matrix 审片定位未完成",
+            body: message
+        )
     }
 
     private func syncAutoApproverPublishedState() {
