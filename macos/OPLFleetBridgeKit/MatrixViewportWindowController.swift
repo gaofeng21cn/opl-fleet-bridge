@@ -513,7 +513,9 @@ public final class MatrixViewportWindowController: NSObject, NSWindowDelegate, W
 
         if promotedToRegularPolicy {
             promotedToRegularPolicy = false
-            NSApp.setActivationPolicy(.accessory)
+            if !FleetConsoleWindowController.shared.isWindowOpen {
+                NSApp.setActivationPolicy(.accessory)
+            }
         }
     }
 

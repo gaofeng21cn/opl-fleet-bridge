@@ -1243,6 +1243,13 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                 }
             }
         } moreMenu: {
+            if state.selfSlot != .bridge || state.enabledPlugins.contains(.fleetHost) {
+                Button("打开舰队控制台 (⌘O)…") {
+                    onSendAction(FleetBridgeActionCommand(targetSlot: .host, action: "open_fleet_console"))
+                }
+                .keyboardShortcut("o", modifiers: .command)
+                Divider()
+            }
             if onPluginsChanged != nil {
                 Button("插件管理中心…", action: togglePluginCenter)
                 Divider()
@@ -3696,6 +3703,22 @@ public struct FleetDispatchTabView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 9) {
+            FleetPopoverGPUStripView {
+                onSendAction(
+                    FleetBridgeActionCommand(
+                        targetSlot: .host,
+                        action: "open_fleet_console",
+                        arguments: $0.map { ["tab": $0.rawValue] } ?? [:]
+                    )
+                )
+            }
+            .onAppear {
+                FleetGPUConsoleStore.shared.syncHostPayload(host)
+            }
+            .onChange(of: host) { _, nextHost in
+                FleetGPUConsoleStore.shared.syncHostPayload(nextHost)
+            }
+
             if let host {
                 clusterOverviewHero(host)
 

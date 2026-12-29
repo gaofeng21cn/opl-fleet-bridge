@@ -36,6 +36,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
     private var statusItem: NSStatusItem?
     private var pendingURLTab: FleetBridgeTab?
     private var pendingOpenMatrix = false
+    private var pendingOpenConsoleTab: FleetGPUConsoleTab??
     private var pendingMatrixURLs: [URL] = []
     private var timer: Timer?
     private var signalSource: DispatchSourceSignal?
@@ -168,6 +169,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
             pendingOpenMatrix = false
             openMatrixViewport()
         }
+        if let queuedConsoleTab = pendingOpenConsoleTab {
+            pendingOpenConsoleTab = nil
+            openFleetConsole(tab: queuedConsoleTab)
+        }
         if !pendingMatrixURLs.isEmpty {
             let queued = pendingMatrixURLs
             pendingMatrixURLs.removeAll()
@@ -195,6 +200,19 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
                     pendingOpenMatrix = true
                 } else {
                     openMatrixViewport()
+                }
+                continue
+            }
+            if url.scheme?.lowercased() == "opl-fleet-bridge", url.host?.lowercased() == "console" {
+                let queryTab = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?
+                    .first(where: { $0.name == "tab" })?
+                    .value
+                    .flatMap(FleetGPUConsoleTab.init(rawValue:))
+                if statusItem == nil {
+                    pendingOpenConsoleTab = .some(queryTab)
+                } else {
+                    openFleetConsole(tab: queryTab)
                 }
                 continue
             }
@@ -438,6 +456,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
               now.timeIntervalSince(lastDiskBuildProbedAt) >= 15.0,
               !popover.isShown,
               !MatrixViewportWindowController.shared.isWindowOpen,
+              !FleetConsoleWindowController.shared.isWindowOpen,
               activeJobCount() == 0
         else {
             return
@@ -459,6 +478,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
                     isQuitting: self.isQuitting,
                     isPopoverShown: self.popover.isShown,
                     isMatrixWindowOpen: MatrixViewportWindowController.shared.isWindowOpen,
+                    isConsoleWindowOpen: FleetConsoleWindowController.shared.isWindowOpen,
                     activeJobCount: self.activeJobCount()
                 ) else {
                     return
@@ -804,6 +824,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
             servicePlugins: servicePlugins.statuses
         )
         if state != projected { state = projected }
+        FleetGPUConsoleStore.shared.syncHostPayload(projected.hostPayload)
         updateStatusItem()
     }
 
@@ -983,7 +1004,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         case "launch_link_app": enablePlugin(.fleetLink, tab: .link); return
         case "dismiss_onboarding": setOnboardingDismissed(true); return
         case "reset_onboarding": setOnboardingDismissed(false); return
-        case "toggle_launch_at_login", "open_flow_dashboard",
+        case "toggle_launch_at_login", "open_flow_dashboard", "open_fleet_console",
              "prompt_screen_recording", "open_screen_recording_settings",
              "prompt_accessibility", "open_accessibility_settings",
              "restart_gemini_app", "copy_gemini_zero_popup_prompt":
@@ -1065,6 +1086,9 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
 
     private func handleHostAction(_ command: FleetBridgeActionCommand) {
         switch command.action {
+        case "open_fleet_console":
+            let targetTab = command.arguments["tab"].flatMap(FleetGPUConsoleTab.init(rawValue:))
+            openFleetConsole(tab: targetTab)
         case "open_matrix_wall":
             openMatrixViewport()
         case "restart_daemon":
@@ -1464,6 +1488,14 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         send(FleetBridgeActionCommand(targetSlot: .host, action: action, arguments: arguments))
     }
 
+    private func openFleetConsole(tab: FleetGPUConsoleTab? = nil) {
+        if popover.isShown {
+            popover.performClose(nil)
+        }
+        FleetGPUConsoleStore.shared.syncHostPayload(state.hostPayload)
+        FleetConsoleWindowController.shared.show(tab: tab)
+    }
+
     private func openMatrixViewport() {
         if popover.isShown {
             popover.performClose(nil)
@@ -1675,6 +1707,8 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
             webMenuItem.submenu = webMenu
             menu.addItem(webMenuItem)
         }
+        addHostMenuItem("打开舰队控制台 (⌘O)", "open_fleet_console", key: "o",
+                        enabled: true, to: menu)
         addHostMenuItem("打开算力矩阵视窗（Matrix）", "open_matrix_wall", key: "m",
                         enabled: hostEnabled && daemonIsAlive(), to: menu)
         addHostMenuItem("打开 OPL Flow 看板", "open_flow_dashboard", to: menu)
@@ -1819,6 +1853,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
             autoApproverRunning = false
         }
         servicePlugins.stopAllManagedProcesses()
+        FleetConsoleWindowController.shared.closeIfOpen()
         MatrixViewportWindowController.shared.closeIfOpen()
         timer?.invalidate()
         for plugin in FleetBridgePluginID.allCases where plugin != .fleetHost { stop(plugin) }
@@ -1889,6 +1924,8 @@ struct BridgeView: View {
             maxPopoverHeight: app.popoverHeightLimit
         ) {
             let hostEnabled = app.state.enabledPlugins.contains(.fleetHost)
+            Button("打开舰队控制台 (⌘O)") { app.hostAction("open_fleet_console") }
+                .keyboardShortcut("o", modifiers: .command)
             Button("打开算力矩阵视窗（Matrix）") { app.hostAction("open_matrix_wall") }
                 .disabled(app.state.hostPayload?.daemonAlive != true)
             if geminiInstalled {
