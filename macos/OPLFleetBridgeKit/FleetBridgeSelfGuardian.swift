@@ -151,12 +151,14 @@ public struct FleetBridgeSelfGuardian: Sendable {
         isQuitting: Bool,
         isPopoverShown: Bool,
         isMatrixWindowOpen: Bool,
+        isConsoleWindowOpen: Bool = false,
         activeJobCount: Int
     ) -> Bool {
         guard bundlePath == FleetBridgeRuntime.installedBundlePath,
               !isQuitting,
               !isPopoverShown,
               !isMatrixWindowOpen,
+              !isConsoleWindowOpen,
               activeJobCount == 0,
               onDiskExecutableExists,
               let running = runningBuild?.trimmingCharacters(in: .whitespacesAndNewlines), !running.isEmpty,
