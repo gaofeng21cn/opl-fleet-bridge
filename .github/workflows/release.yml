@@ -114,7 +114,7 @@ jobs:
     name: Build, notarize & verify macOS release
     needs: preflight
     if: ${{ needs.preflight.outputs.run_macos == 'true' }}
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 45
     environment: release
     steps:
@@ -727,7 +727,7 @@ jobs:
 
   verify:
     if: ${{ github.event_name == 'release' && !github.event.release.prerelease }}
-    runs-on: macos-15
+    runs-on: macos-26-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -841,7 +841,11 @@ jobs:
           /usr/bin/codesign --verify --strict cd_x64_dir/opl-crossdesk-host
           /usr/bin/lipo cd_arm64_dir/opl-crossdesk-host -verify_arch arm64
           /usr/bin/lipo cd_x64_dir/opl-crossdesk-host -verify_arch x86_64
-          cd_arm64_dir/opl-crossdesk-host --version | grep -q 'v'
+          if [[ "$(uname -m)" == "arm64" ]]; then
+            cd_arm64_dir/opl-crossdesk-host --version | grep -q 'v'
+          else
+            cd_x64_dir/opl-crossdesk-host --version | grep -q 'v'
+          fi
 
   sync-release-notes:
     needs: verify
