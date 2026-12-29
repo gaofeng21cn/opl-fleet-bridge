@@ -381,6 +381,116 @@ final class BridgePopoverLayoutTests: XCTestCase {
     }
 
     @MainActor
+    func testServicesTabWithWebUIQuickJumpFitsWithinPopoverWidthAndHeight() throws {
+        _ = NSApplication.shared
+        let plugins = [
+            ServicePluginRuntimeStatus(
+                id: "svc-photos",
+                title: "Photo Search (:2283)",
+                summary: "Read-only library",
+                category: .infrastructure,
+                symbol: "photo.stack.fill",
+                driver: .launchd,
+                enabled: true,
+                state: .healthy,
+                detail: "PID 100 · HTTP 200",
+                webURL: "http://127.0.0.1:2283/",
+                webLabel: "Photos Console"
+            ),
+            ServicePluginRuntimeStatus(
+                id: "svc-gateway",
+                title: "Gateway Console",
+                summary: "Local gateway",
+                category: .daemon,
+                symbol: "network",
+                driver: .launchd,
+                enabled: true,
+                state: .healthy,
+                detail: "PID 101 · HTTP 200",
+                webURL: "http://127.0.0.1:18789/",
+                webLabel: "Gateway"
+            ),
+            ServicePluginRuntimeStatus(
+                id: "svc-matrix",
+                title: "Matrix Telemetry",
+                summary: "Local state hub reporter",
+                category: .telemetry,
+                symbol: "waveform.path.ecg",
+                driver: .process,
+                enabled: true,
+                state: .degraded,
+                detail: "reconnecting",
+                webURL: "http://127.0.0.1:18950/console",
+                webLabel: "Matrix Console With Long Label"
+            ),
+            ServicePluginRuntimeStatus(
+                id: "svc-cockpit",
+                title: "Fleet Status Reporter",
+                summary: "Cockpit dashboard",
+                category: .telemetry,
+                symbol: "antenna.radiowaves.left.and.right",
+                driver: .process,
+                enabled: false,
+                state: .stopped,
+                detail: "disabled",
+                webURL: "http://127.0.0.1:8787/",
+                webLabel: "Fleet Cockpit"
+            ),
+            ServicePluginRuntimeStatus(
+                id: "svc-api",
+                title: "API Worker (:3003)",
+                summary: "No web UI",
+                category: .infrastructure,
+                symbol: "cpu.fill",
+                driver: .launchd,
+                enabled: true,
+                state: .healthy,
+                detail: "PID 102 · HTTP 200"
+            ),
+        ]
+        let state = FleetBridgeElection.evaluate(
+            selfSlot: .bridge,
+            slots: [:],
+            servicePlugins: plugins
+        )
+        let updater = OPLAppUpdater(startImmediately: false, launchBackgroundCheckDelay: nil)
+        let limit: CGFloat = 680
+        var selectedTab: FleetBridgeTab = .services
+        let popover = FleetBridgeUnifiedPopover(
+            state: state,
+            selectedTab: Binding(get: { selectedTab }, set: { selectedTab = $0 }),
+            updater: updater,
+            appName: "OPL Fleet Bridge",
+            onSendAction: { _ in },
+            onToggleCooperation: { _ in },
+            onToggleNotifications: { _ in },
+            onRefresh: {},
+            onQuit: {},
+            onOpenServicePluginWebUI: { _ in },
+            maxPopoverHeight: limit
+        ) {
+            EmptyView()
+        }
+        let host = NSHostingView(rootView: popover)
+        XCTAssertLessThanOrEqual(host.fittingSize.width, 408.5)
+        XCTAssertLessThanOrEqual(host.fittingSize.height, limit + 0.5)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 408, height: limit),
+            styleMask: .borderless,
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        let scroll = try XCTUnwrap(scrollView(in: host))
+        let docView = try XCTUnwrap(scroll.documentView)
+        XCTAssertLessThanOrEqual(docView.frame.width, 408.5)
+        assertSubviewsStayWithinHorizontalBounds(of: host, root: host, maxWidth: 408, context: "services-host")
+        assertSubviewsStayWithinHorizontalBounds(of: docView, root: docView, maxWidth: 408, context: "services-doc")
+    }
+
+    @MainActor
     private func assertSubviewsStayWithinHorizontalBounds(
         of view: NSView,
         root: NSView,

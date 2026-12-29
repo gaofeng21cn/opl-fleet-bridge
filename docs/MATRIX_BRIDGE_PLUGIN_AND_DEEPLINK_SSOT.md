@@ -23,6 +23,8 @@ Plugin manifests live in the user configuration plugins directory (`~/.config/op
   - `driver`: `"process"` (preferred when Bridge owns supervision directly) or `"launchd"` (transitional wrap around an existing permanent agent).
   - `health`: explicit probe contract verifying recent process liveness or HTTP/heartbeat freshness.
   - `log_path`: user-scoped log file for quick in-app inspection.
+  - `web_url` *(optional)*: `http://` or `https://` Web UI URL (non-HTTP schemes and empty values are ignored) surfaced as one-click jump buttons in the Service Plugins tab, Plugin Center, and status-bar context menu (e.g. `"http://127.0.0.1:18950/console"`).
+  - `web_label` *(optional)*: concise display label for the Web UI jump chip/menu entry; falls back to `title` and appends explicit non-default `:<port>` when not already present.
 
 ### Single-Writer Migration Rules
 

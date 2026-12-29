@@ -204,6 +204,8 @@ public struct ServicePluginManifest: Codable, Equatable, Identifiable, Sendable 
     public var launchd: ServicePluginLaunchdSpec?
     public var health: ServicePluginHealthSpec?
     public var logPath: String?
+    public var webURL: String?
+    public var webLabel: String?
 
     enum CodingKeys: String, CodingKey {
         case schema
@@ -218,6 +220,8 @@ public struct ServicePluginManifest: Codable, Equatable, Identifiable, Sendable 
         case launchd
         case health
         case logPath = "log_path"
+        case webURL = "web_url"
+        case webLabel = "web_label"
     }
 
     public init(
@@ -232,7 +236,9 @@ public struct ServicePluginManifest: Codable, Equatable, Identifiable, Sendable 
         processes: [ServicePluginProcessSpec] = [],
         launchd: ServicePluginLaunchdSpec? = nil,
         health: ServicePluginHealthSpec? = nil,
-        logPath: String? = nil
+        logPath: String? = nil,
+        webURL: String? = nil,
+        webLabel: String? = nil
     ) {
         self.schema = schema
         self.id = id
@@ -246,6 +252,8 @@ public struct ServicePluginManifest: Codable, Equatable, Identifiable, Sendable 
         self.launchd = launchd
         self.health = health
         self.logPath = logPath
+        self.webURL = webURL
+        self.webLabel = webLabel
     }
 
     public init(from decoder: Decoder) throws {
@@ -262,6 +270,37 @@ public struct ServicePluginManifest: Codable, Equatable, Identifiable, Sendable 
         self.launchd = try c.decodeIfPresent(ServicePluginLaunchdSpec.self, forKey: .launchd)
         self.health = try c.decodeIfPresent(ServicePluginHealthSpec.self, forKey: .health)
         self.logPath = try c.decodeIfPresent(String.self, forKey: .logPath)
+        self.webURL = try c.decodeIfPresent(String.self, forKey: .webURL)
+        self.webLabel = try c.decodeIfPresent(String.self, forKey: .webLabel)
+    }
+
+    public static func validatedWebURL(_ raw: String?) -> URL? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty else {
+            return nil
+        }
+        return components.url
+    }
+
+    public var resolvedWebURL: URL? {
+        Self.validatedWebURL(webURL)
+    }
+
+    public var resolvedWebURLString: String? {
+        resolvedWebURL?.absoluteString
+    }
+
+    public var resolvedWebLabel: String? {
+        guard let trimmed = webLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     public var resolvedSymbol: String {
@@ -302,6 +341,8 @@ public struct ServicePluginRuntimeStatus: Codable, Equatable, Identifiable, Send
     public var detail: String
     public var pids: [Int32]
     public var logPath: String?
+    public var webURL: String?
+    public var webLabel: String?
     public var canRestart: Bool
     public var canRunNow: Bool
     public var updatedAt: Date
@@ -318,6 +359,8 @@ public struct ServicePluginRuntimeStatus: Codable, Equatable, Identifiable, Send
         detail: String,
         pids: [Int32] = [],
         logPath: String? = nil,
+        webURL: String? = nil,
+        webLabel: String? = nil,
         canRestart: Bool = false,
         canRunNow: Bool = false,
         updatedAt: Date = Date()
@@ -333,9 +376,46 @@ public struct ServicePluginRuntimeStatus: Codable, Equatable, Identifiable, Send
         self.detail = detail
         self.pids = pids
         self.logPath = logPath
+        self.webURL = webURL
+        self.webLabel = webLabel
         self.canRestart = canRestart
         self.canRunNow = canRunNow
         self.updatedAt = updatedAt
+    }
+
+    public var resolvedWebURL: URL? {
+        ServicePluginManifest.validatedWebURL(webURL)
+    }
+
+    public var webEndpointBadge: String? {
+        guard let url = resolvedWebURL,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let scheme = components.scheme?.lowercased()
+        if let port = components.port {
+            let isDefaultPort = (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+            if !isDefaultPort {
+                return ":\(port)"
+            }
+        }
+        if let host = components.host?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
+            return host
+        }
+        return nil
+    }
+
+    public var resolvedWebChipTitle: String {
+        let base: String = {
+            if let label = webLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+                return label
+            }
+            return title
+        }()
+        if let badge = webEndpointBadge, badge.hasPrefix(":"), !base.contains(badge) {
+            return "\(base) \(badge)"
+        }
+        return base
     }
 }
 
