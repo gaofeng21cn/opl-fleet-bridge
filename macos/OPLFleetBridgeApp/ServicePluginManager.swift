@@ -83,6 +83,8 @@ final class ServicePluginManager: ObservableObject {
                     detail: enabled ? "正在探活" : "已停用",
                     pids: currentManagedPids(for: manifest.id),
                     logPath: resolvedLogPath(manifest),
+                    webURL: manifest.resolvedWebURLString,
+                    webLabel: manifest.resolvedWebLabel,
                     canRestart: true,
                     canRunNow: false
                 )
@@ -242,6 +244,14 @@ final class ServicePluginManager: ObservableObject {
                 self?.refreshNow(onUpdated: onUpdated)
             }
         }
+    }
+
+    func openWebUI(id: String) {
+        guard let manifest = manifests.first(where: { $0.id == id }),
+              let url = manifest.resolvedWebURL else {
+            return
+        }
+        NSWorkspace.shared.open(url)
     }
 
     func openLog(id: String) {
@@ -573,6 +583,8 @@ final class ServicePluginManager: ObservableObject {
                     detail: outcome.detail,
                     pids: outcome.pids,
                     logPath: logPath,
+                    webURL: manifest.resolvedWebURLString,
+                    webLabel: manifest.resolvedWebLabel,
                     canRestart: canRestart,
                     canRunNow: canRunNow,
                     updatedAt: now

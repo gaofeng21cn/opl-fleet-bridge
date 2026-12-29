@@ -329,6 +329,129 @@ final class ServicePluginTests: XCTestCase {
         XCTAssertTrue(owned.isRunning)
         XCTAssertTrue(differentArgs.isRunning)
     }
+
+    func testWebUIValidationBadgeChipTitleAndBackwardCompatibleSnapshot() throws {
+        // Manifest parsing with web_url / web_label and unknown fields
+        let json = """
+        {
+          "schema": "opl.fleet.bridge.service_plugin.v1",
+          "id": "demo-web",
+          "title": "Demo Photos (:2283)",
+          "summary": "Local web console",
+          "category": "infrastructure",
+          "driver": "launchd",
+          "launchd": { "label": "org.example.demo-web" },
+          "web_url": "  http://127.0.0.1:2283/  ",
+          "web_label": "Demo Photos"
+        }
+        """
+        let manifest = try JSONDecoder().decode(ServicePluginManifest.self, from: Data(json.utf8))
+        XCTAssertEqual(manifest.resolvedWebURLString, "http://127.0.0.1:2283/")
+        XCTAssertEqual(manifest.resolvedWebLabel, "Demo Photos")
+
+        // Scheme allowlist
+        XCTAssertNotNil(ServicePluginManifest.validatedWebURL("http://127.0.0.1:2283/"))
+        XCTAssertNotNil(ServicePluginManifest.validatedWebURL("https://status.example.com/app"))
+        XCTAssertNil(ServicePluginManifest.validatedWebURL("file:///etc/passwd"))
+        XCTAssertNil(ServicePluginManifest.validatedWebURL("javascript:alert(1)"))
+        XCTAssertNil(ServicePluginManifest.validatedWebURL("ftp://example.com"))
+        XCTAssertNil(ServicePluginManifest.validatedWebURL("   "))
+        XCTAssertNil(ServicePluginManifest.validatedWebURL("not a url"))
+        XCTAssertNil(ServicePluginManifest.validatedWebURL("http:///no-host"))
+
+        // Endpoint badge & chip title deduplication
+        let explicitPort = ServicePluginRuntimeStatus(
+            id: "photos",
+            title: "Photos (:2283)",
+            summary: "",
+            category: .infrastructure,
+            symbol: "photo",
+            driver: .launchd,
+            enabled: true,
+            state: .healthy,
+            detail: "HTTP 200",
+            webURL: "http://127.0.0.1:2283/",
+            webLabel: "Photos"
+        )
+        XCTAssertEqual(explicitPort.webEndpointBadge, ":2283")
+        XCTAssertEqual(explicitPort.resolvedWebChipTitle, "Photos :2283")
+
+        let noDuplicatePort = ServicePluginRuntimeStatus(
+            id: "photos-dup",
+            title: "Photos",
+            summary: "",
+            category: .infrastructure,
+            symbol: "photo",
+            driver: .launchd,
+            enabled: true,
+            state: .healthy,
+            detail: "HTTP 200",
+            webURL: "http://127.0.0.1:2283/",
+            webLabel: "Photos (:2283)"
+        )
+        XCTAssertEqual(noDuplicatePort.resolvedWebChipTitle, "Photos (:2283)")
+
+        let defaultPort = ServicePluginRuntimeStatus(
+            id: "status",
+            title: "Status Console",
+            summary: "",
+            category: .telemetry,
+            symbol: "globe",
+            driver: .process,
+            enabled: true,
+            state: .healthy,
+            detail: "running",
+            webURL: "https://status.example.com:443/dashboard"
+        )
+        XCTAssertEqual(defaultPort.webEndpointBadge, "status.example.com")
+        XCTAssertEqual(defaultPort.resolvedWebChipTitle, "Status Console")
+
+        let defaultHttpPort = ServicePluginRuntimeStatus(
+            id: "plain-http",
+            title: "Plain Console",
+            summary: "",
+            category: .daemon,
+            symbol: "globe",
+            driver: .process,
+            enabled: true,
+            state: .healthy,
+            detail: "running",
+            webURL: "http://console.example.com:80/"
+        )
+        XCTAssertEqual(defaultHttpPort.webEndpointBadge, "console.example.com")
+        XCTAssertEqual(defaultHttpPort.resolvedWebChipTitle, "Plain Console")
+
+        // Backward compatibility: legacy snapshot JSON missing webURL / webLabel
+        let legacySnapshotJSON = """
+        {
+          "schema": "opl.fleet.bridge.service_plugins.v1",
+          "updated_at": "2026-12-20T08:00:00Z",
+          "bridge_pid": 4321,
+          "plugins": [
+            {
+              "id": "legacy-plugin",
+              "title": "Legacy Worker",
+              "summary": "No web URL",
+              "category": "daemon",
+              "symbol": "bolt.horizontal.circle",
+              "driver": "launchd",
+              "enabled": true,
+              "state": "healthy",
+              "detail": "PID 99",
+              "pids": [99],
+              "canRestart": true,
+              "canRunNow": false,
+              "updatedAt": "2026-12-20T08:00:00Z"
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder.iso8601Decoder().decode(ServicePluginSnapshot.self, from: Data(legacySnapshotJSON.utf8))
+        XCTAssertEqual(decoded.plugins.count, 1)
+        XCTAssertNil(decoded.plugins[0].webURL)
+        XCTAssertNil(decoded.plugins[0].webLabel)
+        XCTAssertNil(decoded.plugins[0].resolvedWebURL)
+    }
 }
 
 private extension JSONDecoder {

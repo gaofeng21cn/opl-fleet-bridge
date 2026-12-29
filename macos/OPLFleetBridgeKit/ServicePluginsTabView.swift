@@ -7,6 +7,7 @@ public struct ServicePluginsTabView: View {
     public let onToggle: (String, Bool) -> Void
     public let onRestart: (String) -> Void
     public let onRunNow: (String) -> Void
+    public let onOpenWebUI: ((String) -> Void)?
     public let onOpenLog: (String) -> Void
     public let onOpenFolder: () -> Void
     public let onRefresh: () -> Void
@@ -20,6 +21,7 @@ public struct ServicePluginsTabView: View {
         onToggle: @escaping (String, Bool) -> Void,
         onRestart: @escaping (String) -> Void,
         onRunNow: @escaping (String) -> Void,
+        onOpenWebUI: ((String) -> Void)? = nil,
         onOpenLog: @escaping (String) -> Void,
         onOpenFolder: @escaping () -> Void,
         onRefresh: @escaping () -> Void
@@ -28,9 +30,15 @@ public struct ServicePluginsTabView: View {
         self.onToggle = onToggle
         self.onRestart = onRestart
         self.onRunNow = onRunNow
+        self.onOpenWebUI = onOpenWebUI
         self.onOpenLog = onOpenLog
         self.onOpenFolder = onOpenFolder
         self.onRefresh = onRefresh
+    }
+
+    private var webUIPlugins: [ServicePluginRuntimeStatus] {
+        let withURL = plugins.filter { $0.resolvedWebURL != nil }
+        return withURL.filter(\.enabled) + withURL.filter { !$0.enabled }
     }
 
     private var residentPlugins: [ServicePluginRuntimeStatus] {
@@ -60,6 +68,10 @@ public struct ServicePluginsTabView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             summaryCard
+
+            if !webUIPlugins.isEmpty, let onOpenWebUI {
+                webUIQuickJumpCard(onOpenWebUI: onOpenWebUI)
+            }
 
             if !attentionPlugins.isEmpty {
                 attentionCard
@@ -135,6 +147,55 @@ public struct ServicePluginsTabView: View {
         .oplMenuBarCard(tint: tint, cornerRadius: 11)
     }
 
+    private func webUIQuickJumpCard(onOpenWebUI: @escaping (String) -> Void) -> some View {
+        let isDark = colorScheme == .dark
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                Image(systemName: "globe")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.blue)
+                Text("Web UI 快捷跳转（\(webUIPlugins.count)）")
+                    .font(.caption.weight(.semibold))
+            }
+            BridgePillFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                ForEach(webUIPlugins) { plugin in
+                    Button {
+                        onOpenWebUI(plugin.id)
+                    } label: {
+                        HStack(spacing: 5) {
+                            statusDot(for: plugin)
+                            Text(plugin.resolvedWebChipTitle)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(plugin.enabled ? .primary : .secondary)
+                                .lineLimit(1)
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            (isDark ? Color.white.opacity(0.075) : Color.white),
+                            in: Capsule()
+                        )
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.09),
+                                    lineWidth: 0.6
+                                )
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开 \(plugin.resolvedWebChipTitle) · \(plugin.webURL ?? "")")
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(9)
+        .oplMenuBarCard(tint: .blue, cornerRadius: 10)
+    }
+
     private var attentionCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -157,6 +218,15 @@ public struct ServicePluginsTabView: View {
                             .lineLimit(2)
                     }
                     Spacer(minLength: 4)
+                    if plugin.resolvedWebURL != nil, let onOpenWebUI {
+                        compactIconButton(
+                            systemImage: "safari",
+                            helpText: "打开 \(plugin.resolvedWebChipTitle) · \(plugin.webURL ?? "")",
+                            tint: plugin.enabled && plugin.state == .healthy ? .blue : .secondary
+                        ) {
+                            onOpenWebUI(plugin.id)
+                        }
+                    }
                     if plugin.canRestart {
                         Button("重启") { onRestart(plugin.id) }
                             .buttonStyle(.borderedProminent)
@@ -212,6 +282,15 @@ public struct ServicePluginsTabView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 5) {
+                if plugin.resolvedWebURL != nil, let onOpenWebUI {
+                    compactIconButton(
+                        systemImage: "safari",
+                        helpText: "打开 \(plugin.resolvedWebChipTitle) · \(plugin.webURL ?? "")",
+                        tint: plugin.enabled && plugin.state == .healthy ? .blue : .secondary
+                    ) {
+                        onOpenWebUI(plugin.id)
+                    }
+                }
                 if plugin.enabled && plugin.canRunNow {
                     compactIconButton(systemImage: "play.fill", helpText: "立即执行") {
                         onRunNow(plugin.id)
@@ -243,12 +322,17 @@ public struct ServicePluginsTabView: View {
         )
     }
 
-    private func compactIconButton(systemImage: String, helpText: String, action: @escaping () -> Void) -> some View {
+    private func compactIconButton(
+        systemImage: String,
+        helpText: String,
+        tint: Color = .secondary,
+        action: @escaping () -> Void
+    ) -> some View {
         let isDark = colorScheme == .dark
         return Button(action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(tint)
                 .frame(width: 22, height: 22)
                 .background(
                     (isDark ? Color.white.opacity(0.07) : Color.white),

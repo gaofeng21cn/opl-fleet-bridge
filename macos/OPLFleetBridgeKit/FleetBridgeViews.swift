@@ -38,7 +38,7 @@ public typealias FleetBridgeStripLabel = OPLFleetBridgeKit.FleetBridgeStripLabel
 
 /// Left-aligned wrapping flow layout for metadata pills so dense badge rows wrap cleanly
 /// instead of forcing parent HStacks/ScrollViews wider than the 408pt popover.
-private struct BridgePillFlowLayout: Layout {
+struct BridgePillFlowLayout: Layout {
     var horizontalSpacing: CGFloat = 4
     var verticalSpacing: CGFloat = 4
 
@@ -205,6 +205,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
     public let onToggleServicePlugin: ((String, Bool) -> Void)?
     public let onRestartServicePlugin: ((String) -> Void)?
     public let onRunServicePluginNow: ((String) -> Void)?
+    public let onOpenServicePluginWebUI: ((String) -> Void)?
     public let onOpenServicePluginLog: ((String) -> Void)?
     public let onOpenServicePluginsFolder: (() -> Void)?
     public let pluginStatus: [FleetBridgePluginID: String]
@@ -242,6 +243,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         onToggleServicePlugin: ((String, Bool) -> Void)? = nil,
         onRestartServicePlugin: ((String) -> Void)? = nil,
         onRunServicePluginNow: ((String) -> Void)? = nil,
+        onOpenServicePluginWebUI: ((String) -> Void)? = nil,
         onOpenServicePluginLog: ((String) -> Void)? = nil,
         onOpenServicePluginsFolder: (() -> Void)? = nil,
         actionMessage: String? = nil,
@@ -272,6 +274,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         self.onToggleServicePlugin = onToggleServicePlugin
         self.onRestartServicePlugin = onRestartServicePlugin
         self.onRunServicePluginNow = onRunServicePluginNow
+        self.onOpenServicePluginWebUI = onOpenServicePluginWebUI
         self.onOpenServicePluginLog = onOpenServicePluginLog
         self.onOpenServicePluginsFolder = onOpenServicePluginsFolder
         self.notificationsEnabled = notificationsEnabled
@@ -717,6 +720,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                 onToggle: { onToggleServicePlugin?($0, $1) },
                 onRestart: { onRestartServicePlugin?($0) },
                 onRunNow: { onRunServicePluginNow?($0) },
+                onOpenWebUI: onOpenServicePluginWebUI,
                 onOpenLog: { onOpenServicePluginLog?($0) },
                 onOpenFolder: { onOpenServicePluginsFolder?() },
                 onRefresh: onRefresh
@@ -1094,6 +1098,18 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 0)
+                        if service.resolvedWebURL != nil, let onOpenServicePluginWebUI {
+                            Button {
+                                onOpenServicePluginWebUI(service.id)
+                            } label: {
+                                Image(systemName: "safari")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(service.enabled && service.state == .healthy ? Color.blue : .secondary)
+                                    .frame(width: 22, height: 22)
+                            }
+                            .buttonStyle(.plain)
+                            .help("打开 \(service.resolvedWebChipTitle) · \(service.webURL ?? "")")
+                        }
                         Toggle(service.title, isOn: Binding(
                             get: { service.enabled },
                             set: { onToggleServicePlugin?(service.id, $0) }

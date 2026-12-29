@@ -1648,6 +1648,33 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         if !servicePlugins.statuses.isEmpty {
             addMenuItem("本机服务插件面板", action: #selector(openServicesTabFromMenu), to: menu)
         }
+        let webUIPlugins = servicePlugins.statuses.filter { $0.resolvedWebURL != nil }
+        if !webUIPlugins.isEmpty {
+            let webMenu = NSMenu()
+            webMenu.autoenablesItems = false
+            for plugin in webUIPlugins {
+                let marker: String = {
+                    if !plugin.enabled { return "○" }
+                    switch plugin.state {
+                    case .healthy: return "●"
+                    case .degraded, .starting, .failed: return "⚠"
+                    case .stopped: return "○"
+                    }
+                }()
+                let item = NSMenuItem(
+                    title: "\(marker) \(plugin.resolvedWebChipTitle)",
+                    action: #selector(openServicePluginWebUIFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = plugin.id
+                item.toolTip = plugin.webURL
+                webMenu.addItem(item)
+            }
+            let webMenuItem = NSMenuItem(title: "打开本机 Web UI", action: nil, keyEquivalent: "")
+            webMenuItem.submenu = webMenu
+            menu.addItem(webMenuItem)
+        }
         addHostMenuItem("打开算力矩阵视窗（Matrix）", "open_matrix_wall", key: "m",
                         enabled: hostEnabled && daemonIsAlive(), to: menu)
         addHostMenuItem("打开 OPL Flow 看板", "open_flow_dashboard", to: menu)
@@ -1740,6 +1767,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
 
     @objc private func openPopoverFromMenu() { openPopover() }
     @objc private func openServicesTabFromMenu() { openTab(.services) }
+    @objc private func openServicePluginWebUIFromMenu(_ item: NSMenuItem) {
+        guard let id = item.representedObject as? String else { return }
+        servicePlugins.openWebUI(id: id)
+    }
     @objc private func checkForUpdatesFromMenu() { updater.checkForUpdates() }
     func requestUserQuit() {
         _ = try? selfGuardian.recordStoppedByUser(
@@ -1841,6 +1872,9 @@ struct BridgeView: View {
                 app.servicePlugins.runNow(id: id) {
                     app.reconcile(app.bus.readPreferences())
                 }
+            },
+            onOpenServicePluginWebUI: { id in
+                app.servicePlugins.openWebUI(id: id)
             },
             onOpenServicePluginLog: { id in
                 app.servicePlugins.openLog(id: id)
