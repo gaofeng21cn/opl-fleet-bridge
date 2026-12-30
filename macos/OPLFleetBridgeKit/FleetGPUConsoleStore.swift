@@ -774,7 +774,7 @@ public final class FleetGPUConsoleStore: ObservableObject {
         isLogDrawerExpanded = true
         defer { inFlightActions.remove(key) }
 
-        let result = await Self.runFleetPythonAsync(["model", "sync", "--apply"], timeout: 120.0)
+        let result = await Self.runFleetPythonAsync(["model", "sync", "--apply"], timeout: Self.modelSyncApplyTimeoutSeconds)
         if result.exitCode == 0 {
             statusBannerMessage = "缺失模型权重已完成局域网/缓存对齐并校验 SHA-256"
             appendLog(
@@ -1115,34 +1115,63 @@ public final class FleetGPUConsoleStore: ObservableObject {
         )
     }
 
-    nonisolated private static func enrichSnapshotWithTiers(
+    public nonisolated static let modelSyncApplyTimeoutSeconds: TimeInterval = 1800.0
+
+    nonisolated internal static func enrichSnapshotWithTiers(
         raw: FleetGPUSnapshotDocument,
         hostPayload: FleetHostSlotPayload?
     ) -> FleetGPUSnapshotDocument {
         var result = raw
+        let localMemGB = max(16, Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024)))
+        let localCores = ProcessInfo.processInfo.activeProcessorCount
         var mergedNodes: [FleetGPUNodeSnapshot] = raw.nodes.map { node in
             var copy = node
-            if let match = hostPayload?.nodes.first(where: { $0.nodeId == node.nodeId }) {
-                copy.cpuCores = match.cpuCores
-                copy.systemMemoryGB = match.memoryGb
-                if copy.gpuName == nil, let gs = match.gpuSummary, !gs.isEmpty {
+            let match = hostPayload?.nodes.first(where: {
+                $0.nodeId == node.nodeId || $0.nodeId == node.logicalNodeId || (node.tier == .tier0Local && $0.isLocal)
+            })
+            if let match {
+                copy.cpuCores = copy.cpuCores ?? match.cpuCores
+                copy.systemMemoryGB = copy.systemMemoryGB ?? match.memoryGb
+                if (copy.gpuName ?? "").isEmpty, let gs = match.gpuSummary, !gs.isEmpty {
                     copy.gpuName = gs
                 }
-                if copy.chipSpecSummary == nil {
-                    var parts: [String] = []
-                    if let c = match.cpuCores { parts.append("\(c)-Core CPU") }
-                    if let m = match.memoryGb { parts.append("\(m) GB RAM") }
-                    if let g = copy.gpuName { parts.append(g) }
-                    if !parts.isEmpty { copy.chipSpecSummary = parts.joined(separator: " · ") }
+            }
+            if copy.tier == .tier0Local {
+                let effMemGB = copy.systemMemoryGB ?? localMemGB
+                copy.cpuCores = copy.cpuCores ?? localCores
+                copy.systemMemoryGB = effMemGB
+                if (copy.gpuName ?? "").isEmpty {
+                    copy.gpuName = "Apple Silicon Unified GPU (MPS / MLX)"
                 }
+                if copy.vramTotalMiB <= 0 {
+                    copy.vramTotalMiB = effMemGB * 1024
+                }
+                if copy.vramFreeMiB <= 0 {
+                    copy.vramFreeMiB = max(0, copy.vramTotalMiB - copy.vramUsedMiB)
+                }
+                if copy.chipSpecSummary == nil {
+                    let c = copy.cpuCores ?? localCores
+                    copy.chipSpecSummary = "\(c)-Core Apple Silicon · \(effMemGB) GB 统一内存"
+                }
+                if copy.tierNote == nil {
+                    copy.tierNote = "本机常开控制面中枢与 MPS/MLX 零延迟交互兜底"
+                }
+            } else if let match, copy.chipSpecSummary == nil {
+                var parts: [String] = []
+                if let c = match.cpuCores { parts.append("\(c)-Core CPU") }
+                if let m = match.memoryGb { parts.append("\(m) GB RAM") }
+                if let g = copy.gpuName { parts.append(g) }
+                if !parts.isEmpty { copy.chipSpecSummary = parts.joined(separator: " · ") }
             }
             return copy
         }
 
-        // Synthesize Tier 0 Apple Silicon nodes from hostPayload (or local machine fallback)
+        // Synthesize additional Tier 0 Apple Silicon nodes from hostPayload (or local machine fallback when older snapshots omit tier=local)
         if let hostNodes = hostPayload?.nodes {
             for hn in hostNodes where hn.isLocal || hn.labels.contains("apple-silicon") || hn.labels.contains("macos") {
-                guard !mergedNodes.contains(where: { $0.nodeId == hn.nodeId }) else { continue }
+                guard !mergedNodes.contains(where: {
+                    $0.nodeId == hn.nodeId || $0.logicalNodeId == hn.nodeId || ($0.tier == .tier0Local && hn.isLocal)
+                }) else { continue }
                 let memGB = hn.memoryGb ?? Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
                 let totalMiB = max(16, memGB) * 1024
                 let power: FleetGPUPowerState = hn.liveState.isOnline ? .online : (hn.wakeCapable ? .sleeping : .offline)

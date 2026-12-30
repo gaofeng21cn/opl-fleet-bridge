@@ -498,6 +498,9 @@ public struct FleetGPUNodeSnapshot: Codable, Equatable, Identifiable, Sendable {
     public var cpuUtilizationPercent: Int?
     public var memoryUtilizationPercent: Int?
     public var gpuUtilizationPercent: Int?
+    public var desktopOccupied: Bool
+    public var desktopOccupiedReason: String?
+    public var schedulingEligibleCuda: Bool
     public var activeLeases: [FleetGPUActiveLease]
     public var services: [FleetGPUServiceSnapshot]
     public var tierNote: String?
@@ -526,6 +529,9 @@ public struct FleetGPUNodeSnapshot: Codable, Equatable, Identifiable, Sendable {
         cpuUtilizationPercent: Int? = nil,
         memoryUtilizationPercent: Int? = nil,
         gpuUtilizationPercent: Int? = nil,
+        desktopOccupied: Bool = false,
+        desktopOccupiedReason: String? = nil,
+        schedulingEligibleCuda: Bool? = nil,
         activeLeases: [FleetGPUActiveLease] = [],
         services: [FleetGPUServiceSnapshot] = [],
         tierNote: String? = nil
@@ -551,6 +557,9 @@ public struct FleetGPUNodeSnapshot: Codable, Equatable, Identifiable, Sendable {
         self.cpuUtilizationPercent = cpuUtilizationPercent
         self.memoryUtilizationPercent = memoryUtilizationPercent
         self.gpuUtilizationPercent = gpuUtilizationPercent
+        self.desktopOccupied = desktopOccupied
+        self.desktopOccupiedReason = desktopOccupiedReason
+        self.schedulingEligibleCuda = schedulingEligibleCuda ?? (tier == .tier1LanCuda)
         self.activeLeases = activeLeases
         self.services = services
         self.tierNote = tierNote
@@ -569,6 +578,9 @@ public struct FleetGPUNodeSnapshot: Codable, Equatable, Identifiable, Sendable {
         case vramTotalMiB = "vram_total_mib"
         case vramFreeMiB = "vram_free_mib"
         case tempC = "temp_c"
+        case desktopOccupied = "desktop_occupied"
+        case desktopOccupiedReason = "desktop_occupied_reason"
+        case schedulingEligibleCuda = "scheduling_eligible_cuda"
         case activeLeases = "active_leases"
         case services
     }
@@ -605,6 +617,9 @@ public struct FleetGPUNodeSnapshot: Codable, Equatable, Identifiable, Sendable {
         self.cpuUtilizationPercent = nil
         self.memoryUtilizationPercent = nil
         self.gpuUtilizationPercent = nil
+        self.desktopOccupied = try c.decodeIfPresent(Bool.self, forKey: .desktopOccupied) ?? false
+        self.desktopOccupiedReason = try c.decodeIfPresent(String.self, forKey: .desktopOccupiedReason)
+        self.schedulingEligibleCuda = try c.decodeIfPresent(Bool.self, forKey: .schedulingEligibleCuda) ?? (self.tier == .tier1LanCuda)
         let resolvedDisplayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? nid
         let decodedLeases = try c.decodeIfPresent([FleetGPUActiveLease].self, forKey: .activeLeases) ?? []
         self.activeLeases = decodedLeases.map { item in
@@ -639,6 +654,9 @@ public struct FleetGPUNodeSnapshot: Codable, Equatable, Identifiable, Sendable {
         try c.encode(vramTotalMiB, forKey: .vramTotalMiB)
         try c.encode(vramFreeMiB, forKey: .vramFreeMiB)
         try c.encodeIfPresent(tempC, forKey: .tempC)
+        try c.encode(desktopOccupied, forKey: .desktopOccupied)
+        try c.encodeIfPresent(desktopOccupiedReason, forKey: .desktopOccupiedReason)
+        try c.encode(schedulingEligibleCuda, forKey: .schedulingEligibleCuda)
         try c.encode(activeLeases, forKey: .activeLeases)
         try c.encode(services, forKey: .services)
     }
@@ -677,7 +695,7 @@ public struct FleetGPUNodeSnapshot: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var evictableWarmServices: [FleetGPUServiceSnapshot] {
-        guard powerState == .online else { return [] }
+        guard powerState == .online, !desktopOccupied else { return [] }
         return services.filter { svc in
             svc.politeEvictEligibility(activeLeases: activeLeases, nodePower: powerState).canEvict
         }
@@ -694,6 +712,9 @@ public struct FleetGPUNodeSnapshot: Codable, Equatable, Identifiable, Sendable {
         }
         if let busySvc = services.first(where: { $0.busy || $0.state == .busy }) {
             return "推理中 · \(busySvc.displayTitle)"
+        }
+        if desktopOccupied, powerState == .online {
+            return "桌面/游戏占用避让中 · 未注册显存活跃"
         }
         let warmSvcs = services.filter { $0.state == .warmIdle }
         if !warmSvcs.isEmpty {

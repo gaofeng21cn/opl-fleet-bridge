@@ -587,11 +587,27 @@ verify_app_bundle "$embedded_app" embedded
 
 # Build and sign the DMG using ULMO (LZMA, macOS 11+; app targets macOS 14+) from the immutable signed $app
 # so notarizing the DMG also notarizes $app's exact CDHash while cutting DMG download size significantly.
+create_dmg_with_retry() {
+    local src_dir="$1" out_dmg="$2" vol_name="$3" attempt
+    for attempt in 1 2 3; do
+        /bin/rm -f "$out_dmg"
+        if hdiutil create -quiet -format ULMO -volname "$vol_name" -srcfolder "$src_dir" "$out_dmg"; then
+            return 0
+        fi
+        echo "hdiutil create failed on attempt $attempt/3; cleaning residual state and retrying..." >&2
+        /bin/rm -f "$out_dmg"
+        hdiutil detach -force "/Volumes/$vol_name" >/dev/null 2>&1 || true
+        sleep $((attempt * 2))
+    done
+    echo "ERROR: hdiutil create failed after 3 attempts for $out_dmg" >&2
+    return 1
+}
+
 stage_dmg="$staging/dmg"
 mkdir "$stage_dmg"
 /usr/bin/ditto "$app" "$stage_dmg/OPL Fleet Bridge.app"
 ln -s /Applications "$stage_dmg/Applications"
-hdiutil create -quiet -format ULMO -volname "OPL Fleet Bridge" -srcfolder "$stage_dmg" "$staging/OPL-Fleet-Bridge.dmg"
+create_dmg_with_retry "$stage_dmg" "$staging/OPL-Fleet-Bridge.dmg" "OPL Fleet Bridge"
 /usr/bin/codesign --force "$codesign_timestamp_arg" ${codesign_keychain_args[@]+"${codesign_keychain_args[@]}"} --sign "$identity" "$staging/OPL-Fleet-Bridge.dmg"
 /usr/bin/codesign --verify --strict "$staging/OPL-Fleet-Bridge.dmg"
 

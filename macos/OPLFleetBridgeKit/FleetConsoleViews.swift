@@ -1163,6 +1163,25 @@ struct FleetConsoleNodesPane: View {
 
                     Spacer(minLength: 4)
 
+                    if node.desktopOccupied, node.powerState == .online {
+                        HStack(spacing: 3) {
+                            Image(systemName: "gamecontroller.fill")
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text("桌面/游戏占用避让中")
+                                .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(isDark ? Color(red: 0.76, green: 0.70, blue: 1.0) : Color.indigo)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.indigo.opacity(isDark ? 0.22 : 0.11), in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(Color.indigo.opacity(isDark ? 0.36 : 0.22), lineWidth: 0.6)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+
                     if let yDir = store.yieldDirective(forNodeId: node.nodeId) {
                         Text(yDir.targetMaxCards == 0 ? "回合礼让" : "缩容退让")
                             .font(.system(size: 9.5, weight: .bold).monospacedDigit())
@@ -1263,6 +1282,23 @@ struct FleetConsoleNodesPane: View {
                                 FleetConsolePalette.powerColor(node.powerState, isDark: isDark).opacity(isDark ? 0.18 : 0.11),
                                 in: Capsule()
                             )
+
+                        if node.desktopOccupied, node.powerState == .online {
+                            HStack(spacing: 4.5) {
+                                Image(systemName: "gamecontroller.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("桌面/游戏占用避让中")
+                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            }
+                            .foregroundStyle(isDark ? Color(red: 0.78, green: 0.73, blue: 1.0) : Color.indigo)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 2.5)
+                            .background(Color.indigo.opacity(isDark ? 0.22 : 0.11), in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(Color.indigo.opacity(isDark ? 0.38 : 0.24), lineWidth: 0.75)
+                            }
+                        }
                     }
                     Text("\(node.chipSpecSummary ?? node.gpuName ?? node.gpuApi.uppercased()) · 调度优先级 \(node.priority)")
                         .font(.system(size: 12).monospacedDigit())
@@ -1330,8 +1366,32 @@ struct FleetConsoleNodesPane: View {
                 }
             }
 
-            // 1.5 v2.2 Live Cross-Service Dynamic Auto-Yield Banner
+            // 1.5 v2.2 Live Cross-Service Dynamic Auto-Yield Banner & v2.3 Desktop Occupancy Callout
             FleetDynamicYieldBannerView(store: store)
+
+            if node.desktopOccupied, node.powerState == .online {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "gamecontroller.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(isDark ? Color(red: 0.78, green: 0.73, blue: 1.0) : Color.indigo)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("桌面/游戏占用避让中 · 防打扰保护已激活")
+                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                        Text("检测到未注册图形/游戏显存占用达到防打扰阈值（reason: \(node.desktopOccupiedReason ?? "unregistered_vram_busy")），自动选卡已跳过本节点且锁定空闲卸载按钮。")
+                            .font(.system(size: 11).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.indigo.opacity(isDark ? 0.14 : 0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color.indigo.opacity(isDark ? 0.32 : 0.18), lineWidth: 0.75)
+                }
+            }
 
             // 2. Six-State Banner
             FleetSixStateBannerView(
