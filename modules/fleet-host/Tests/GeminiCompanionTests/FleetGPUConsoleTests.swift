@@ -163,6 +163,40 @@ final class FleetGPUConsoleTests: XCTestCase {
         controller.closeIfOpen()
     }
 
+    func testHPCBurstTierConfigurationDetectionUsesRegistryOrEnv() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opl-fleet-hpc-tier-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        XCTAssertFalse(FleetGPUConsoleStore.isHPCBurstTierConfigured(env: [:], registryDir: tmpDir))
+
+        let fleetJSON = """
+        {
+          "burst_tiers": {
+            "hpc": {
+              "status_url": "https://hpc.example.test/agent/status.json",
+              "ssh_host": "hpc-edge"
+            }
+          }
+        }
+        """
+        try fleetJSON.data(using: .utf8)!.write(to: tmpDir.appendingPathComponent("fleet.json"))
+        XCTAssertTrue(FleetGPUConsoleStore.isHPCBurstTierConfigured(env: [:], registryDir: tmpDir))
+
+        let emptyDir = tmpDir.appendingPathComponent("empty", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+        XCTAssertTrue(
+            FleetGPUConsoleStore.isHPCBurstTierConfigured(
+                env: [
+                    "OPL_HPC_STATUS_URL": "https://hpc.example.test/agent/status.json",
+                    "OPL_HPC_SSH_HOST": "hpc-edge",
+                ],
+                registryDir: emptyDir
+            )
+        )
+    }
+
     func testZeroPrivateHostnamesIPsOrUserPathsInConsoleSourcesAndFixtures() throws {
         let testFileURL = URL(fileURLWithPath: #filePath)
         let repoRoot = testFileURL

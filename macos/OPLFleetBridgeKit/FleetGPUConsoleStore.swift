@@ -1095,6 +1095,7 @@ public final class FleetGPUConsoleStore: ObservableObject {
 
         // Synthesize Tier 2 (HPC Slurm Thin Adapter) & Tier 3 (Colab CLI Thin Burst Adapter)
         if !mergedNodes.contains(where: { $0.tier == .tier2HpcSlurm }) {
+            let hpcConfigured = Self.isHPCBurstTierConfigured()
             mergedNodes.append(
                 FleetGPUNodeSnapshot(
                     nodeId: "tier2-hpc-slurm-adapter",
@@ -1103,11 +1104,13 @@ public final class FleetGPUConsoleStore: ObservableObject {
                     tier: .tier2HpcSlurm,
                     gpuApi: "cuda",
                     gpuName: "Multi-GPU A100 / 3090 / 96 GB PPU Batch Pool",
-                    chipSpecSummary: "Thin Slurm Batch Adapter · >24 GB 大显存与长耗时离线批处理",
+                    chipSpecSummary: hpcConfigured
+                        ? "Slurm 批处理池已配置 · 通过 opl-fleet run --tier hpc 按需调度"
+                        : "Thin Slurm Batch Adapter · >24 GB 大显存与长耗时离线批处理",
                     priority: 300,
                     host: "opl-fleet run --tier hpc",
                     wakeable: false,
-                    powerState: .unconfigured,
+                    powerState: hpcConfigured ? .online : .unconfigured,
                     vramUsedMiB: 0,
                     vramTotalMiB: 81_920,
                     vramFreeMiB: 81_920,
@@ -1133,7 +1136,7 @@ public final class FleetGPUConsoleStore: ObservableObject {
                     priority: 150,
                     host: "opl-fleet run --tier colab",
                     wakeable: false,
-                    powerState: .unconfigured,
+                    powerState: colabInstalled ? .online : .unconfigured,
                     vramUsedMiB: 0,
                     vramTotalMiB: 40_960,
                     vramFreeMiB: 40_960,
@@ -1146,6 +1149,30 @@ public final class FleetGPUConsoleStore: ObservableObject {
         return result
     }
 
+    nonisolated internal static func isHPCBurstTierConfigured(
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        registryDir: URL? = nil
+    ) -> Bool {
+        let envURL = (env["OPL_HPC_STATUS_URL"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let envHost = (env["OPL_HPC_SSH_HOST"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !envURL.isEmpty && !envHost.isEmpty {
+            return true
+        }
+        let dir = registryDir ?? discoverFleetRegistryDir()
+        guard let dir,
+              let data = try? Data(contentsOf: dir.appendingPathComponent("fleet.json")),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let burst = obj["burst_tiers"] as? [String: Any],
+              let hpc = burst["hpc"] as? [String: Any],
+              let statusURL = hpc["status_url"] as? String,
+              let sshHost = hpc["ssh_host"] as? String
+        else {
+            return false
+        }
+        return !statusURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !sshHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     nonisolated private static func parseRuntimeBaseline(
         from healthData: Data?,
         currentSnapshot: FleetGPUSnapshotDocument?
@@ -1153,9 +1180,9 @@ public final class FleetGPUConsoleStore: ObservableObject {
         var comfyVer = currentSnapshot?.nodes
             .flatMap(\.services)
             .first(where: { $0.serviceId == "comfy" && ($0.runtimeVersion?.isEmpty == false) })?
-            .runtimeVersion ?? "0.50.0 (Track A)"
-        var torchVer = "CUDA 12.8 / PyTorch 2.7"
-        var renderdVer = "0.9.0"
+            .runtimeVersion ?? "等待探活"
+        var torchVer = "动态读取"
+        var renderdVer = "动态读取"
         var allAligned = true
 
         if let healthData,
