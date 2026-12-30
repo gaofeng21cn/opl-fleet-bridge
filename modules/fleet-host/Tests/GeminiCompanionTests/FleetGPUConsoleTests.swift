@@ -438,4 +438,119 @@ final class FleetGPUConsoleTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testPhase5NativeTier0DesktopOccupancyAnd1800sModelSyncTimeout() throws {
+        XCTAssertEqual(FleetGPUConsoleStore.modelSyncApplyTimeoutSeconds, 1800.0)
+
+        let rawJSON = """
+        {
+          "schema": "opl_fleet_gpu_status.v1",
+          "controller": "ctrl-apple-silicon",
+          "observed_at": "2026-12-30T12:00:00Z",
+          "nodes": [
+            {
+              "node_id": "ctrl-apple-silicon",
+              "logical_node_id": "ctrl-apple-silicon",
+              "display_name": "Studio M-Pro Controller",
+              "tier": "local",
+              "gpu_api": "mps",
+              "scheduling_eligible_cuda": false,
+              "priority": 400,
+              "host": "loopback",
+              "wakeable": false,
+              "power_state": "online",
+              "vram_used_mib": 0,
+              "vram_total_mib": 0,
+              "vram_free_mib": 0,
+              "active_leases": [],
+              "services": [
+                {"id": "tts", "port": 18940, "kind": "tts", "endpoint": "", "online": true, "state": "warm_idle", "busy": false, "vram_used_mib": 0}
+              ]
+            },
+            {
+              "node_id": "cuda-livingroom-host",
+              "logical_node_id": "cuda-livingroom",
+              "display_name": "Living-Room 24G Host",
+              "tier": "lan",
+              "gpu_api": "cuda",
+              "gpu_name": "NVIDIA GeForce RTX 3090",
+              "scheduling_eligible_cuda": true,
+              "desktop_occupied": true,
+              "desktop_occupied_reason": "unregistered_vram_busy",
+              "priority": 550,
+              "host": "cuda-livingroom.example.invalid",
+              "wakeable": true,
+              "power_state": "online",
+              "vram_used_mib": 14336,
+              "vram_total_mib": 24576,
+              "vram_free_mib": 10240,
+              "temp_c": 61,
+              "active_leases": [],
+              "services": [
+                {"id": "tts", "port": 18940, "kind": "tts", "endpoint": "", "online": true, "state": "warm_idle", "busy": false, "vram_used_mib": 4096}
+              ]
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let decoded = try JSONDecoder().decode(FleetGPUSnapshotDocument.self, from: rawJSON)
+        let enriched = FleetGPUConsoleStore.enrichSnapshotWithTiers(raw: decoded, hostPayload: nil)
+        let tier0Nodes = enriched.nodes.filter { $0.tier == .tier0Local }
+        XCTAssertEqual(tier0Nodes.count, 1, "Native tier=local node must be enriched in place without duplication")
+        XCTAssertEqual(tier0Nodes[0].gpuApi, "mps")
+        XCTAssertFalse(tier0Nodes[0].schedulingEligibleCuda)
+        XCTAssertEqual(tier0Nodes[0].services.count, 1)
+        XCTAssertGreaterThan(tier0Nodes[0].vramTotalMiB, 0)
+
+        let occupiedNode = try XCTUnwrap(enriched.nodes.first { $0.nodeId == "cuda-livingroom-host" })
+        XCTAssertTrue(occupiedNode.desktopOccupied)
+        XCTAssertEqual(occupiedNode.desktopOccupiedReason, "unregistered_vram_busy")
+        XCTAssertTrue(occupiedNode.evictableWarmServices.isEmpty, "Desktop-occupied host must block warm-service eviction")
+        XCTAssertTrue(occupiedNode.primaryHolderSummary.contains("桌面/游戏占用避让中"))
+
+        // Zero-focus-stealing offscreen Retina Light & Dark render check for the desktop_occupied capsule
+        _ = NSApplication.shared
+        let renderSize = NSSize(width: 1440, height: 900)
+        let exportDirPath = ProcessInfo.processInfo.environment["OPL_EXPORT_CONSOLE_RENDERS_DIR"]
+        if let exportDirPath, !exportDirPath.isEmpty {
+            try FileManager.default.createDirectory(
+                at: URL(fileURLWithPath: exportDirPath),
+                withIntermediateDirectories: true
+            )
+        }
+        for mode in [("light", NSAppearance.Name.aqua, ColorScheme.light), ("dark", NSAppearance.Name.darkAqua, ColorScheme.dark)] {
+            let store = FleetGPUConsoleStore(fixtureSnapshot: enriched, initialTab: .nodes)
+            store.selectedNodeId = "cuda-livingroom-host"
+            let rootView = FleetConsoleRootView(store: store, onCloseToMenuBar: {})
+                .environment(\.colorScheme, mode.2)
+                .frame(width: renderSize.width, height: renderSize.height)
+            let hosting = NSHostingView(rootView: rootView)
+            hosting.frame = NSRect(origin: .zero, size: renderSize)
+            hosting.appearance = NSAppearance(named: mode.1)
+            let offscreenWindow = NSWindow(
+                contentRect: NSRect(x: -16_000, y: -16_000, width: renderSize.width, height: renderSize.height),
+                styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            offscreenWindow.appearance = NSAppearance(named: mode.1)
+            offscreenWindow.isReleasedWhenClosed = false
+            offscreenWindow.contentView = hosting
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            hosting.layoutSubtreeIfNeeded()
+            let rep = try XCTUnwrap(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            let pngData = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            XCTAssertGreaterThan(pngData.count, 25_000)
+            if let exportDirPath, !exportDirPath.isEmpty {
+                let outURL = URL(fileURLWithPath: exportDirPath).appendingPathComponent("console-p5-occupied-\(mode.0).png")
+                try pngData.write(to: outURL, options: .atomic)
+            }
+            offscreenWindow.contentView = nil
+            offscreenWindow.close()
+        }
+    }
 }
