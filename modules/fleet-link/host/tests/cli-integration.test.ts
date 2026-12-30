@@ -50,6 +50,7 @@ test("compiled daemon exposes owner-only IPC and a loopback pairing lifecycle", 
   assert.equal(status.relay.status, "disabled");
   assert.equal(status.relay.enabled, false);
   assert.equal(status.remoteEnabled, false);
+  assert.deepEqual(status.powerGuard, { active: false, activeLeases: 0 });
   assert.deepEqual(status.harnesses.filter(item => item.enabled).map(item => item.id), ["antigravity-desktop"]);
   await assert.rejects(run(process.execPath, [cli, ...args], options), /already owns this data directory/);
 

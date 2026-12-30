@@ -197,6 +197,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
     public let onSendAction: (FleetBridgeActionCommand) -> Void
     public let onToggleCooperation: (Bool) -> Void
     public let onSelectStripMode: ((FleetBridgeStripMode) -> Void)?
+    public let onSelectKeepAwakeMode: ((FleetBridgeKeepAwakeMode) -> Void)?
     public let onToggleNotifications: (Bool) -> Void
     public let notificationsEnabled: Bool
     public let onRefresh: () -> Void
@@ -233,6 +234,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         onSendAction: @escaping (FleetBridgeActionCommand) -> Void,
         onToggleCooperation: @escaping (Bool) -> Void,
         onSelectStripMode: ((FleetBridgeStripMode) -> Void)? = nil,
+        onSelectKeepAwakeMode: ((FleetBridgeKeepAwakeMode) -> Void)? = nil,
         onToggleNotifications: @escaping (Bool) -> Void,
         onRefresh: @escaping () -> Void,
         onQuit: @escaping () -> Void,
@@ -281,6 +283,7 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
         self.onSendAction = onSendAction
         self.onToggleCooperation = onToggleCooperation
         self.onSelectStripMode = onSelectStripMode
+        self.onSelectKeepAwakeMode = onSelectKeepAwakeMode
         self.onToggleNotifications = onToggleNotifications
         self.onRefresh = onRefresh
         self.isRefreshing = isRefreshing
@@ -1270,6 +1273,24 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                     }
                 }
                 Divider()
+            }
+            if let onSelectKeepAwakeMode {
+                Menu("休眠与保活策略") {
+                    ForEach(FleetBridgeKeepAwakeMode.allCases) { mode in
+                        Button {
+                            onSelectKeepAwakeMode(mode)
+                        } label: {
+                            HStack {
+                                Text(mode.menuTitle)
+                                if state.keepAwakeMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Text("插电保活仅防系统空闲休眠（允许显示器熄屏）；无外显合盖防睡请搭配 Amphetamine")
+                }
             }
             if state.selfSlot != .bridge {
                 Toggle(
