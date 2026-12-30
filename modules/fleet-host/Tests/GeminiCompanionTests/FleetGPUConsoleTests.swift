@@ -245,6 +245,111 @@ final class FleetGPUConsoleTests: XCTestCase {
     }
 
     @MainActor
+    func testDynamicBalanceZoneAndCooperativeAutoYieldDecodingAndSummaries() throws {
+        let fixedNow = Date(timeIntervalSince1970: 1_798_500_000)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        let expStr = iso.string(from: fixedNow.addingTimeInterval(38))
+
+        let rawJSON = """
+        {
+          "schema": "opl_fleet_gpu_status.v1",
+          "controller": "ctrl-local",
+          "observed_at": "\(iso.string(from: fixedNow))",
+          "snapshot_source": "live_probe",
+          "snapshot_age_ms": 12,
+          "nodes": [
+            {
+              "node_id": "cuda-ws-primary",
+              "logical_node_id": "ws-cuda-a",
+              "display_name": "CUDA Workstation A",
+              "tier": "lan",
+              "gpu_api": "cuda",
+              "power_state": "online",
+              "vram_used_mib": 6144,
+              "vram_total_mib": 24564
+            },
+            {
+              "node_id": "cuda-node-secondary",
+              "logical_node_id": "ws-cuda-b",
+              "display_name": "CUDA Compact Node B",
+              "tier": "lan",
+              "gpu_api": "cuda",
+              "power_state": "online",
+              "vram_used_mib": 5820,
+              "vram_total_mib": 24576
+            }
+          ],
+          "waiting_demand": [
+            {
+              "ticket_id": "wait-1",
+              "capability": "image.anime_nsfw",
+              "service_id": "comfy",
+              "priority": 850,
+              "owner_task": "storyboard-01",
+              "requested_node": "auto",
+              "expires_at": "\(expStr)"
+            }
+          ],
+          "balance_zone": {
+            "active": true,
+            "reserved_lanes": 1,
+            "online_gpu_count": 2,
+            "free_online_gpu_count": 0,
+            "waiting_services": ["comfy"],
+            "waiting_capabilities": ["image.anime_nsfw"],
+            "yield_mode": "scale_down_to_one",
+            "target_max_cards": 1,
+            "yield_nodes": ["cuda-node-secondary"],
+            "directives": {
+              "tts": {
+                "service_id": "tts",
+                "held_cards": 2,
+                "target_max_cards": 1,
+                "yield_nodes": ["cuda-node-secondary"],
+                "retain_nodes": ["cuda-ws-primary"],
+                "yield_mode": "scale_down_to_one",
+                "waiting_services": ["comfy"],
+                "waiting_capabilities": ["image.anime_nsfw"]
+              }
+            }
+          }
+        }
+        """
+
+        let decoded = try JSONDecoder().decode(FleetGPUSnapshotDocument.self, from: Data(rawJSON.utf8))
+        XCTAssertEqual(decoded.waitingDemand.count, 1)
+        XCTAssertEqual(decoded.balanceZone?.yieldMode, "scale_down_to_one")
+        XCTAssertEqual(decoded.balanceZone?.targetMaxCards, 1)
+
+        let store = FleetGPUConsoleStore(fixtureSnapshot: decoded)
+        let banner = try XCTUnwrap(store.dynamicYieldBannerSummary(now: fixedNow))
+        XCTAssertEqual(banner.headline, "动态避让中 · tts 正在从 2 卡缩容至 1 卡礼让 image.anime_nsfw")
+        XCTAssertEqual(banner.modeBadge, "多卡缩容 2→1")
+        XCTAssertEqual(banner.reservedLanes, 1)
+        XCTAssertEqual(banner.yieldNodeTitles, ["CUDA Compact Node B"])
+        XCTAssertNotNil(store.yieldDirective(forNodeId: "cuda-node-secondary"))
+        XCTAssertNil(store.yieldDirective(forNodeId: "cuda-ws-primary"))
+
+        // Verify single_card_turn_yield mode headline
+        var turnSnap = decoded
+        turnSnap.balanceZone?.directives["tts"] = FleetGPUYieldDirective(
+            serviceId: "tts",
+            heldCards: 1,
+            targetMaxCards: 0,
+            yieldNodes: ["cuda-ws-primary"],
+            retainNodes: [],
+            yieldMode: "single_card_turn_yield",
+            waitingServices: ["comfy"],
+            waitingCapabilities: ["image.realistic_nsfw"]
+        )
+        let turnStore = FleetGPUConsoleStore(fixtureSnapshot: turnSnap)
+        let turnBanner = try XCTUnwrap(turnStore.dynamicYieldBannerSummary(now: fixedNow))
+        XCTAssertTrue(turnBanner.headline.contains("礼让 1 回合予 image.realistic_nsfw"))
+        XCTAssertEqual(turnBanner.modeBadge, "单卡切片礼让 1 回合")
+    }
+
+    @MainActor
     func testOffscreenRenderAllFourConsoleTabsLightAndDarkWithoutStealingFocus() throws {
         _ = NSApplication.shared
         let liveNow = Date()

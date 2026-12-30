@@ -756,6 +756,200 @@ public struct FleetGPUNodeSnapshot: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+// MARK: - v2.2 Dynamic Balance Zone & Cooperative Auto-Yield Models
+
+public struct FleetGPUDemandTicket: Codable, Equatable, Identifiable, Sendable {
+    public var ticketId: String
+    public var capability: String
+    public var serviceId: String
+    public var priority: Int
+    public var ownerTask: String
+    public var requestedNode: String
+    public var createdAt: String?
+    public var expiresAt: String
+
+    public var id: String { ticketId }
+
+    public init(
+        ticketId: String,
+        capability: String,
+        serviceId: String,
+        priority: Int = 850,
+        ownerTask: String = "",
+        requestedNode: String = "auto",
+        createdAt: String? = nil,
+        expiresAt: String = ""
+    ) {
+        self.ticketId = ticketId
+        self.capability = capability
+        self.serviceId = serviceId
+        self.priority = priority
+        self.ownerTask = ownerTask
+        self.requestedNode = requestedNode
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ticketId = "ticket_id"
+        case capability
+        case serviceId = "service_id"
+        case priority
+        case ownerTask = "owner_task"
+        case requestedNode = "requested_node"
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.ticketId = try c.decodeIfPresent(String.self, forKey: .ticketId) ?? UUID().uuidString
+        self.capability = try c.decodeIfPresent(String.self, forKey: .capability) ?? ""
+        self.serviceId = try c.decodeIfPresent(String.self, forKey: .serviceId) ?? "custom"
+        self.priority = try c.decodeIfPresent(Int.self, forKey: .priority) ?? 500
+        self.ownerTask = try c.decodeIfPresent(String.self, forKey: .ownerTask) ?? ""
+        self.requestedNode = try c.decodeIfPresent(String.self, forKey: .requestedNode) ?? "auto"
+        self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        self.expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt) ?? ""
+    }
+
+    public func liveRemainingSeconds(now: Date = Date()) -> Int? {
+        guard let parsed = FleetGPUDateParser.parseISO8601(expiresAt) else { return nil }
+        return max(0, Int(parsed.timeIntervalSince(now).rounded(.down)))
+    }
+}
+
+public struct FleetGPUYieldDirective: Codable, Equatable, Identifiable, Sendable {
+    public var serviceId: String
+    public var heldCards: Int
+    public var targetMaxCards: Int
+    public var yieldNodes: [String]
+    public var retainNodes: [String]
+    public var yieldMode: String
+    public var waitingServices: [String]
+    public var waitingCapabilities: [String]
+
+    public var id: String { serviceId }
+
+    public init(
+        serviceId: String,
+        heldCards: Int,
+        targetMaxCards: Int,
+        yieldNodes: [String],
+        retainNodes: [String] = [],
+        yieldMode: String,
+        waitingServices: [String] = [],
+        waitingCapabilities: [String] = []
+    ) {
+        self.serviceId = serviceId
+        self.heldCards = heldCards
+        self.targetMaxCards = targetMaxCards
+        self.yieldNodes = yieldNodes
+        self.retainNodes = retainNodes
+        self.yieldMode = yieldMode
+        self.waitingServices = waitingServices
+        self.waitingCapabilities = waitingCapabilities
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case serviceId = "service_id"
+        case heldCards = "held_cards"
+        case targetMaxCards = "target_max_cards"
+        case yieldNodes = "yield_nodes"
+        case retainNodes = "retain_nodes"
+        case yieldMode = "yield_mode"
+        case waitingServices = "waiting_services"
+        case waitingCapabilities = "waiting_capabilities"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.serviceId = try c.decodeIfPresent(String.self, forKey: .serviceId) ?? "tts"
+        self.heldCards = try c.decodeIfPresent(Int.self, forKey: .heldCards) ?? 1
+        self.targetMaxCards = try c.decodeIfPresent(Int.self, forKey: .targetMaxCards) ?? 1
+        self.yieldNodes = try c.decodeIfPresent([String].self, forKey: .yieldNodes) ?? []
+        self.retainNodes = try c.decodeIfPresent([String].self, forKey: .retainNodes) ?? []
+        self.yieldMode = try c.decodeIfPresent(String.self, forKey: .yieldMode) ?? "scale_down_to_one"
+        self.waitingServices = try c.decodeIfPresent([String].self, forKey: .waitingServices) ?? []
+        self.waitingCapabilities = try c.decodeIfPresent([String].self, forKey: .waitingCapabilities) ?? []
+    }
+
+    public var modeBadgeLabel: String {
+        switch yieldMode {
+        case "scale_down_to_one":
+            return "多卡缩容 \(heldCards)→\(targetMaxCards)"
+        case "single_card_turn_yield":
+            return "单卡切片礼让 1 回合"
+        default:
+            return "弹性避让"
+        }
+    }
+}
+
+public struct FleetGPUBalanceZoneSnapshot: Codable, Equatable, Sendable {
+    public var active: Bool
+    public var reservedLanes: Int
+    public var onlineGPUCount: Int
+    public var freeOnlineGPUCount: Int
+    public var waitingServices: [String]
+    public var waitingCapabilities: [String]
+    public var yieldMode: String?
+    public var targetMaxCards: Int?
+    public var yieldNodes: [String]
+    public var directives: [String: FleetGPUYieldDirective]
+
+    public init(
+        active: Bool = false,
+        reservedLanes: Int = 0,
+        onlineGPUCount: Int = 0,
+        freeOnlineGPUCount: Int = 0,
+        waitingServices: [String] = [],
+        waitingCapabilities: [String] = [],
+        yieldMode: String? = nil,
+        targetMaxCards: Int? = nil,
+        yieldNodes: [String] = [],
+        directives: [String: FleetGPUYieldDirective] = [:]
+    ) {
+        self.active = active
+        self.reservedLanes = reservedLanes
+        self.onlineGPUCount = onlineGPUCount
+        self.freeOnlineGPUCount = freeOnlineGPUCount
+        self.waitingServices = waitingServices
+        self.waitingCapabilities = waitingCapabilities
+        self.yieldMode = yieldMode
+        self.targetMaxCards = targetMaxCards
+        self.yieldNodes = yieldNodes
+        self.directives = directives
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case active
+        case reservedLanes = "reserved_lanes"
+        case onlineGPUCount = "online_gpu_count"
+        case freeOnlineGPUCount = "free_online_gpu_count"
+        case waitingServices = "waiting_services"
+        case waitingCapabilities = "waiting_capabilities"
+        case yieldMode = "yield_mode"
+        case targetMaxCards = "target_max_cards"
+        case yieldNodes = "yield_nodes"
+        case directives
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        self.reservedLanes = try c.decodeIfPresent(Int.self, forKey: .reservedLanes) ?? 0
+        self.onlineGPUCount = try c.decodeIfPresent(Int.self, forKey: .onlineGPUCount) ?? 0
+        self.freeOnlineGPUCount = try c.decodeIfPresent(Int.self, forKey: .freeOnlineGPUCount) ?? 0
+        self.waitingServices = try c.decodeIfPresent([String].self, forKey: .waitingServices) ?? []
+        self.waitingCapabilities = try c.decodeIfPresent([String].self, forKey: .waitingCapabilities) ?? []
+        self.yieldMode = try c.decodeIfPresent(String.self, forKey: .yieldMode)
+        self.targetMaxCards = try c.decodeIfPresent(Int.self, forKey: .targetMaxCards)
+        self.yieldNodes = try c.decodeIfPresent([String].self, forKey: .yieldNodes) ?? []
+        self.directives = try c.decodeIfPresent([String: FleetGPUYieldDirective].self, forKey: .directives) ?? [:]
+    }
+}
+
 public struct FleetGPUSnapshotDocument: Codable, Equatable, Sendable {
     public var schema: String
     public var controller: String
@@ -763,6 +957,8 @@ public struct FleetGPUSnapshotDocument: Codable, Equatable, Sendable {
     public var snapshotSource: String
     public var snapshotAgeMs: Int
     public var nodes: [FleetGPUNodeSnapshot]
+    public var waitingDemand: [FleetGPUDemandTicket]
+    public var balanceZone: FleetGPUBalanceZoneSnapshot?
 
     public init(
         schema: String = "opl_fleet_gpu_status.v1",
@@ -770,7 +966,9 @@ public struct FleetGPUSnapshotDocument: Codable, Equatable, Sendable {
         observedAt: String = "",
         snapshotSource: String = "cache",
         snapshotAgeMs: Int = 0,
-        nodes: [FleetGPUNodeSnapshot] = []
+        nodes: [FleetGPUNodeSnapshot] = [],
+        waitingDemand: [FleetGPUDemandTicket] = [],
+        balanceZone: FleetGPUBalanceZoneSnapshot? = nil
     ) {
         self.schema = schema
         self.controller = controller
@@ -778,6 +976,8 @@ public struct FleetGPUSnapshotDocument: Codable, Equatable, Sendable {
         self.snapshotSource = snapshotSource
         self.snapshotAgeMs = snapshotAgeMs
         self.nodes = nodes
+        self.waitingDemand = waitingDemand
+        self.balanceZone = balanceZone
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -786,6 +986,8 @@ public struct FleetGPUSnapshotDocument: Codable, Equatable, Sendable {
         case snapshotSource = "snapshot_source"
         case snapshotAgeMs = "snapshot_age_ms"
         case nodes
+        case waitingDemand = "waiting_demand"
+        case balanceZone = "balance_zone"
     }
 
     public init(from decoder: Decoder) throws {
@@ -796,6 +998,8 @@ public struct FleetGPUSnapshotDocument: Codable, Equatable, Sendable {
         self.snapshotSource = try c.decodeIfPresent(String.self, forKey: .snapshotSource) ?? "cache"
         self.snapshotAgeMs = try c.decodeIfPresent(Int.self, forKey: .snapshotAgeMs) ?? 0
         self.nodes = try c.decodeIfPresent([FleetGPUNodeSnapshot].self, forKey: .nodes) ?? []
+        self.waitingDemand = try c.decodeIfPresent([FleetGPUDemandTicket].self, forKey: .waitingDemand) ?? []
+        self.balanceZone = try c.decodeIfPresent(FleetGPUBalanceZoneSnapshot.self, forKey: .balanceZone)
     }
 
     public func isStale(now: Date = Date(), maxAgeSeconds: TimeInterval = 45) -> Bool {
@@ -1564,13 +1768,50 @@ public enum FleetGPUConsoleSampleData {
             tierNote: "Thin Ephemeral Burst Adapter · 本地与集群均不可达时按需突发执行"
         )
 
+        let sampleTicket = FleetGPUDemandTicket(
+            ticketId: "wait-cap-img-01",
+            capability: "image.anime_nsfw",
+            serviceId: "comfy",
+            priority: 850,
+            ownerTask: "tavern-scene-illustrate-09",
+            requestedNode: "auto",
+            createdAt: iso.string(from: now.addingTimeInterval(-6)),
+            expiresAt: iso.string(from: now.addingTimeInterval(39))
+        )
+
+        let sampleDirective = FleetGPUYieldDirective(
+            serviceId: "tts",
+            heldCards: 2,
+            targetMaxCards: 1,
+            yieldNodes: ["cuda-node-secondary"],
+            retainNodes: ["cuda-ws-primary"],
+            yieldMode: "scale_down_to_one",
+            waitingServices: ["comfy"],
+            waitingCapabilities: ["image.anime_nsfw"]
+        )
+
+        let sampleBalanceZone = FleetGPUBalanceZoneSnapshot(
+            active: true,
+            reservedLanes: 1,
+            onlineGPUCount: 2,
+            freeOnlineGPUCount: 0,
+            waitingServices: ["comfy"],
+            waitingCapabilities: ["image.anime_nsfw"],
+            yieldMode: "scale_down_to_one",
+            targetMaxCards: 1,
+            yieldNodes: ["cuda-node-secondary"],
+            directives: ["tts": sampleDirective]
+        )
+
         let snapshot = FleetGPUSnapshotDocument(
             schema: "opl_fleet_gpu_status.v1",
             controller: "ctrl-apple-silicon",
             observedAt: nowStr,
             snapshotSource: "cache",
             snapshotAgeMs: 420,
-            nodes: [tier0Mac, tier1Primary, tier1Secondary, tier2Hpc, tier3Colab]
+            nodes: [tier0Mac, tier1Primary, tier1Secondary, tier2Hpc, tier3Colab],
+            waitingDemand: [sampleTicket],
+            balanceZone: sampleBalanceZone
         )
 
         let capabilities: [String: FleetCapabilitySpec] = [
