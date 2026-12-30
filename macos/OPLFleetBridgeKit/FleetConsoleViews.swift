@@ -1273,8 +1273,11 @@ struct FleetConsoleNodesPane: View {
                             .frame(width: 10, height: 10)
                         Text(node.displayName)
                             .font(.system(size: 20, weight: .bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         Text(node.powerState.label)
                             .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
                             .foregroundStyle(FleetConsolePalette.powerColor(node.powerState, isDark: isDark))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 2.5)
@@ -1282,6 +1285,7 @@ struct FleetConsoleNodesPane: View {
                                 FleetConsolePalette.powerColor(node.powerState, isDark: isDark).opacity(isDark ? 0.18 : 0.11),
                                 in: Capsule()
                             )
+                            .fixedSize(horizontal: true, vertical: false)
 
                         if node.desktopOccupied, node.powerState == .online {
                             HStack(spacing: 4.5) {
@@ -1289,6 +1293,7 @@ struct FleetConsoleNodesPane: View {
                                     .font(.system(size: 10, weight: .semibold))
                                 Text("桌面/游戏占用避让中")
                                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                    .lineLimit(1)
                             }
                             .foregroundStyle(isDark ? Color(red: 0.78, green: 0.73, blue: 1.0) : Color.indigo)
                             .padding(.horizontal, 9)
@@ -1298,6 +1303,7 @@ struct FleetConsoleNodesPane: View {
                                 Capsule()
                                     .strokeBorder(Color.indigo.opacity(isDark ? 0.38 : 0.24), lineWidth: 0.75)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                     Text("\(node.chipSpecSummary ?? node.gpuName ?? node.gpuApi.uppercased()) · 调度优先级 \(node.priority)")
