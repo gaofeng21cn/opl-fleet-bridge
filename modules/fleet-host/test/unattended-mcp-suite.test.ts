@@ -321,6 +321,53 @@ test('Layer B3: provisionMcpClients configures brand-new Gemini App out of the b
     ]);
     assert.equal(secondRun.nextToml, codexToml);
 
+    // Regression (#69): quoted-root and quoted-segment TOML headers must be recognized as existing MCP sections
+    const quotedCodexToml = [
+      '["mcp_servers".opl-remote-compute]',
+      `command = ${JSON.stringify(freshSummary.symlinks.remote)}`,
+      'args = []',
+      'env = {}',
+      '',
+      '["mcp_servers"."opl-desktop-control"]',
+      `command = ${JSON.stringify(freshSummary.symlinks.desktop)}`,
+      'args = []',
+      'env = {}',
+      '',
+    ].join('\n');
+    const quotedRun = upsertCodexTomlMcpServers(quotedCodexToml, [
+      {
+        key: 'opl-remote-compute',
+        command: freshSummary.symlinks.remote,
+        domain: 'remote',
+        env: { OPL_USER_HOME: freshHome },
+      },
+      {
+        key: 'opl-desktop-control',
+        command: freshSummary.symlinks.desktop,
+        domain: 'desktop',
+        env: { OPL_USER_HOME: freshHome },
+      },
+    ]);
+    assert.equal(quotedRun.nextToml, quotedCodexToml);
+    assert.deepEqual(quotedRun.activeKeys, ['opl-remote-compute', 'opl-desktop-control']);
+
+    const singleQuotedToml = [
+      "['mcp_servers' . 'custom-remote']",
+      `command = ${JSON.stringify(freshSummary.symlinks.remote)}`,
+      'args = []',
+      '',
+    ].join('\n');
+    const singleQuotedRun = upsertCodexTomlMcpServers(singleQuotedToml, [
+      {
+        key: 'opl-remote-compute',
+        command: freshSummary.symlinks.remote,
+        domain: 'remote',
+        env: { OPL_USER_HOME: freshHome },
+      },
+    ]);
+    assert.equal(singleQuotedRun.nextToml, singleQuotedToml);
+    assert.deepEqual(singleQuotedRun.activeKeys, ['custom-remote']);
+
     // Case 2: Existing Gemini user who already added opl-37dc0c / opl-rc8f2a / opl-1e66ef in Gemini UI (Core Data SQLite)
     if (fs.existsSync('/usr/bin/sqlite3')) {
       fs.mkdirSync(path.join(existingHome, '.gemini'), { recursive: true });

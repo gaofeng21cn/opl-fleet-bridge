@@ -958,6 +958,61 @@ function provisionStandardJsonMcpClient(
   }
 }
 
+function parseTomlTableHeaderKeys(rawHeader: string): string[] | null {
+  const keys: string[] = [];
+  let i = 0;
+  const n = rawHeader.length;
+  while (i < n) {
+    while (i < n && (rawHeader[i] === ' ' || rawHeader[i] === '\t')) i++;
+    if (i >= n) return null;
+    const ch = rawHeader[i];
+    if (ch === '"') {
+      i++;
+      let key = '';
+      let closed = false;
+      while (i < n) {
+        const c = rawHeader[i++];
+        if (c === '\\') {
+          if (i >= n) return null;
+          const esc = rawHeader[i++];
+          if (esc === 'b') key += '\b';
+          else if (esc === 't') key += '\t';
+          else if (esc === 'n') key += '\n';
+          else if (esc === 'f') key += '\f';
+          else if (esc === 'r') key += '\r';
+          else key += esc;
+        } else if (c === '"') {
+          closed = true;
+          break;
+        } else {
+          key += c;
+        }
+      }
+      if (!closed) return null;
+      keys.push(key);
+    } else if (ch === "'") {
+      i++;
+      const start = i;
+      const end = rawHeader.indexOf("'", start);
+      if (end === -1) return null;
+      keys.push(rawHeader.slice(start, end));
+      i = end + 1;
+    } else {
+      const start = i;
+      while (i < n && /[A-Za-z0-9_-]/.test(rawHeader[i])) i++;
+      if (i === start) return null;
+      keys.push(rawHeader.slice(start, i));
+    }
+    while (i < n && (rawHeader[i] === ' ' || rawHeader[i] === '\t')) i++;
+    if (i < n) {
+      if (rawHeader[i] !== '.') return null;
+      i++;
+      if (i >= n) return null;
+    }
+  }
+  return keys.length > 0 ? keys : null;
+}
+
 export function upsertCodexTomlMcpServers(
   originalToml: string,
   entries: Array<{ key: string; command: string; domain: McpDomainId; env: Record<string, string> }>,
@@ -986,8 +1041,11 @@ export function upsertCodexTomlMcpServers(
       });
     }
     const headerName = m[1].trim();
-    const mcpMatch = /^mcp_servers\.([A-Za-z0-9_-]+|\.?"[^"]+")$/.exec(headerName);
-    const mcpKey = mcpMatch ? mcpMatch[1].replace(/^"|"$/g, '') : null;
+    const headerKeys = parseTomlTableHeaderKeys(headerName);
+    const mcpKey =
+      headerKeys && headerKeys.length >= 2 && headerKeys[0] === 'mcp_servers'
+        ? headerKeys[1]
+        : null;
     current = { headerName, mcpKey, startLine: i };
   }
   if (current) {
