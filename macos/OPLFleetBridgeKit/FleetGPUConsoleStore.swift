@@ -153,6 +153,111 @@ public final class FleetGPUConsoleStore: ObservableObject {
         snapshot?.nodes ?? []
     }
 
+    public func activeWaitingDemandTickets(now: Date = Date()) -> [FleetGPUDemandTicket] {
+        let raw = snapshot?.waitingDemand ?? []
+        return raw
+            .filter { ticket in
+                guard let rem = ticket.liveRemainingSeconds(now: now) else { return true }
+                return rem > 0
+            }
+            .sorted { lhs, rhs in
+                if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+                return lhs.ticketId < rhs.ticketId
+            }
+    }
+
+    public func activeBalanceZone(now: Date = Date()) -> FleetGPUBalanceZoneSnapshot? {
+        let tickets = activeWaitingDemandTickets(now: now)
+        if let bz = snapshot?.balanceZone, bz.active || !bz.directives.isEmpty || !tickets.isEmpty {
+            return bz
+        }
+        guard !tickets.isEmpty else { return nil }
+        let waitingCaps = Array(Set(tickets.map(\.capability).filter { !$0.isEmpty })).sorted()
+        let waitingSvcs = Array(Set(tickets.map(\.serviceId).filter { !$0.isEmpty })).sorted()
+        return FleetGPUBalanceZoneSnapshot(
+            active: true,
+            reservedLanes: max(1, waitingSvcs.count),
+            waitingServices: waitingSvcs,
+            waitingCapabilities: waitingCaps
+        )
+    }
+
+    public var orderedYieldDirectives: [FleetGPUYieldDirective] {
+        guard let map = snapshot?.balanceZone?.directives, !map.isEmpty else { return [] }
+        return map.values.sorted { lhs, rhs in
+            if lhs.heldCards != rhs.heldCards { return lhs.heldCards > rhs.heldCards }
+            return lhs.serviceId < rhs.serviceId
+        }
+    }
+
+    public func yieldDirective(forNodeId nodeId: String) -> FleetGPUYieldDirective? {
+        orderedYieldDirectives.first { $0.yieldNodes.contains(nodeId) }
+    }
+
+    public func nodeDisplayTitle(for nodeId: String) -> String {
+        allNodes.first(where: { $0.nodeId == nodeId })?.displayName ?? nodeId
+    }
+
+    public func dynamicYieldBannerSummary(now: Date = Date()) -> (
+        headline: String,
+        detail: String,
+        modeBadge: String,
+        reservedLanes: Int,
+        yieldNodeTitles: [String],
+        tickets: [FleetGPUDemandTicket]
+    )? {
+        let tickets = activeWaitingDemandTickets(now: now)
+        guard let bz = activeBalanceZone(now: now) else { return nil }
+        let directives = orderedYieldDirectives
+        guard bz.active || !directives.isEmpty || !tickets.isEmpty else { return nil }
+
+        let targetTargets: [String] = {
+            if let firstDir = directives.first, !firstDir.waitingCapabilities.isEmpty {
+                return firstDir.waitingCapabilities
+            }
+            if !bz.waitingCapabilities.isEmpty { return bz.waitingCapabilities }
+            let ticketCaps = tickets.map(\.capability).filter { !$0.isEmpty }
+            if !ticketCaps.isEmpty { return Array(Set(ticketCaps)).sorted() }
+            if !bz.waitingServices.isEmpty { return bz.waitingServices }
+            return tickets.map(\.serviceId).filter { !$0.isEmpty }
+        }()
+        let targetLabel = targetTargets.isEmpty ? "跨服务交互请求" : targetTargets.joined(separator: " / ")
+
+        if let primaryDir = directives.first {
+            let yieldTitles = primaryDir.yieldNodes.map { nodeDisplayTitle(for: $0) }
+            let headline: String
+            let detail: String
+            if primaryDir.yieldMode == "single_card_turn_yield" || primaryDir.targetMaxCards == 0 {
+                headline = "动态避让中 · \(primaryDir.serviceId) 将在当前分片结束后礼让 1 回合予 \(targetLabel)"
+                let nodeClause = yieldTitles.isEmpty ? "" : "退让节点：\(yieldTitles.joined(separator: "、")) · "
+                detail = "\(nodeClause)单卡零强杀保护：待当前在算原子切片完成后自动释放并 --unload-self 归零显存。"
+            } else {
+                headline = "动态避让中 · \(primaryDir.serviceId) 正在从 \(primaryDir.heldCards) 卡缩容至 \(primaryDir.targetMaxCards) 卡礼让 \(targetLabel)"
+                let nodeClause = yieldTitles.isEmpty ? "" : "退让节点：\(yieldTitles.joined(separator: "、")) · "
+                detail = "\(nodeClause)保留 \(primaryDir.targetMaxCards) 卡继续稳跑不中断，腾出卡待当片完成即 --unload-self 归零显存。"
+            }
+            return (
+                headline: headline,
+                detail: detail,
+                modeBadge: primaryDir.modeBadgeLabel,
+                reservedLanes: max(1, bz.reservedLanes),
+                yieldNodeTitles: yieldTitles,
+                tickets: tickets
+            )
+        }
+
+        let yieldTitles = bz.yieldNodes.map { nodeDisplayTitle(for: $0) }
+        let lanes = max(1, bz.reservedLanes)
+        return (
+            headline: "动态平衡区已激活 · 已预留 \(lanes) 条算力通道礼让 \(targetLabel)",
+            detail: "后台低优批次自动避让预留通道，并发广播 WoL 唤醒待命卡与轮询在途切片释放。",
+            modeBadge: "平衡区预留 \(lanes) 通道",
+            reservedLanes: lanes,
+            yieldNodeTitles: yieldTitles,
+            tickets: tickets
+        )
+    }
+
     /// Core glanceable cards for the Tailscale-style `.fleet` menu bar Popover (Tier 1 CUDA + Tier 0 Local Controller).
     public var popoverCoreNodes: [FleetGPUNodeSnapshot] {
         let candidates = allNodes.filter { $0.tier == .tier1LanCuda || $0.tier == .tier0Local }

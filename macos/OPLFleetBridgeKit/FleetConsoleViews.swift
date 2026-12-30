@@ -914,6 +914,107 @@ public struct FleetConsoleRootView: View {
     }
 }
 
+// MARK: - v2.2 Dynamic Elastic Auto-Yield Banner & Capsules (Tab 1 & Tab 4)
+
+struct FleetDynamicYieldBannerView: View {
+    @ObservedObject var store: FleetGPUConsoleStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0)) { context in
+            if let info = store.dynamicYieldBannerSummary(now: context.date) {
+                let isDark = colorScheme == .dark
+                let accent: Color = isDark ? Color(red: 0.36, green: 0.78, blue: 1.0) : Color(red: 0.08, green: 0.44, blue: 0.86)
+
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(alignment: .top, spacing: 11) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 14.5, weight: .bold))
+                            .foregroundStyle(accent)
+                            .frame(width: 30, height: 30)
+                            .background(accent.opacity(isDark ? 0.20 : 0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 7) {
+                                Text(info.headline)
+                                    .font(.system(size: 12.5, weight: .bold).monospacedDigit())
+                                    .foregroundStyle(.primary)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                Spacer(minLength: 6)
+
+                                Text(info.modeBadge)
+                                    .font(.system(size: 10.5, weight: .semibold, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2.5)
+                                    .background(accent.opacity(isDark ? 0.20 : 0.11), in: Capsule())
+                                    .fixedSize(horizontal: true, vertical: false)
+
+                                Text("预留通道 \(info.reservedLanes)")
+                                    .font(.system(size: 10.5, weight: .semibold, design: .rounded).monospacedDigit())
+                                    .foregroundStyle(.teal)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2.5)
+                                    .background(Color.teal.opacity(isDark ? 0.18 : 0.11), in: Capsule())
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+
+                            Text(info.detail)
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    if !info.tickets.isEmpty || !info.yieldNodeTitles.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(info.yieldNodeTitles, id: \.self) { nodeTitle in
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                        .font(.system(size: 9, weight: .bold))
+                                    Text("退让卡: \(nodeTitle)")
+                                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                                }
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.orange.opacity(isDark ? 0.18 : 0.11), in: Capsule())
+                            }
+
+                            ForEach(info.tickets.prefix(3)) { ticket in
+                                let remText = ticket.liveRemainingSeconds(now: context.date).map { " · \($0)s" } ?? ""
+                                let label = ticket.capability.isEmpty ? ticket.serviceId : ticket.capability
+                                HStack(spacing: 4) {
+                                    Image(systemName: "hourglass")
+                                        .font(.system(size: 9, weight: .bold))
+                                    Text("等待票据: \(label) · P\(ticket.priority)\(remText)")
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
+                                }
+                                .foregroundStyle(isDark ? .cyan : .blue)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background((isDark ? Color.cyan : Color.blue).opacity(isDark ? 0.16 : 0.09), in: Capsule())
+                            }
+
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+                .padding(13)
+                .background(
+                    FleetConsolePalette.cardFill(isDark: isDark),
+                    in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .strokeBorder(accent.opacity(isDark ? 0.38 : 0.28), lineWidth: 0.95)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Six-State Status Card Component
 
 struct FleetSixStateBannerView: View {
@@ -1061,6 +1162,15 @@ struct FleetConsoleNodesPane: View {
                         .lineLimit(1)
 
                     Spacer(minLength: 4)
+
+                    if let yDir = store.yieldDirective(forNodeId: node.nodeId) {
+                        Text(yDir.targetMaxCards == 0 ? "回合礼让" : "缩容退让")
+                            .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.orange.opacity(isDark ? 0.20 : 0.12), in: Capsule())
+                    }
 
                     Text(node.tier.badgeLabel)
                         .font(.system(size: 9.5, weight: .bold, design: .rounded).monospacedDigit())
@@ -1219,6 +1329,9 @@ struct FleetConsoleNodesPane: View {
                     }
                 }
             }
+
+            // 1.5 v2.2 Live Cross-Service Dynamic Auto-Yield Banner
+            FleetDynamicYieldBannerView(store: store)
 
             // 2. Six-State Banner
             FleetSixStateBannerView(
@@ -2102,6 +2215,9 @@ struct FleetConsoleActivityPane: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
+                // 0. v2.2 Live Cross-Service Dynamic Auto-Yield Banner
+                FleetDynamicYieldBannerView(store: store)
+
                 // 1. Top Live Active GPU Leases Table
                 VStack(alignment: .leading, spacing: 11) {
                     HStack {
@@ -2256,6 +2372,14 @@ struct FleetConsoleActivityPane: View {
             HStack(spacing: 4.5) {
                 Text(lease.capability ?? lease.serviceId ?? "gpu")
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                if let nid = lease.nodeId, store.yieldDirective(forNodeId: nid) != nil {
+                    Text("退让中")
+                        .font(.system(size: 9.5, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(isDark ? 0.20 : 0.12), in: Capsule())
+                }
                 if !lease.exclusiveTags.isEmpty {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 9, weight: .semibold))
