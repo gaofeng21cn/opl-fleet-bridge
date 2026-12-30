@@ -456,18 +456,19 @@ public struct FleetConsoleRootView: View {
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "terminal")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text(store.isLogDrawerExpanded ? "收起日志" : "操作日志 (\(store.logs.count))")
+                            Image(systemName: store.isLogDrawerExpanded ? "chevron.down" : "terminal")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(store.isLogDrawerExpanded ? "收起抽屉" : "日志 (\(store.logs.count))")
                                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                         }
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(store.isLogDrawerExpanded ? .primary : .secondary)
                     }
                     .buttonStyle(.plain)
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     if let onCloseToMenuBar {
+                        Divider().frame(height: 11)
                         Button(action: onCloseToMenuBar) {
                             Text("隐藏 ⌘W")
                                 .font(.system(size: 10.5, weight: .medium).monospacedDigit())
@@ -785,8 +786,8 @@ public struct FleetConsoleRootView: View {
                                             .foregroundStyle(.secondary)
                                         Spacer()
                                         Text("\(entry.durationMs) ms")
-                                            .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
-                                            .foregroundStyle(.tertiary)
+                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced).monospacedDigit())
+                                            .foregroundStyle(.secondary)
                                     }
                                     Text(entry.detail)
                                         .font(.system(size: 10.5))
@@ -1011,7 +1012,7 @@ struct FleetConsoleNodesPane: View {
                 }
                 .padding(14)
             }
-            .frame(width: 320)
+            .frame(width: 356)
             .background(isDark ? Color(red: 0.105, green: 0.112, blue: 0.135) : Color(red: 0.946, green: 0.955, blue: 0.972))
 
             Rectangle()
@@ -1072,32 +1073,36 @@ struct FleetConsoleNodesPane: View {
                         )
                 }
 
-                HStack(spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(node.gpuName ?? node.gpuApi.uppercased())
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     Text(node.formattedVRAMSummary)
                         .font(.system(size: 10.5, weight: .semibold, design: .rounded).monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 if node.effectiveVRAMTotalMiB > 0 {
                     FleetMiniVRAMBar(node: node, height: 5)
                 }
 
-                HStack(spacing: 5) {
+                HStack(alignment: .top, spacing: 5) {
                     Text(node.primaryHolderSummary)
                         .font(.system(size: 10))
                         .foregroundStyle(node.hasBusyInference ? accent : .secondary)
-                        .lineLimit(1)
-                    Spacer()
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
                     if let temp = node.tempC, node.powerState == .online {
                         Text("\(temp)°C")
                             .font(.system(size: 10, weight: .medium).monospacedDigit())
                             .foregroundStyle(temp >= 78 ? .orange : .secondary)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
@@ -1229,7 +1234,8 @@ struct FleetConsoleNodesPane: View {
                 telemetryMetricCard(
                     title: node.tier == .tier0Local ? "统一内存容量" : "GPU 显存容量",
                     value: node.formattedVRAMSummary,
-                    subtitle: node.gpuName ?? node.gpuApi.uppercased(),
+                    subtitle: (node.gpuName ?? node.gpuApi.uppercased())
+                        .replacingOccurrences(of: "NVIDIA GeForce ", with: ""),
                     symbol: "memorychip.fill",
                     tint: isDark ? .cyan : .blue,
                     isDark: isDark
@@ -1411,11 +1417,10 @@ struct FleetConsoleNodesPane: View {
 
                         Spacer(minLength: 6)
 
-                        if svc.vramUsedMiB > 0 {
-                            Text("\(svc.vramUsedMiB) MiB")
-                                .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
+                        Text(svc.vramUsedMiB > 0 ? "\(svc.vramUsedMiB) MiB" : "")
+                            .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 84, alignment: .trailing)
 
                         let badgeText: String = {
                             if svc.state == .warmIdle, let rem = svc.idleTTLRemainingSec {
@@ -1426,6 +1431,7 @@ struct FleetConsoleNodesPane: View {
                         Text(badgeText)
                             .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(stColor)
+                            .frame(minWidth: 94, alignment: .center)
                             .padding(.horizontal, 7.5)
                             .padding(.vertical, 2.5)
                             .background(stColor.opacity(isDark ? 0.18 : 0.11), in: Capsule())
@@ -1765,17 +1771,29 @@ struct FleetConsoleServicesPane: View {
                 .controlSize(.small)
                 .disabled(isProbing)
 
-                Button {
-                    Task { await store.evictIdleVRAM(nodeId: cell.nodeId, serviceTitle: "\(cell.nodeDisplayName) · \(svc.displayTitle)") }
-                } label: {
-                    Label(isEvicting ? "卸载中…" : "礼貌卸载", systemImage: "arrow.down.doc")
-                        .font(.system(size: 11.5, weight: .semibold))
+                if cell.canPoliteEvict && !isEvicting {
+                    Button {
+                        Task { await store.evictIdleVRAM(nodeId: cell.nodeId, serviceTitle: "\(cell.nodeDisplayName) · \(svc.displayTitle)") }
+                    } label: {
+                        Label("礼貌卸载", systemImage: "arrow.down.doc")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.teal)
+                    .controlSize(.small)
+                    .help(cell.evictTooltip)
+                } else {
+                    Button {
+                        // Guarded no-op while disabled
+                    } label: {
+                        Label(isEvicting ? "卸载中…" : "礼貌卸载", systemImage: "arrow.down.doc")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(true)
+                    .help(cell.evictTooltip)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.teal)
-                .controlSize(.small)
-                .disabled(!cell.canPoliteEvict || isEvicting)
-                .help(cell.evictTooltip)
             }
 
             HStack(spacing: 14) {
@@ -2211,7 +2229,7 @@ struct FleetConsoleActivityPane: View {
             Text("优先级").frame(width: 56, alignment: .trailing)
             Text("已占时长").frame(width: 72, alignment: .trailing)
             Text("剩余 TTL").frame(width: 88, alignment: .trailing)
-            Text("操作").frame(width: 96, alignment: .trailing)
+            Text("操作").frame(width: 116, alignment: .trailing)
         }
         .font(.system(size: 10.5, weight: .semibold))
         .foregroundStyle(.tertiary)
@@ -2264,15 +2282,16 @@ struct FleetConsoleActivityPane: View {
                 .frame(width: 88, alignment: .trailing)
 
             HStack {
-                Spacer()
-                Button(isOrphan ? "回收孤儿" : "手动归还…") {
+                Spacer(minLength: 0)
+                Button(isOrphan ? "回收孤儿" : "手动归还") {
                     store.pendingLeaseReleaseTarget = lease
                 }
                 .buttonStyle(.bordered)
                 .tint(isOrphan ? .orange : .secondary)
                 .controlSize(.mini)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .frame(width: 96, alignment: .trailing)
+            .frame(width: 116, alignment: .trailing)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)

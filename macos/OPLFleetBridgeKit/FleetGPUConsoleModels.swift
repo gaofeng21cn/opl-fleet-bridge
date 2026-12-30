@@ -456,11 +456,11 @@ public enum FleetVRAMSegmentCategory: String, Codable, Equatable, Sendable {
 
     public func color(isDark: Bool) -> Color {
         switch self {
-        case .comfy: return isDark ? .cyan : .blue
-        case .tts: return .teal
-        case .rpLLM: return .indigo
-        case .immichML: return .mint
-        case .systemReserved: return .orange.opacity(0.82)
+        case .comfy: return isDark ? Color(red: 0.25, green: 0.62, blue: 1.0) : .blue
+        case .tts: return isDark ? Color(red: 0.20, green: 0.80, blue: 0.60) : Color(red: 0.08, green: 0.62, blue: 0.45)
+        case .rpLLM: return isDark ? Color(red: 0.66, green: 0.48, blue: 0.98) : .purple
+        case .immichML: return isDark ? Color(red: 0.96, green: 0.64, blue: 0.26) : Color(red: 0.88, green: 0.50, blue: 0.12)
+        case .systemReserved: return isDark ? Color(red: 0.62, green: 0.65, blue: 0.72) : Color(red: 0.46, green: 0.50, blue: 0.58)
         case .free: return isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.075)
         }
     }
