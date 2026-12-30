@@ -683,6 +683,7 @@ public struct FleetBridgeState: Equatable, Sendable {
     public let cooperationEnabled: Bool
     public let enabledPlugins: Set<FleetBridgePluginID>
     public let stripMode: FleetBridgeStripMode
+    public let keepAwakeMode: FleetBridgeKeepAwakeMode
     public let leaderSlot: FleetBridgeSlotID
     public let shouldShowStatusItem: Bool
     public let isUnifiedBridgeMode: Bool
@@ -743,7 +744,8 @@ public enum FleetBridgeElection {
     ) -> FleetBridgeState {
         evaluate(selfSlot: selfSlot, cooperationEnabled: preferences.cooperationEnabled,
                  stripMode: preferences.stripMode, slots: slots, enabledPlugins: preferences.enabledPlugins,
-                 servicePlugins: servicePlugins, onboardingDismissed: preferences.onboardingDismissed)
+                 servicePlugins: servicePlugins, onboardingDismissed: preferences.onboardingDismissed,
+                 keepAwakeMode: preferences.keepAwakeMode)
     }
 
     public static func evaluate(
@@ -753,7 +755,8 @@ public enum FleetBridgeElection {
         slots: [FleetBridgeSlotID: FleetBridgeSlotEnvelope],
         enabledPlugins: Set<FleetBridgePluginID> = Set(FleetBridgePluginID.allCases),
         servicePlugins: [ServicePluginRuntimeStatus] = [],
-        onboardingDismissed: Bool = false
+        onboardingDismissed: Bool = false,
+        keepAwakeMode: FleetBridgeKeepAwakeMode = .onDemand
     ) -> FleetBridgeState {
         let leadCandidates = slots.values
             .filter { $0.canLead }
@@ -836,6 +839,7 @@ public enum FleetBridgeElection {
             cooperationEnabled: cooperationEnabled,
             enabledPlugins: enabledPlugins,
             stripMode: stripMode,
+            keepAwakeMode: keepAwakeMode,
             leaderSlot: leaderSlot,
             shouldShowStatusItem: shouldShowStatusItem,
             isUnifiedBridgeMode: isUnified,

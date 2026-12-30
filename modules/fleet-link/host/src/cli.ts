@@ -40,13 +40,13 @@ import {
   reuseLocalGatewayOrOplForHost,
 } from "./internet.js";
 import type { LinkHandler } from "./loopback.js";
-import { MultiHarnessRouter } from "./router.js";
+import { MultiHarnessRouter, ownerEventThreadId } from "./router.js";
 import { errorCode } from "./runtime.js";
 import { manageService, normalizeServicePath, stableNodeExecutable, type ServiceAction, type ServiceOptions } from "./service-manager.js";
-import { fields, LinkError, required, string, type Fields } from "./types.js";
+import { array, fields, LinkError, required, string, type Fields, type OwnerEvent } from "./types.js";
 import { resolveMacProxyEnv } from "./shellenv.js";
 import { installHostProcessGuards } from "./process-guard.js";
-import { startPowerGuard } from "./power.js";
+import { createPowerGuard } from "./power.js";
 
 const HARNESS_IDS: readonly string[] = SUPPORTED_HARNESS_IDS;
 const SERVICE_ACTIONS = ["install", "uninstall", "start", "stop", "restart", "status"];
@@ -275,9 +275,55 @@ async function start(config: Config) {
   const cwd = process.cwd();
   let settings = { ...config.saved, ...config.overrides };
   const shellEnv = await resolveMacProxyEnv();
-  const powerGuard = await startPowerGuard();
+  const powerGuard = createPowerGuard();
   const adapters = makeHarnesses([...HARNESS_IDS], cwd, config.directory, { env: shellEnv, approvalMode: settings.approvalMode });
   const router = new MultiHarnessRouter(adapters, cwd, settings.enabledHarnesses);
+  const turnPowerKey = (harnessId: string, threadId: string, turnId: string) =>
+    `turn:${harnessId || "unknown"}:${threadId}:${turnId || "active"}`;
+  const onRouterPowerEvent = (event: OwnerEvent) => {
+    const harnessId = string(event.params.harnessId);
+    // Passive read-only desktop watcher tracks local desktop chats and cannot run remote turns.
+    if (harnessId === "antigravity-desktop") return;
+    if (event.method === "harnesses/changed") {
+      for (const raw of array(event.params.harnesses)) {
+        const harness = fields(raw);
+        const id = string(harness.id);
+        if (id && (harness.enabled === false || harness.online === false)) {
+          powerGuard.clearPrefix(`turn:${id}:`);
+        }
+      }
+      return;
+    }
+    const threadId = ownerEventThreadId(event);
+    if (!threadId) return;
+    const turnId = string(event.params.turnId)
+      || string(fields(event.params.turn).id)
+      || string(fields(event.params.turn).turnId)
+      || string(fields(event.params.params).turnId);
+    const key = turnPowerKey(harnessId, threadId, turnId);
+    switch (event.method) {
+      case "turn/started":
+        powerGuard.acquire(key);
+        break;
+      case "item/started":
+      case "item/completed":
+      case "item/agentMessage/delta":
+      case "item/reasoning/textDelta":
+        powerGuard.touch(key);
+        break;
+      case "turn/completed":
+        powerGuard.release(key);
+        if (!turnId) {
+          powerGuard.clearPrefix(`turn:${harnessId || "unknown"}:${threadId}:`);
+        } else {
+          powerGuard.release(turnPowerKey(harnessId, threadId, ""));
+        }
+        break;
+      default:
+        break;
+    }
+  };
+  router.on("event", onRouterPowerEvent);
   const hostName = process.env.OPL_LINK_HOST_NAME || hostname();
   let menuBarState: MenuBarState | undefined;
   let oplAppState: OplAppState | undefined;
@@ -579,6 +625,7 @@ async function start(config: Config) {
           const { devices } = companion.readDevices();
           return { running: true, ready: live, pid: process.pid, dataDir: config.directory, cwd, hostName, ...buildInfo,
             direct: direct?.endpoint ?? null, remoteEnabled: remoteEnabled(), relay: relayStatus(), config: settings,
+            powerGuard: { active: powerGuard.isActive(), activeLeases: powerGuard.activeCount() },
             account, pairedDevices: devices.length, devices, harnesses, service, desktop, menuBar: menuBarSummary(), oplApp: oplAppSummary() };
         }
         case "pair": return companion.createPairing();
@@ -820,6 +867,7 @@ async function start(config: Config) {
     uninstallGuards();
     process.off("SIGTERM", signal);
     process.off("SIGINT", signal);
+    router.off("event", onRouterPowerEvent);
     const results = await Promise.allSettled([control?.close(), direct?.close(), companion?.close(), internet?.close(), router.stop(), powerGuard.stop(), crossdeskSidecar?.stop()]);
     const failure = results.find(result => result.status === "rejected");
     if (failure?.status === "rejected") throw failure.reason;

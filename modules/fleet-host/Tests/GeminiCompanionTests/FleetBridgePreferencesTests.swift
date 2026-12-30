@@ -64,4 +64,23 @@ final class FleetBridgePreferencesTests: XCTestCase {
         try bus.writePreferences(FleetBridgePreferences(enabledPlugins: [.fleetHost]))
         XCTAssertEqual(bus.readPreferences(environment: ["HOME": home.path], fileManager: fm).enabledPlugins, [.fleetHost])
     }
+
+    func testKeepAwakeModeDefaultsAndForwardCompatibleDecode() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let bus = FleetBridgeBus(baseDirectoryURL: home.appendingPathComponent("bridge"))
+
+        XCTAssertEqual(FleetBridgePreferences().keepAwakeMode, .onDemand)
+
+        // Legacy JSON missing keepAwakeMode decodes cleanly to .onDemand.
+        let legacyJSON = #"{"schema":"opl_fleet_bridge_preferences.v1","cooperationEnabled":true}"#.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(FleetBridgePreferences.self, from: legacyJSON)
+        XCTAssertEqual(decoded.keepAwakeMode, .onDemand)
+
+        try bus.writePreferences(FleetBridgePreferences(keepAwakeMode: .whilePluggedIn))
+        XCTAssertEqual(bus.readPreferences().keepAwakeMode, .whilePluggedIn)
+
+        try bus.writePreferences(FleetBridgePreferences(keepAwakeMode: .onDemand))
+        XCTAssertEqual(bus.readPreferences().keepAwakeMode, .onDemand)
+    }
 }

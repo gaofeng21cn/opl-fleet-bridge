@@ -39,10 +39,41 @@ public enum FleetBridgePluginID: String, Codable, CaseIterable, Identifiable, Se
     public var platformLabel: String { self == .fleetHost ? "含 macOS 专属增强" : "全平台" }
 }
 
+public enum FleetBridgeKeepAwakeMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case onDemand = "on_demand"
+    case whilePluggedIn = "while_plugged_in"
+
+    public var id: String { rawValue }
+
+    public var menuTitle: String {
+        switch self {
+        case .onDemand: return "仅任务期间防休眠（默认）"
+        case .whilePluggedIn: return "插电时保持唤醒（不插电自动休眠）"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .onDemand: return "按需防休眠"
+        case .whilePluggedIn: return "插电保活"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .onDemand:
+            return "空闲时按系统策略自动休眠省电；仅在远程执行任务期间临时防休眠。"
+        case .whilePluggedIn:
+            return "插电时防止系统空闲休眠（允许显示器熄屏；接外显时合盖不休眠），拔电后恢复正常休眠。无外显合盖防睡请搭配 Amphetamine。"
+        }
+    }
+}
+
 public struct FleetBridgePreferences: Codable, Equatable, Sendable {
     public var schema: String
     public var cooperationEnabled: Bool
     public var stripMode: FleetBridgeStripMode
+    public var keepAwakeMode: FleetBridgeKeepAwakeMode
     public var fuelSortMode: FleetBridgeFuelSortMode
     public var fuelAutoCollapseInactive: Bool
     public var fuelProviderOrder: [String]
@@ -54,6 +85,7 @@ public struct FleetBridgePreferences: Codable, Equatable, Sendable {
     public init(
         cooperationEnabled: Bool = true,
         stripMode: FleetBridgeStripMode = .throughput,
+        keepAwakeMode: FleetBridgeKeepAwakeMode = .onDemand,
         fuelSortMode: FleetBridgeFuelSortMode = .custom,
         fuelAutoCollapseInactive: Bool = false,
         fuelProviderOrder: [String] = [],
@@ -65,6 +97,7 @@ public struct FleetBridgePreferences: Codable, Equatable, Sendable {
         self.schema = FleetBridgeSchema.preferences
         self.cooperationEnabled = cooperationEnabled
         self.stripMode = stripMode
+        self.keepAwakeMode = keepAwakeMode
         self.fuelSortMode = fuelSortMode
         self.fuelAutoCollapseInactive = fuelAutoCollapseInactive
         self.fuelProviderOrder = fuelProviderOrder
@@ -75,7 +108,7 @@ public struct FleetBridgePreferences: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schema, cooperationEnabled, stripMode
+        case schema, cooperationEnabled, stripMode, keepAwakeMode
         case fuelSortMode, fuelAutoCollapseInactive, fuelProviderOrder, fuelProviderDisplayModes
         case enabledPlugins, onboardingDismissed, updatedAt
     }
@@ -85,6 +118,7 @@ public struct FleetBridgePreferences: Codable, Equatable, Sendable {
         self.schema = try c.decodeIfPresent(String.self, forKey: .schema) ?? FleetBridgeSchema.preferences
         self.cooperationEnabled = try c.decodeIfPresent(Bool.self, forKey: .cooperationEnabled) ?? true
         self.stripMode = try c.decodeIfPresent(FleetBridgeStripMode.self, forKey: .stripMode) ?? .throughput
+        self.keepAwakeMode = try c.decodeIfPresent(FleetBridgeKeepAwakeMode.self, forKey: .keepAwakeMode) ?? .onDemand
         self.fuelSortMode = try c.decodeIfPresent(FleetBridgeFuelSortMode.self, forKey: .fuelSortMode) ?? .custom
         self.fuelAutoCollapseInactive = try c.decodeIfPresent(Bool.self, forKey: .fuelAutoCollapseInactive) ?? false
         self.fuelProviderOrder = try c.decodeIfPresent([String].self, forKey: .fuelProviderOrder) ?? []

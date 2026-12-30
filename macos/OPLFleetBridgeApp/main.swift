@@ -31,6 +31,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
     @Published var notificationsEnabled = FleetBridgeNotificationRouter.shared.notificationsEnabled
 
     private let autoApprover = GeminiAutoApprover()
+    private let powerManager = FleetBridgePowerManager()
     private var autoApproverRunning = false
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
@@ -109,6 +110,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         NSApp.setActivationPolicy(.accessory)
         ProcessInfo.processInfo.disableAutomaticTermination("OPL Fleet Bridge")
         signalSource = EmbeddedLifecycle.terminateApplicationOnSignal()
+        powerManager.start()
         autoApprover.onStateChange = { [weak self] in
             self?.syncAutoApproverPublishedState()
         }
@@ -824,6 +826,9 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
             servicePlugins: servicePlugins.statuses
         )
         if state != projected { state = projected }
+        let activeHostJobs = max(0, projected.hostPayload?.localRunningJobs ?? 0)
+            + max(0, projected.hostPayload?.remoteRunningJobs ?? 0)
+        powerManager.reconcile(mode: preferences.keepAwakeMode, activeHostJobCount: activeHostJobs)
         FleetGPUConsoleStore.shared.syncHostPayload(projected.hostPayload)
         updateStatusItem()
     }
@@ -975,6 +980,18 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         do {
             try bus.writePreferences(preferences)
             reconcile(preferences)
+        } catch {
+            showActionError(error.localizedDescription)
+        }
+    }
+
+    func selectKeepAwakeMode(_ mode: FleetBridgeKeepAwakeMode) {
+        var preferences = bus.readPreferences()
+        preferences.keepAwakeMode = mode
+        do {
+            try bus.writePreferences(preferences)
+            reconcile(preferences)
+            showActionMessage("已切换为「\(mode.shortTitle)」")
         } catch {
             showActionError(error.localizedDescription)
         }
@@ -1763,6 +1780,30 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         let copyItem = NSMenuItem(title: "复制 MCP 路径与地址", action: nil, keyEquivalent: "")
         copyItem.submenu = paths
         menu.addItem(copyItem)
+        let powerMenu = NSMenu()
+        powerMenu.autoenablesItems = false
+        for mode in FleetBridgeKeepAwakeMode.allCases {
+            let item = NSMenuItem(
+                title: mode.menuTitle,
+                action: #selector(selectKeepAwakeModeFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = state.keepAwakeMode == mode ? .on : .off
+            powerMenu.addItem(item)
+        }
+        powerMenu.addItem(.separator())
+        let powerHint = NSMenuItem(
+            title: "仅防系统空闲休眠（允许息屏）；无外显合盖防睡可搭配 Amphetamine",
+            action: nil,
+            keyEquivalent: ""
+        )
+        powerHint.isEnabled = false
+        powerMenu.addItem(powerHint)
+        let powerMenuItem = NSMenuItem(title: "休眠与保活策略", action: nil, keyEquivalent: "")
+        powerMenuItem.submenu = powerMenu
+        menu.addItem(powerMenuItem)
         addHostMenuItem("开机自动启动", "toggle_launch_at_login", checked: launchAtLogin, to: menu)
         menu.addItem(.separator())
         addHostMenuItem("重启宿主守护服务", "restart_daemon", key: "r", enabled: hostEnabled, to: menu)
@@ -1804,6 +1845,11 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
     @objc private func openServicePluginWebUIFromMenu(_ item: NSMenuItem) {
         guard let id = item.representedObject as? String else { return }
         servicePlugins.openWebUI(id: id)
+    }
+    @objc private func selectKeepAwakeModeFromMenu(_ item: NSMenuItem) {
+        guard let raw = item.representedObject as? String,
+              let mode = FleetBridgeKeepAwakeMode(rawValue: raw) else { return }
+        selectKeepAwakeMode(mode)
     }
     @objc private func checkForUpdatesFromMenu() { updater.checkForUpdates() }
     func requestUserQuit() {
@@ -1848,6 +1894,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
 
     func applicationWillTerminate(_ notification: Notification) {
         isQuitting = true
+        powerManager.stop()
         if autoApproverRunning {
             autoApprover.stop()
             autoApproverRunning = false
@@ -1886,6 +1933,7 @@ struct BridgeView: View {
             onSendAction: app.send,
             onToggleCooperation: { _ in },
             onSelectStripMode: app.selectStripMode,
+            onSelectKeepAwakeMode: app.selectKeepAwakeMode,
             onToggleNotifications: app.setNotifications,
             onRefresh: { app.triggerManualRefresh() },
             onQuit: { app.requestUserQuit() },
