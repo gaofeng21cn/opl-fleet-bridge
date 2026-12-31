@@ -63,7 +63,7 @@ python -m codex_model_manager --config config.json remove vendor-model --expecte
 
 若当前 Codex 与供应商直连已能稳定执行工具，可以保持桥关闭；模型管理不依赖启用桥。保留桥作为兼容选项，不代表所有新版客户端仍需要它，也不保证消除所有工具故障。
 
-`context` 和 `both` 是实验模式，无法保证解决所有供应商或客户端的工具问题。当前 DeepSeek Flash 协议适配支持 `deepseek-flash` 和 `deepseek-v4.1-flash` 两个模型 ID；桥作用范围必须选择实际使用的准确 ID。开发捕获默认关闭，启用后可能保存模型输出。具体协议范围见 [TOOL_RECOVERY.md](TOOL_RECOVERY.md)。
+`context` 和 `both` 是实验模式，无法保证解决所有供应商或客户端的工具问题。当前 DeepSeek Flash 协议适配支持 `deepseek-flash` 和 `deepseek-v4.1-flash` 两个模型 ID；桥作用范围必须选择实际使用的准确 ID。开发捕获默认关闭，启用后可能保存模型输出。具体协议范围见 [src/codex_model_manager/core/tool_recovery.py](src/codex_model_manager/core/tool_recovery.py)。
 
 ## 验证和构建
 
@@ -83,4 +83,4 @@ Get-Content "$env:TEMP\model-manager-smoke.txt" -Encoding UTF8
 
 测试使用临时配置、模拟运行时和本机假上游。GitHub Windows CI 验证源码，预览包工作流另外构建 PyInstaller 便携包；这些验证不代表真实 WSL 或供应商场景全部通过。便携构建包含 GUI 和独立 worker，输出位于 `dist`，已有 `user-data` 会阻止原地覆盖。
 
-第三方许可证见 [SOURCE_NOTICE.md](SOURCE_NOTICE.md)、[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) 和 [SUN_VALLEY_LICENSE.txt](SUN_VALLEY_LICENSE.txt)。
+第三方许可证见 [../../NOTICE](../../NOTICE)、[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) 与 [LICENSE](LICENSE)。

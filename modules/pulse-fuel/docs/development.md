@@ -6,7 +6,7 @@ Configuration and installed-runtime acceptance belong to [operations](operations
 ## macOS
 
 Use Swift 6 and a compatible Xcode/macOS toolchain. The deployment target is
-macOS 13, as declared by [Package.swift](../Package.swift).
+macOS 13, as declared by [Package.swift](../../../Package.swift).
 
 ```bash
 xcrun swift-format lint --recursive Sources Tests Package.swift
@@ -44,7 +44,7 @@ pwsh ./windows/scripts/build.ps1 -Runtime win-x64
 
 The script fetches and SHA-256-verifies pinned WinSparkle `0.9.4`
 (`WinSparkle.dll` and `winsparkle-tool.exe` via
-[fetch-winsparkle.ps1](../windows/scripts/fetch-winsparkle.ps1)), restores
+[fetch-winsparkle.ps1](../../../windows/pulse-fuel/scripts/fetch-winsparkle.ps1)), restores
 locked dependencies, runs both Core and Windows UI tests (including native
 WinSparkle Ed25519 key loading), and publishes self-contained native UI and
 provider executables alongside `WinSparkle.dll`. It emits
@@ -58,7 +58,7 @@ pwsh ./windows/scripts/build-installer.ps1 -Runtime win-x64
 
 This also emits `OPL-Fleet-Agent-Windows-win-x64-Setup.exe` (explicitly
 packaging `WinSparkle.dll`) and its checksum in `windows/dist`.
-[generate-windows-appcast.ps1](../windows/scripts/generate-windows-appcast.ps1)
+[generate-windows-appcast.ps1](../../../windows/pulse-fuel/scripts/generate-windows-appcast.ps1)
 uses verified `winsparkle-tool.exe` and `SPARKLE_ED25519_PRIVATE_KEY` to sign
 and verify `windows-appcast.xml` for WinSparkle. The scripts own the default
 source version; release automation passes the version being qualified
@@ -67,18 +67,18 @@ x64 emulation; a native Arm64 build is not a qualified target.
 
 ## Workflow boundaries
 
-[CI](../.github/workflows/ci.yml) runs on push and pull request across two jobs:
+[CI](../../../.github/workflows/ci.yml) runs on push and pull request across two jobs:
 `source` on `macos-latest` runs Swift lint/tests, focused shell checks
 (including [sparkle-updater-contract.test.sh](../Tests/sparkle-updater-contract.test.sh)
 and [windows-winsparkle-contract.test.sh](../Tests/windows-winsparkle-contract.test.sh)
 to enforce both desktop in-app updater contracts), and Package adapter tests;
 `windows` on `windows-latest` verifies pinned WinSparkle `0.9.4`, runs all
 Windows Core/UI tests (including native `WinSparkle.dll` checks), builds the
-Inno Setup installer, and runs [verify-updater.ps1](../windows/scripts/verify-updater.ps1)
+Inno Setup installer, and runs [verify-updater.ps1](../../../windows/pulse-fuel/scripts/verify-updater.ps1)
 to test ephemeral Ed25519 `windows-appcast.xml` signing, tamper rejection, and
 silent Inno Setup upgrade/relaunch.
 
-The manually dispatched [Qualification workflow](../.github/workflows/qualification.yml)
+The manually dispatched [CI workflow](../../../.github/workflows/ci.yml)
 owns universal development packaging (including verifying embedded universal
 `Sparkle.framework`), plus Windows installer/uninstaller checks (`WinSparkle.dll`
 included), installed-version readback, and WinSparkle signing/relaunch verification.
@@ -86,7 +86,7 @@ Source lint and tests run once in CI; Qualification adds only the packaged-artif
 checks. Unsigned development artifacts and a successful workflow are not public
 release or clean-machine acceptance.
 
-[Release](../.github/workflows/release.yml) owns release assets. Its macOS
+[Release](../../../.github/workflows/release.yml) owns release assets. Its macOS
 release job delegates signing, app/DMG notarization, Ed25519 `appcast.xml`
 generation, and release verification to the shared
 [reusable macOS Sparkle release workflow](https://github.com/gaofeng21cn/opl-release/blob/main/.github/workflows/reusable-macos-sparkle-release.yml).
@@ -97,10 +97,10 @@ in the same `release` environment, signs `windows-appcast.xml` against
 `OPL-Fleet-Agent-Windows-win-x64-Setup.exe` with the same Ed25519 private key,
 and fails closed without `SPARKLE_ED25519_PRIVATE_KEY`. macOS,
 Windows and the optional OPL integration share one product
-version and one annotated tag. The `opl-release` control plane's daily Package publisher updates these declarations together. The owner preparation hook copies the release version into the macOS and Windows provider fallbacks and their shared telemetry fixture. The publisher waits for the tag's native release workflow before publishing the same-version OCI Package. [verify-release.sh](../scripts/verify-release.sh)
+version and one annotated tag. The `opl-release` control plane's daily Package publisher updates these declarations together. The owner preparation hook copies the release version into the macOS and Windows provider fallbacks and their shared telemetry fixture. The publisher waits for the tag's native release workflow before publishing the same-version OCI Package. `verify-release` checks in [release.yml](../../../.github/workflows/release.yml)
 checks final notarized bytes, embedded `Sparkle.framework` signatures,
 architectures, Team ID `SVVC4TA784`, checksum, and `appcast.xml` consistency,
-and the `readback` job in [Release](../.github/workflows/release.yml) verifies
+and the `readback` job in [Release](../../../.github/workflows/release.yml) verifies
 all eight public release assets (including Ed25519 signatures for both
 `appcast.xml` and `windows-appcast.xml`) and checksums anonymously after
 publication. The Homebrew Tap consumes this release with `auto_updates true`;

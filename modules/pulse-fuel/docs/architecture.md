@@ -18,7 +18,7 @@ Antigravity: ~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jso
 ```
 
 The Swift [scanner](../Sources/OPLFleetAgentCore/SessionScanner.swift) and
-[Windows scanner](../windows/src/OPLFleetAgent.Core/SessionScanner.cs) recursively
+[Windows scanner](../../../windows/pulse-fuel/src/OPLFleetAgent.Core/SessionScanner.cs) recursively
 discover Codex session files, admit recently modified files and previously tracked
 files, then read appended bytes. On macOS,
 [AntigravitySessionScanner](../Sources/OPLFleetAgentCore/AntigravitySessionScanner.swift)
@@ -34,7 +34,7 @@ combines enabled sources and stays `ready` when at least one enabled source root
 exists.
 
 The [Swift parser](../Sources/OPLFleetAgentCore/TokenEventParser.swift) and its
-[Windows counterpart](../windows/src/OPLFleetAgent.Core/TokenEventParser.cs) own
+[Windows counterpart](../../../windows/pulse-fuel/src/OPLFleetAgent.Core/TokenEventParser.cs) own
 Codex accounting rules:
 
 - `last_token_usage` supplies the request increment. Cumulative
@@ -95,8 +95,8 @@ authority.
 
 ## Native and Package ownership
 
-The native app and command targets are defined by [Package.swift](../Package.swift)
-and the [Windows solution](../windows/OPLFleetAgent.Windows.sln). Native code owns
+The native app and command targets are defined by [Package.swift](../../../Package.swift)
+and the [Windows solution](../../../windows/pulse-fuel/OPLFleetAgent.Windows.sln). Native code owns
 local collection, sanitization, persistence, and platform installation.
 
 The optional [Package descriptor](../plugins/opl-fleet-agent/opl-package.json)
@@ -139,7 +139,7 @@ invocation instructions.
 
 The `opl_fleet_agent_telemetry.v1` envelope is defined in
 [FleetAgentProtocol.swift](../Sources/OPLFleetAgentCore/FleetAgentProtocol.swift)
-and [AmbientOps.cs](../windows/src/OPLFleetAgent.Core/AmbientOps.cs). Its advertised
+and [AmbientOps.cs](../../../windows/pulse-fuel/src/OPLFleetAgent.Core/AmbientOps.cs). Its advertised
 modes are `local`, `direct`, and `fleet`; these names do not prove each platform
 publishes every transport. Current capabilities cover observation, doctor, local
 Codex and macOS Antigravity telemetry, and the host dashboard. Neither the native Agent nor the
@@ -220,7 +220,7 @@ macOS uses a dual-track update model:
 
 Windows uses a parallel in-app + standalone installer model:
 
-- **In-app automatic updates (WinSparkle)**: [WindowsUpdateManager](../windows/src/OPLFleetAgent.Windows/WindowsUpdateManager.cs)
+- **In-app automatic updates (WinSparkle)**: [WindowsUpdateManager](../../../windows/pulse-fuel/src/OPLFleetAgent.Windows/WindowsUpdateManager.cs)
   loads pinned `WinSparkle.dll` alongside `OPLFleetAgent.exe`, checks the
   Ed25519-signed `windows-appcast.xml` feed at
   `releases/latest/download/windows-appcast.xml` every six hours (configurable
@@ -235,7 +235,7 @@ Windows uses a parallel in-app + standalone installer model:
   and portable ZIP archives ship alongside `windows-appcast.xml`. Session
   collection is independent and no log content is attached to update requests;
   desktop installation and upgrade behavior is documented in
-  [Windows installation](../windows/README.md).
+  [Windows installation](../../../windows/pulse-fuel/README.md).
 
 This repository owns release identity, macOS Sparkle `appcast.xml` and Windows
 WinSparkle `windows-appcast.xml` Ed25519 signatures, and assets. The Homebrew

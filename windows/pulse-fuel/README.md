@@ -29,9 +29,9 @@ Windows owns that preference, so pin OPL Fleet Agent once in Taskbar settings wh
 live TPS icon should remain in the primary notification area.
 
 The scanner and outbound privacy contract are owned by
-[architecture](../docs/architecture.md). Windows supports local collection and
+[architecture](../../modules/pulse-fuel/docs/architecture.md). Windows supports local collection and
 Gateway push but does not publish a Direct server. Gateway connection procedures
-and credential handling are in [Agent operations](../docs/operations.md).
+and credential handling are in [Agent operations](../../modules/pulse-fuel/docs/operations.md).
 
 The optional Package invokes the installed `OPLFleetAgentProvider` executable.
 It reads the same saved machine ID, display name, and Codex home as the native
@@ -96,7 +96,7 @@ provenance but do not replace Authenticode trust or SmartScreen reputation.
 
 ## Build a package
 
-See [development](../docs/development.md) for toolchains, build commands,
+See [development](../../modules/pulse-fuel/docs/development.md) for toolchains, build commands,
 current targets, and the separate CI, Qualification, and Release workflows.
 
 ## Install the portable archive

@@ -1,8 +1,8 @@
 # Agent Operations
 
 This guide owns operator configuration and installed-runtime acceptance. Public
-installation entry points are in the [README](../README.md); Windows installer,
-portable archive, and WSL details are in the [Windows guide](../windows/README.md).
+installation entry points are in the [README](../../../README.md); Windows installer,
+portable archive, and WSL details are in the [Windows guide](../../../windows/pulse-fuel/README.md).
 
 ## Choose the input
 
