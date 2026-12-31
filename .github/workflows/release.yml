@@ -133,27 +133,30 @@ jobs:
           path: .opl-release-toolchain
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: 'npm'
           cache-dependency-path: modules/fleet-link/host/package-lock.json
 
-      - name: Cache bundled Node and CrossDesk upstream archives
-        uses: actions/cache@v4
+      - name: Restore bundled Node and CrossDesk upstream archives
+        id: runtime-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cache/opl-bridge-runtime
           key: opl-bridge-runtime-${{ runner.os }}-node26.13.1-${{ hashFiles('scripts/crossdesk-host-manifest.json') }}
           restore-keys: |
             opl-bridge-runtime-${{ runner.os }}-node26.13.1-
 
-      - name: Cache SwiftPM packages and universal release build
-        uses: actions/cache@v4
+      - name: Restore SwiftPM packages (lockfile-anchored)
+        id: swift-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: .build
-          key: opl-bridge-swift-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-${{ hashFiles('macos/**/*.swift', 'modules/**/*.swift') }}
+          path: |
+            .build/checkouts
+            .build/repositories
+          key: opl-bridge-swift-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
           restore-keys: |
-            opl-bridge-swift-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-
             opl-bridge-swift-release-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Ensure zstd and universal2 Rust targets are installed
@@ -342,6 +345,22 @@ jobs:
           assert not any("/node_modules/" in e for e in embedded_entries), "Embedded archive must omit node_modules"
           PY
 
+      - name: Save runtime archive cache (on miss)
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/opl-bridge-runtime
+          key: opl-bridge-runtime-${{ runner.os }}-node26.13.1-${{ hashFiles('scripts/crossdesk-host-manifest.json') }}
+
+      - name: Save SwiftPM package cache (on miss)
+        if: steps.swift-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .build/checkouts
+            .build/repositories
+          key: opl-bridge-swift-release-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
+
       - name: Upload macOS release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -430,21 +449,21 @@ jobs:
         with:
           ref: ${{ steps.target.outputs.ref }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: ${{ steps.existing.outputs.already_uploaded != 'true' }}
         with:
           node-version: '24'
           cache: 'npm'
           cache-dependency-path: modules/fleet-link/host/package-lock.json
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         if: ${{ steps.existing.outputs.already_uploaded != 'true' }}
         with:
           dotnet-version: '8.0.x'
 
       - name: Cache NuGet packages
         if: ${{ steps.existing.outputs.already_uploaded != 'true' }}
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.nuget/packages
           key: opl-bridge-nuget-${{ runner.os }}-${{ hashFiles('windows/**/*.csproj') }}
@@ -868,7 +887,7 @@ jobs:
           path: .opl-release-toolchain
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
 
