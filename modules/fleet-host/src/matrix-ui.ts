@@ -61,13 +61,19 @@ export function renderMatrixAuthHtml(opts: { version?: string } = {}): string {
 <title>OPL Fleet Matrix · Access Gate</title>
 <style>
   :root {
-    --bg: #040806;
-    --panel: rgba(8, 15, 12, 0.92);
-    --border: rgba(0, 255, 156, 0.32);
-    --accent: #00ff9c;
+    --opl-bg-canvas: #040806;
+    --opl-bg-surface: rgba(8, 15, 12, 0.92);
+    --opl-border: rgba(0, 255, 156, 0.32);
+    --opl-accent: #00ff9c;
+    --opl-ink-primary: #dafae8;
+    --opl-ink-muted: #6ea48b;
+    --bg: var(--opl-bg-canvas);
+    --panel: var(--opl-bg-surface);
+    --border: var(--opl-border);
+    --accent: var(--opl-accent);
     --accent-dim: rgba(0, 255, 156, 0.12);
-    --text: #dafae8;
-    --muted: #6ea48b;
+    --text: var(--opl-ink-primary);
+    --muted: var(--opl-ink-muted);
     --err: #ff4769;
     --font-mono: "JetBrains Mono", "SF Mono", "Menlo", "Monaco", monospace;
   }
@@ -222,21 +228,31 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
 <style>
   :root {
     --native-safe-top: 0px;
-    --bg: #040807;
-    --bg-elev: rgba(8, 15, 13, 0.90);
+    --opl-bg-canvas: #040807;
+    --opl-bg-surface: rgba(8, 15, 13, 0.90);
+    --opl-border: rgba(0, 255, 156, 0.24);
+    --opl-accent: #00ff9c;
+    --opl-ink-primary: #dafae8;
+    --opl-ink-muted: #6ba189;
+    --bg: var(--opl-bg-canvas);
+    --bg-elev: var(--opl-bg-surface);
     --pane-bg: rgba(5, 11, 9, 0.94);
     --hud-bg: rgba(6, 13, 10, 0.78);
-    --border: rgba(0, 255, 156, 0.24);
+    --border: var(--opl-border);
     --border-active: rgba(0, 255, 156, 0.74);
-    --accent: #00ff9c;
+    --accent: var(--opl-accent);
     --accent-2: #38e8ff;
     --accent-dim: rgba(0, 255, 156, 0.13);
-    --text: #dafae8;
-    --muted: #6ba189;
+    --text: var(--opl-ink-primary);
+    --muted: var(--opl-ink-muted);
     --ok: #00ff9c;
     --err: #ff3b5c;
     --warn: #ffb000;
     --font-mono: "JetBrains Mono", "SF Mono", "Menlo", "Monaco", "Consolas", monospace;
+  }
+  button:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 1.5px solid var(--accent);
+    outline-offset: 2px;
   }
   html[data-theme="amber"] {
     --bg: #080502;
@@ -751,13 +767,16 @@ export function renderMatrixHtml(opts: { version?: string } = {}): string {
       transform 260ms ease;
     z-index: 5;
   }
+  .pane.spawning {
+    animation: paneSpawn 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
   @media (prefers-reduced-motion: reduce) {
     .pane {
       transition: opacity 150ms ease;
     }
-  }
-  .pane.spawning {
-    animation: paneSpawn 240ms cubic-bezier(0.22, 1, 0.36, 1);
+    .pane.spawning {
+      animation: none;
+    }
   }
   @keyframes paneSpawn {
     from { opacity: 0; transform: scale(0.975); }
