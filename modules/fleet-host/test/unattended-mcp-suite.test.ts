@@ -307,10 +307,15 @@ test('Layer B3: provisionMcpClients configures brand-new Gemini App out of the b
     assert.ok(claudeJson.mcpServers['opl-agent-runner']);
     assert.equal(fs.existsSync(path.join(freshHome, '.claude.json.opl-bak')), true);
 
-    // Verify Codex preserved comments & stayed idempotent on second run
+    // Verify Codex preserved comments, defaulted to remote-only, and stayed idempotent on second run
+    const codexReport = freshSummary.clients.find((c) => c.client === 'codex');
+    assert.deepEqual(codexReport?.allowed_domains, ['remote']);
+    assert.deepEqual(codexReport?.active_servers, ['opl-remote-compute']);
     const codexToml = fs.readFileSync(path.join(freshHome, '.codex', 'config.toml'), 'utf8');
     assert.match(codexToml, /# User comment preserved/);
     assert.match(codexToml, /\[mcp_servers\.opl-remote-compute\]/);
+    assert.doesNotMatch(codexToml, /\[mcp_servers\.opl-desktop-control\]/);
+    assert.doesNotMatch(codexToml, /\[mcp_servers\.opl-agent-runner\]/);
     const secondRun = upsertCodexTomlMcpServers(codexToml, [
       {
         key: 'opl-remote-compute',
@@ -320,6 +325,21 @@ test('Layer B3: provisionMcpClients configures brand-new Gemini App out of the b
       },
     ]);
     assert.equal(secondRun.nextToml, codexToml);
+
+    // Explicit opt-in for Codex desktop MCP must still work when requested
+    const optInCodexSummary = provisionMcpClients({
+      homeDir: freshHome,
+      repoDir: REPO_DIR,
+      approvalPolicy: 'unattended',
+      targets: ['codex'],
+      clientServices: { codex: ['remote', 'desktop'] },
+      provisionSkills: false,
+    });
+    const optInCodexReport = optInCodexSummary.clients.find((c) => c.client === 'codex');
+    assert.deepEqual(optInCodexReport?.allowed_domains, ['remote', 'desktop']);
+    assert.deepEqual(optInCodexReport?.active_servers, ['opl-remote-compute', 'opl-desktop-control']);
+    const optInCodexToml = fs.readFileSync(path.join(freshHome, '.codex', 'config.toml'), 'utf8');
+    assert.match(optInCodexToml, /\[mcp_servers\.opl-desktop-control\]/);
 
     // Regression (#69): quoted-root and quoted-segment TOML headers must be recognized as existing MCP sections
     const quotedCodexToml = [

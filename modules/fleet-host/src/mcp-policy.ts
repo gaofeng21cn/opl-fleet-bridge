@@ -16,7 +16,7 @@ export const VALID_MCP_SERVICE_DOMAINS: readonly McpClientServiceDomain[] = ['ru
 export const DEFAULT_CLIENT_SERVICE_DOMAINS: Record<McpClientId, readonly McpClientServiceDomain[]> = {
   gemini: ['runner', 'remote', 'desktop'],
   claude: ['runner', 'remote', 'desktop'],
-  codex: ['remote', 'desktop'],
+  codex: ['remote'],
   cursor: ['runner', 'remote', 'desktop'],
 };
 export const GEMINI_SERVICE_PRESET_DOMAINS: Record<GeminiMcpServicePreset, readonly McpClientServiceDomain[]> = {
