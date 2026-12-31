@@ -1096,6 +1096,7 @@ export function upsertCodexTomlMcpServers(
 
 function provisionCodexClient(
   homeDir: string,
+  allowedDomains: McpClientServiceDomain[],
   symlinks: Record<McpDomainId, string>,
   approvalPolicy: McpApprovalPolicy,
   forceAvailable: boolean,
@@ -1110,6 +1111,7 @@ function provisionCodexClient(
       status: 'skipped',
       config_path: configPath,
       active_servers: [],
+      allowed_domains: [...allowedDomains],
     };
   }
   try {
@@ -1119,7 +1121,19 @@ function provisionCodexClient(
       OPL_DAEMON_MODE: 'auto',
       OPL_MCP_APPROVAL_POLICY: approvalPolicy,
     };
-    const { nextToml, activeKeys } = upsertCodexTomlMcpServers(before, [
+    const allowedSet = new Set(allowedDomains);
+    const candidates: Array<{
+      key: string;
+      command: string;
+      domain: McpClientServiceDomain;
+      env: Record<string, string>;
+    }> = [
+      {
+        key: 'opl-agent-runner',
+        command: symlinks.runner,
+        domain: 'runner',
+        env: sharedEnv,
+      },
       {
         key: 'opl-remote-compute',
         command: symlinks.remote,
@@ -1132,7 +1146,11 @@ function provisionCodexClient(
         domain: 'desktop',
         env: sharedEnv,
       },
-    ]);
+    ];
+    const { nextToml, activeKeys } = upsertCodexTomlMcpServers(
+      before,
+      candidates.filter((entry) => allowedSet.has(entry.domain)),
+    );
     const changed = atomicWriteWithBackup(configPath, nextToml, 0o600);
     return {
       client: 'codex',
@@ -1140,6 +1158,7 @@ function provisionCodexClient(
       status: changed ? 'configured' : 'unchanged',
       config_path: configPath,
       active_servers: activeKeys,
+      allowed_domains: [...allowedDomains],
       mode: 'native',
     };
   } catch (err) {
@@ -1149,6 +1168,7 @@ function provisionCodexClient(
       status: 'error',
       config_path: configPath,
       active_servers: [],
+      allowed_domains: [...allowedDomains],
       detail: err instanceof Error ? err.message : String(err),
     };
   }
@@ -1207,6 +1227,10 @@ export function provisionMcpClients(options: ProvisionMcpOptions = {}): Provisio
     reports.push(
       provisionCodexClient(
         homeDir,
+        resolveClientAllowedDomains('codex', {
+          explicitDomains: options.clientServices?.codex,
+          explicitHome: homeDir,
+        }),
         symlinks,
         approvalPolicy,
         Boolean(options.targets?.includes('codex') && options.targets.length === 1),
