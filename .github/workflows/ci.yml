@@ -49,7 +49,7 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: modules/**/package-lock.json
-      - uses: gaofeng21cn/opl-release/.github/actions/setup-rust-cached@943fecae21a5fcce7ca5a0720b8f6ec28b8389d9
+      - uses: gaofeng21cn/opl-release/.github/actions/setup-rust-cached@0b87eee7b185917533473217f0bb26ea679e9298
         with:
           workspaces: native/fleet-core -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
