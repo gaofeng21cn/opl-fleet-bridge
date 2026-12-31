@@ -1,10 +1,12 @@
 import Foundation
-import XCTest
+import Testing
 
 @testable import OPLFleetAgentCore
 
-final class CrommaCodeSessionCounterTests: XCTestCase {
-  func testParsesActiveSessionsAndNormalizesHarnessKeysSafely() throws {
+@Suite("CrommaCodeSessionCounter Harness Normalization")
+struct CrommaCodeSessionCounterTests {
+  @Test("Parses active sessions within window and normalizes harness keys safely")
+  func parsesActiveSessionsAndNormalizesHarnessKeysSafely() {
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let json = #"""
       {
@@ -20,42 +22,15 @@ final class CrommaCodeSessionCounterTests: XCTestCase {
             "home": "/private/secret/home",
             "root": "/private/secret/repo"
           },
-          {
-            "agent": "antigravity",
-            "updated": 1799999940
-          },
-          {
-            "agent": "agy",
-            "updated": 1799999900
-          },
-          {
-            "agent": "claude-code",
-            "updated": 1799999980000
-          },
-          {
-            "agent": "gemini-cli",
-            "updated": 1799999880
-          },
-          {
-            "agent": "opencode",
-            "updated": 1799999970
-          },
-          {
-            "agent": "cursor",
-            "updated": 1799999995
-          },
-          {
-            "agent": "kimi",
-            "updated": 1799999950
-          },
-          {
-            "agent": "codex",
-            "updated": 1799999879
-          },
-          {
-            "agent": "   ",
-            "updated": 1799999999
-          }
+          { "agent": "antigravity", "updated": 1799999940 },
+          { "agent": "agy", "updated": 1799999900 },
+          { "agent": "claude-code", "updated": 1799999980000 },
+          { "agent": "gemini-cli", "updated": 1799999880 },
+          { "agent": "opencode", "updated": 1799999970 },
+          { "agent": "cursor", "updated": 1799999995 },
+          { "agent": "kimi", "updated": 1799999950 },
+          { "agent": "codex", "updated": 1799999879 },
+          { "agent": "   ", "updated": 1799999999 }
         ]
       }
       """#
@@ -66,9 +41,8 @@ final class CrommaCodeSessionCounterTests: XCTestCase {
       activeWindowSeconds: 120
     )
 
-    XCTAssertEqual(
-      counts,
-      [
+    #expect(
+      counts == [
         "codex": 1,
         "antigravity": 2,
         "claude": 1,
@@ -80,26 +54,26 @@ final class CrommaCodeSessionCounterTests: XCTestCase {
     )
   }
 
-  func testReturnsEmptyMapForMissingOrMalformedSessionsFile() throws {
+  @Test("Returns empty map for missing or malformed sessions.json")
+  func returnsEmptyMapForMissingOrMalformedSessionsFile() throws {
     let tempDir = FileManager.default.temporaryDirectory
       .appendingPathComponent("cromma-counter-test-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
     let missingURL = tempDir.appendingPathComponent("missing.json")
-    XCTAssertEqual(
-      CrommaCodeSessionCounter(sessionsFileURL: missingURL).activeSessionsByHarness(), [:])
+    #expect(CrommaCodeSessionCounter(sessionsFileURL: missingURL).activeSessionsByHarness() == [:])
 
     let corruptURL = tempDir.appendingPathComponent("corrupt.json")
     try Data("{bad-json".utf8).write(to: corruptURL)
-    XCTAssertEqual(
-      CrommaCodeSessionCounter(sessionsFileURL: corruptURL).activeSessionsByHarness(), [:])
+    #expect(CrommaCodeSessionCounter(sessionsFileURL: corruptURL).activeSessionsByHarness() == [:])
   }
 
-  func testDefaultSessionsFileURLHonorsCrommaCodeHomeEnvironment() {
+  @Test("Honors CROMMACODE_HOME environment override")
+  func defaultSessionsFileURLHonorsEnvironment() {
     let customURL = CrommaCodeSessionCounter.defaultSessionsFileURL(
       environment: ["CROMMACODE_HOME": "/tmp/custom-crommacode"]
     )
-    XCTAssertEqual(customURL.standardizedFileURL.path, "/tmp/custom-crommacode/sessions.json")
+    #expect(customURL.standardizedFileURL.path == "/tmp/custom-crommacode/sessions.json")
   }
 }

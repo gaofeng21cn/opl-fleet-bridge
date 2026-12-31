@@ -1,14 +1,16 @@
 import Foundation
-import XCTest
+import Testing
 
 @testable import OPLFleetAgentCore
 
-final class UsageMetricsTests: XCTestCase {
-  func testRollingWindowsUseFixedWindowDenominators() {
+@Suite("UsageMetrics Rolling Window Aggregation")
+struct UsageMetricsTests {
+  @Test("Rolling windows use fixed-window denominators")
+  func rollingWindowsUseFixedWindowDenominators() {
     let now = Date(timeIntervalSince1970: 1_000)
-    let recent = event(
+    let recent = makeEvent(
       at: now.addingTimeInterval(-30), total: 600, input: 500, cached: 400, output: 100)
-    let older = event(
+    let older = makeEvent(
       at: now.addingTimeInterval(-120), total: 1_500, input: 1_200, cached: 800, output: 300)
 
     let snapshot = UsageMetricsCalculator.snapshot(
@@ -18,19 +20,19 @@ final class UsageMetricsTests: XCTestCase {
       malformedRelevantLines: 0
     )
 
-    XCTAssertEqual(snapshot.oneMinute.tokensPerSecond, 10, accuracy: 0.001)
-    XCTAssertEqual(snapshot.oneMinute.requestsPerMinute, 1, accuracy: 0.001)
-    XCTAssertEqual(snapshot.oneMinute.cacheRatio, 0.8, accuracy: 0.001)
-    XCTAssertEqual(snapshot.fiveMinutes.tokensPerSecond, 7, accuracy: 0.001)
-    XCTAssertEqual(snapshot.fiveMinutes.requestsPerMinute, 0.4, accuracy: 0.001)
-    XCTAssertEqual(snapshot.thirtyMinutes.tokensPerSecond, 7.0 / 6.0, accuracy: 0.001)
-    XCTAssertEqual(snapshot.thirtyMinutes.requestsPerMinute, 1.0 / 15.0, accuracy: 0.001)
-    XCTAssertEqual(snapshot.oneHour.tokensPerSecond, 7.0 / 12.0, accuracy: 0.001)
-    XCTAssertEqual(snapshot.oneHour.requestsPerMinute, 1.0 / 30.0, accuracy: 0.001)
-    XCTAssertEqual(snapshot.activeSessions, 2)
+    #expect(abs(snapshot.oneMinute.tokensPerSecond - 10.0) < 0.001)
+    #expect(abs(snapshot.oneMinute.requestsPerMinute - 1.0) < 0.001)
+    #expect(abs((snapshot.oneMinute.cacheRatio ?? 0) - 0.8) < 0.001)
+    #expect(abs(snapshot.fiveMinutes.tokensPerSecond - 7.0) < 0.001)
+    #expect(abs(snapshot.fiveMinutes.requestsPerMinute - 0.4) < 0.001)
+    #expect(abs(snapshot.thirtyMinutes.tokensPerSecond - (7.0 / 6.0)) < 0.001)
+    #expect(abs(snapshot.thirtyMinutes.requestsPerMinute - (1.0 / 15.0)) < 0.001)
+    #expect(abs(snapshot.oneHour.tokensPerSecond - (7.0 / 12.0)) < 0.001)
+    #expect(abs(snapshot.oneHour.requestsPerMinute - (1.0 / 30.0)) < 0.001)
+    #expect(snapshot.activeSessions == 2)
   }
 
-  private func event(
+  private func makeEvent(
     at date: Date,
     total: Int64,
     input: Int64,
