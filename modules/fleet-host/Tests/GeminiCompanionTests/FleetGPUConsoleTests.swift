@@ -553,4 +553,204 @@ final class FleetGPUConsoleTests: XCTestCase {
             offscreenWindow.close()
         }
     }
+
+    private final class StubGatewayURLProtocol: URLProtocol, @unchecked Sendable {
+        static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            guard let handler = Self.handler else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            do {
+                let (response, data) = try handler(request)
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+
+        override func stopLoading() {}
+    }
+
+    func testGatewayV31StatusDecodingURLResolutionAndLoopbackClient() async throws {
+        // 1. Decode :18945 /v1/status payload using `gpu_nodes` key
+        let gatewayJSON = """
+        {
+          "ok": true,
+          "engine": "opl-fleet-gateway",
+          "version": "3.1.0",
+          "controller": "ctrl-host",
+          "observed_at": "2027-01-01T10:00:00Z",
+          "waiting_demand": [
+            {
+              "ticket_id": "t-gw-1",
+              "capability": "tts.zh",
+              "service_id": "tts",
+              "priority": 850,
+              "expires_at": "2027-01-01T10:01:00Z"
+            }
+          ],
+          "balance_zone": {
+            "active": true,
+            "reserved_lanes": 1,
+            "online_gpu_count": 2,
+            "free_online_gpu_count": 0,
+            "waiting_services": ["tts"],
+            "waiting_capabilities": ["tts.zh"],
+            "directives": {}
+          },
+          "gpu_nodes": [
+            {
+              "node_id": "cuda-primary-host",
+              "logical_node_id": "cuda-primary",
+              "display_name": "Primary CUDA Host",
+              "tier": "lan",
+              "gpu_api": "cuda",
+              "gpu_name": "NVIDIA RTX GPU",
+              "scheduling_eligible_cuda": true,
+              "priority": 850,
+              "host": "cuda-primary.example.invalid",
+              "wakeable": true,
+              "power_state": "online",
+              "vram_used_mib": 12288,
+              "vram_total_mib": 24576,
+              "vram_free_mib": 12288,
+              "temp_c": 52,
+              "active_leases": [
+                {
+                  "lease_id": "lease-gw-1",
+                  "generation": 42,
+                  "nonce": "nonce-demo-1",
+                  "owner_task": "cap-tts-zh-demo",
+                  "workload_class": "foreground",
+                  "priority": 850,
+                  "expires_at": "2027-01-01T10:05:00Z",
+                  "exclusive_node": false,
+                  "service_id": "tts",
+                  "capability": "tts.zh"
+                }
+              ],
+              "services": [
+                {"id": "tts", "port": 18940, "kind": "tts", "endpoint": "", "online": true, "state": "busy", "busy": true, "vram_used_mib": 10240}
+              ]
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        let decodedDirect = try JSONDecoder().decode(FleetGPUSnapshotDocument.self, from: gatewayJSON)
+        XCTAssertEqual(decodedDirect.snapshotSource, "gateway")
+        XCTAssertEqual(decodedDirect.nodes.count, 1)
+        XCTAssertEqual(decodedDirect.nodes[0].nodeId, "cuda-primary-host")
+        XCTAssertEqual(decodedDirect.nodes[0].activeLeases.count, 1)
+        XCTAssertEqual(decodedDirect.waitingDemand.count, 1)
+        XCTAssertEqual(decodedDirect.balanceZone?.active, true)
+
+        // 2. URL resolution precedence: env > node.toml > default loopback
+        let tmpHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opl-gw-test-\(UUID().uuidString)", isDirectory: true)
+        let cfgDir = tmpHome.appendingPathComponent(".config/opl", isDirectory: true)
+        try FileManager.default.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpHome) }
+
+        XCTAssertEqual(
+            FleetGPUConsoleStore.resolveFleetGatewayURL(environment: [:], homeDirectory: tmpHome).absoluteString,
+            "http://127.0.0.1:18945"
+        )
+        try "fleet_gateway_url = \"http://127.0.0.1:19945/\"\n".write(
+            to: cfgDir.appendingPathComponent("node.toml"),
+            atomically: true,
+            encoding: .utf8
+        )
+        XCTAssertEqual(
+            FleetGPUConsoleStore.resolveFleetGatewayURL(environment: [:], homeDirectory: tmpHome).absoluteString,
+            "http://127.0.0.1:19945"
+        )
+        XCTAssertEqual(
+            FleetGPUConsoleStore.resolveFleetGatewayURL(
+                environment: ["OPL_FLEET_GATEWAY_URL": "http://127.0.0.1:20945/"],
+                homeDirectory: tmpHome
+            ).absoluteString,
+            "http://127.0.0.1:20945"
+        )
+
+        // 3. Stubbed URLSession tests for GET /v1/status and POST /v1/leases/release
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubGatewayURLProtocol.self]
+        let stubSession = URLSession(configuration: config)
+        defer { stubSession.invalidateAndCancel() }
+        let testGW = URL(string: "http://127.0.0.1:18945")!
+
+        StubGatewayURLProtocol.handler = { req in
+            XCTAssertEqual(req.httpMethod, "GET")
+            XCTAssertEqual(req.url?.path, "/v1/status")
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, gatewayJSON)
+        }
+        let fetched = await FleetGPUConsoleStore.fetchGatewayStatus(gatewayURL: testGW, session: stubSession)
+        XCTAssertEqual(fetched?.snapshotSource, "gateway")
+        XCTAssertEqual(fetched?.nodes.count, 1)
+
+        let lease = FleetGPUActiveLease(
+            leaseId: "lease-gw-1",
+            nodeId: "cuda-primary-host",
+            generation: 42,
+            nonce: "nonce-demo-1",
+            ownerTask: "cap-tts-zh-demo",
+            workloadClass: "foreground",
+            priority: 850,
+            expiresAt: "2027-01-01T10:05:00Z",
+            ttlRemainingSeconds: 300,
+            exclusiveNode: false
+        )
+
+        // 200 ok
+        StubGatewayURLProtocol.handler = { req in
+            XCTAssertEqual(req.httpMethod, "POST")
+            XCTAssertEqual(req.url?.path, "/v1/leases/release")
+            let body = "{\"ok\":true,\"released\":true}".data(using: .utf8)!
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, body)
+        }
+        let okRes = await FleetGPUConsoleStore.releaseLeaseViaGateway(
+            nodeId: "cuda-primary-host", lease: lease, gatewayURL: testGW, session: stubSession
+        )
+        XCTAssertTrue(okRes.handled)
+        XCTAssertTrue(okRes.succeeded)
+        XCTAssertEqual(okRes.statusCode, 200)
+
+        // 409 CAS rejection -> handled=true, succeeded=false (no fallback retry)
+        StubGatewayURLProtocol.handler = { req in
+            let body = "{\"ok\":false,\"error_code\":\"cas_mismatch\",\"message\":\"nonce mismatch\"}".data(using: .utf8)!
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 409, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, body)
+        }
+        let conflictRes = await FleetGPUConsoleStore.releaseLeaseViaGateway(
+            nodeId: "cuda-primary-host", lease: lease, gatewayURL: testGW, session: stubSession
+        )
+        XCTAssertTrue(conflictRes.handled)
+        XCTAssertFalse(conflictRes.succeeded)
+        XCTAssertEqual(conflictRes.statusCode, 409)
+        XCTAssertEqual(conflictRes.detail, "nonce mismatch")
+
+        // 503 unavailable -> handled=false (caller falls back to CLI)
+        StubGatewayURLProtocol.handler = { req in
+            let body = "{\"ok\":false,\"error_code\":\"lease_unavailable\"}".data(using: .utf8)!
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (resp, body)
+        }
+        let unavailableRes = await FleetGPUConsoleStore.releaseLeaseViaGateway(
+            nodeId: "cuda-primary-host", lease: lease, gatewayURL: testGW, session: stubSession
+        )
+        XCTAssertFalse(unavailableRes.handled)
+        XCTAssertFalse(unavailableRes.succeeded)
+        XCTAssertEqual(unavailableRes.statusCode, 503)
+        StubGatewayURLProtocol.handler = nil
+    }
 }
