@@ -499,15 +499,15 @@ final class BridgePopoverLayoutTests: XCTestCase {
     ) {
         if !view.isHidden, view.alphaValue > 0.01, view.bounds.width > 1, view.bounds.height > 1 {
             let rect = root.convert(view.bounds, from: view)
-            // Shadow/focus rings on NSScroller or NSVisualEffectView may bleed <= 1.5pt; content overflow is >= 10pt.
+            // Shadow/focus rings on NSScroller, NSVisualEffectView, or macOS 15 _NSShapeHitTestingView may bleed <= 3pt; content overflow is >= 10pt.
             XCTAssertGreaterThanOrEqual(
                 rect.minX,
-                -2.0,
+                -4.0,
                 "[\(context)] Subview \(type(of: view)) overflowed left edge: frame=\(rect)"
             )
             XCTAssertLessThanOrEqual(
                 rect.maxX,
-                maxWidth + 2.0,
+                maxWidth + 4.0,
                 "[\(context)] Subview \(type(of: view)) overflowed right edge: frame=\(rect)"
             )
         }
