@@ -13,6 +13,7 @@ public struct AXCandidateNode: Sendable, Equatable {
     public let actions: [String]
     public let children: [AXCandidateNode]
     public let buttonRefIndex: Int?
+    public let truncated: Bool
 
     public init(
         role: String,
@@ -23,7 +24,8 @@ public struct AXCandidateNode: Sendable, Equatable {
         identifier: String? = nil,
         actions: [String] = [],
         children: [AXCandidateNode] = [],
-        buttonRefIndex: Int? = nil
+        buttonRefIndex: Int? = nil,
+        truncated: Bool = false
     ) {
         self.role = role
         self.subrole = subrole
@@ -34,12 +36,14 @@ public struct AXCandidateNode: Sendable, Equatable {
         self.actions = actions
         self.children = children
         self.buttonRefIndex = buttonRefIndex
+        self.truncated = truncated
     }
 }
 
 public enum ApprovalEvaluationDecision: Equatable, Sendable {
     case approve(buttonRefIndex: Int, buttonTitle: String, matchedRule: String, signature: String)
     case blockedByDenylist(matchedKeyword: String)
+    case blockedByTruncation
     case notWhitelisted
     case cooldownSkipped
     case noConfirmationCard
@@ -281,21 +285,25 @@ public struct ApprovalCardEvaluator: Sendable {
         return (affirmatives, hasNegative)
     }
 
-    private static func collectContainerContextText(_ node: AXCandidateNode) -> String {
+    private static func collectContainerContextText(_ node: AXCandidateNode) -> (text: String, truncated: Bool) {
         var fragments: [String] = []
-        func gather(_ cur: AXCandidateNode, depth: Int) {
-            guard !isExcludedNode(cur), depth <= 6 else { return }
+        var sawTruncation = false
+        func gather(_ cur: AXCandidateNode) {
+            guard !isExcludedNode(cur) else { return }
+            if cur.truncated {
+                sawTruncation = true
+            }
             for raw in [cur.title, cur.label, cur.value, cur.identifier] {
                 if let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
                     fragments.append(trimmed)
                 }
             }
             for child in cur.children {
-                gather(child, depth: depth + 1)
+                gather(child)
             }
         }
-        gather(node, depth: 0)
-        return fragments.joined(separator: " | ")
+        gather(node)
+        return (fragments.joined(separator: " | "), sawTruncation)
     }
 
     public func evaluate(
@@ -329,7 +337,8 @@ public struct ApprovalCardEvaluator: Sendable {
                 return nil
             }
 
-            let cardText = Self.collectContainerContextText(node)
+            let collected = Self.collectContainerContextText(node)
+            let cardText = collected.text
             let fullContext = "\(ancestorContext) | \(cardText)".lowercased()
 
             for denied in hardDenylistKeywords {
@@ -339,6 +348,12 @@ public struct ApprovalCardEvaluator: Sendable {
                     fallbackDecision = .blockedByDenylist(matchedKeyword: denied)
                     return nil
                 }
+            }
+
+            if collected.truncated {
+                blockedButtons.formUnion(buttons.affirmatives.map(\.refIndex))
+                fallbackDecision = .blockedByTruncation
+                return nil
             }
 
             var matchedRule: String? = nil
@@ -969,18 +984,28 @@ public final class GeminiAutoApprover {
         }
 
         var childSnapshots: [AXCandidateNode] = []
-        if depth < maxDepth,
-           let children = copyAXElements(element, attribute: kAXChildrenAttribute as CFString) {
-            for child in children {
-                if budget <= 0 { break }
-                if let snap = snapshotAXTree(
-                    element: child,
-                    depth: depth + 1,
-                    maxDepth: maxDepth,
-                    budget: &budget,
-                    buttonRefs: &buttonRefs
-                ) {
-                    childSnapshots.append(snap)
+        var isTruncated = false
+        if let children = copyAXElements(element, attribute: kAXChildrenAttribute as CFString), !children.isEmpty {
+            if depth >= maxDepth {
+                isTruncated = true
+            } else {
+                for child in children {
+                    if budget <= 0 {
+                        isTruncated = true
+                        break
+                    }
+                    if let snap = snapshotAXTree(
+                        element: child,
+                        depth: depth + 1,
+                        maxDepth: maxDepth,
+                        budget: &budget,
+                        buttonRefs: &buttonRefs
+                    ) {
+                        childSnapshots.append(snap)
+                    } else if budget <= 0 {
+                        isTruncated = true
+                        break
+                    }
                 }
             }
         }
@@ -994,7 +1019,8 @@ public final class GeminiAutoApprover {
             identifier: identifier,
             actions: actions,
             children: childSnapshots,
-            buttonRefIndex: refIndex
+            buttonRefIndex: refIndex,
+            truncated: isTruncated
         )
     }
 }

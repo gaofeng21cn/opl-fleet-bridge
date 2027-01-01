@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -6,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   executeRemoteComputeTool,
   finalizeJobTerminalResponse,
@@ -20,6 +22,7 @@ import {
   recordBridgeDispatchAndNotify,
   registerInflightRemoteJob,
   unregisterInflightRemoteJob,
+  withBridgeStateLock,
   writeFleetNodesToBridgeSnapshot,
 } from '../src/fleet-bridge-host.ts';
 
@@ -478,4 +481,133 @@ test('projects multi-slot partial vs full occupancy, held exclusive_tags, lease 
   assert.deepEqual(snap.queued_jobs?.[0]?.exclusive_tags, ['tart']);
   assert.equal(snap.queued_jobs?.[0]?.wait_reason, 'slot_capacity_exceeded');
   assert.equal(snap.queued_jobs?.[0]?.position, 1);
+});
+
+test('withBridgeStateLock enforces multi-process mutual exclusion, fails closed on timeout/error, and auto-releases on SIGKILL (INV-S03-08)', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-bridge-lock-adversarial-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const counterPath = path.join(root, 'counter.json');
+  fs.writeFileSync(counterPath, JSON.stringify({ count: 0, maxConcurrent: 0, active: 0 }));
+  const modulePath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/fleet-bridge-host.ts');
+  const helperScript = path.join(root, 'worker.mjs');
+  fs.writeFileSync(
+    helperScript,
+    [
+      'import fs from "node:fs";',
+      `import { withBridgeStateLock } from ${JSON.stringify(modulePath)};`,
+      'const mode = process.argv[2];',
+      'const stateRoot = process.argv[3];',
+      'const counterFile = process.argv[4];',
+      'const iterations = Number(process.argv[5] || "1");',
+      'const sleepBuf = new Int32Array(new SharedArrayBuffer(4));',
+      'if (mode === "inc") {',
+      '  for (let i = 0; i < iterations; i += 1) {',
+      '    withBridgeStateLock(stateRoot, () => {',
+      '      const data = JSON.parse(fs.readFileSync(counterFile, "utf8"));',
+      '      data.active += 1;',
+      '      if (data.active > data.maxConcurrent) data.maxConcurrent = data.active;',
+      '      fs.writeFileSync(counterFile, JSON.stringify(data));',
+      '      Atomics.wait(sleepBuf, 0, 0, 12);',
+      '      const next = JSON.parse(fs.readFileSync(counterFile, "utf8"));',
+      '      next.count += 1;',
+      '      next.active -= 1;',
+      '      fs.writeFileSync(counterFile, JSON.stringify(next));',
+      '    }, 5000);',
+      '  }',
+      '} else if (mode === "hold") {',
+      '  const holdMs = Number(process.argv[5] || "1200");',
+      '  withBridgeStateLock(stateRoot, () => {',
+      '    console.log("LOCKED");',
+      '    Atomics.wait(sleepBuf, 0, 0, holdMs);',
+      '  }, 5000);',
+      '}',
+    ].join('\n'),
+  );
+
+  // 1. Multi-process contention: 4 workers x 5 increments must produce count=20 and maxConcurrent=1
+  const workers = Array.from({ length: 4 }, () =>
+    new Promise<void>((resolve, reject) => {
+      const child = spawn(process.execPath, [helperScript, 'inc', root, counterPath, '5'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stderr = '';
+      child.stderr.on('data', (chunk) => {
+        stderr += String(chunk);
+      });
+      child.on('error', reject);
+      child.on('exit', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`worker exited with ${code}: ${stderr}`));
+      });
+    }),
+  );
+  await Promise.all(workers);
+  const afterRace = JSON.parse(fs.readFileSync(counterPath, 'utf8')) as {
+    count: number;
+    maxConcurrent: number;
+    active: number;
+  };
+  assert.equal(afterRace.count, 20, 'no lost updates allowed across concurrent processes');
+  assert.equal(afterRace.maxConcurrent, 1, 'critical section must remain strictly mutually exclusive');
+  assert.equal(afterRace.active, 0);
+
+  // 2. Timeout fails closed: never executes fn() unlocked
+  const holder = spawn(process.execPath, [helperScript, 'hold', root, counterPath, '1200'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  await new Promise<void>((resolve, reject) => {
+    let out = '';
+    holder.stdout.on('data', (chunk) => {
+      out += String(chunk);
+      if (out.includes('LOCKED')) resolve();
+    });
+    holder.on('error', reject);
+    holder.on('exit', (code) => {
+      if (!out.includes('LOCKED')) reject(new Error(`holder exited early: ${code}`));
+    });
+  });
+
+  let ranUnlocked = false;
+  assert.throws(
+    () => {
+      withBridgeStateLock(
+        root,
+        () => {
+          ranUnlocked = true;
+        },
+        200,
+      );
+    },
+    /Timed out acquiring bridge state lock/i,
+  );
+  assert.equal(ranUnlocked, false, 'timeout must NEVER fail-open into critical section');
+
+  // 3. SIGKILL auto-releases kernel SQLite lock immediately with zero stale lock deadlock
+  holder.kill('SIGKILL');
+  await new Promise<void>((resolve) => holder.once('exit', () => resolve()));
+  let ranAfterCrash = false;
+  withBridgeStateLock(
+    root,
+    () => {
+      ranAfterCrash = true;
+    },
+    1000,
+  );
+  assert.equal(ranAfterCrash, true, 'lock must auto-release immediately after holder SIGKILL');
+
+  // 4. Non-EEXIST open failure (stateRoot is a regular file) fails closed
+  const fileAsRoot = path.join(root, 'not-a-directory');
+  fs.writeFileSync(fileAsRoot, 'file');
+  let ranOnError = false;
+  assert.throws(() => {
+    withBridgeStateLock(
+      fileAsRoot,
+      () => {
+        ranOnError = true;
+      },
+      200,
+    );
+  });
+  assert.equal(ranOnError, false, 'filesystem lock errors must fail closed');
 });

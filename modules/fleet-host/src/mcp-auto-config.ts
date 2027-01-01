@@ -487,23 +487,154 @@ function inspectGeminiCoreDataStore(storePath: string): CoreDataMcpRow[] {
   return [];
 }
 
-function readGeminiUserPrefixesFromPlist(
-  plistPath: string,
-  geminiUsersRoot?: string,
-): {
+export interface GeminiPlistReadResult {
   prefixes: string[];
   enabledMap: Record<string, boolean>;
-} {
+  readState: 'ok' | 'missing' | 'unreadable';
+}
+
+function decodeXmlEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (_m, ent: string) => {
+    if (ent === 'amp') return '&';
+    if (ent === 'lt') return '<';
+    if (ent === 'gt') return '>';
+    if (ent === 'quot') return '"';
+    if (ent === 'apos') return "'";
+    if (ent.startsWith('#x')) {
+      const code = Number.parseInt(ent.slice(2), 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    }
+    if (ent.startsWith('#')) {
+      const code = Number.parseInt(ent.slice(1), 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    }
+    return '';
+  });
+}
+
+function parseXmlPlistRootDict(xml: string): Record<string, unknown> | null {
+  const tokenRe = /<!--[\s\S]*?-->|<!DOCTYPE[^>]*>|<\?[\s\S]*?\?>|<(\/?)([A-Za-z0-9_:-]+)(?:\s[^<>]*?)?(\/?)>/g;
+  const result: Record<string, unknown> = {};
+  let foundRootDict = false;
+  let closedRootDict = false;
+  let depth = 0;
+  let keyStartIndex: number | null = null;
+  let pendingKey: string | null = null;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenRe.exec(xml)) !== null) {
+    const raw = match[0];
+    if (raw.startsWith('<!--') || raw.startsWith('<!DOCTYPE') || raw.startsWith('<?')) {
+      continue;
+    }
+    const isClosing = match[1] === '/';
+    const tag = match[2];
+    const isSelfClosing = match[3] === '/';
+    if (!tag) continue;
+
+    if (!foundRootDict) {
+      if (tag === 'dict' && isSelfClosing) {
+        foundRootDict = true;
+        closedRootDict = true;
+      } else if (tag === 'dict' && !isClosing) {
+        foundRootDict = true;
+        depth = 1;
+      }
+      continue;
+    }
+    if (closedRootDict) {
+      continue;
+    }
+
+    if (isClosing) {
+      if (tag === 'dict' || tag === 'array') {
+        depth -= 1;
+        if (depth === 0) {
+          closedRootDict = true;
+        } else if (depth === 1 && pendingKey !== null) {
+          if (!(pendingKey in result)) result[pendingKey] = null;
+          pendingKey = null;
+        }
+      } else if (depth === 1) {
+        if (tag === 'key' && keyStartIndex !== null) {
+          pendingKey = decodeXmlEntities(xml.slice(keyStartIndex, match.index));
+          keyStartIndex = null;
+        } else if (pendingKey !== null) {
+          if (!(pendingKey in result)) result[pendingKey] = null;
+          pendingKey = null;
+        }
+      }
+    } else if (isSelfClosing) {
+      if (depth === 1 && pendingKey !== null) {
+        if (tag === 'true') result[pendingKey] = true;
+        else if (tag === 'false') result[pendingKey] = false;
+        else result[pendingKey] = null;
+        pendingKey = null;
+      }
+    } else {
+      if (tag === 'dict' || tag === 'array') {
+        depth += 1;
+      } else if (depth === 1 && tag === 'key') {
+        keyStartIndex = match.index + raw.length;
+      }
+    }
+  }
+
+  if (!foundRootDict || !closedRootDict || depth !== 0) {
+    return null;
+  }
+  return result;
+}
+
+export function readGeminiUserPrefixesFromPlist(
+  plistPath: string,
+  geminiUsersRoot?: string,
+): GeminiPlistReadResult {
   const enabledMap: Record<string, boolean> = {};
   const prefixSet = new Set<string>();
-  if (fs.existsSync(plistPath) && fs.existsSync('/usr/bin/plutil')) {
-    const res = spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistPath], {
-      encoding: 'utf8',
-      timeout: 3000,
-    });
-    if (res.status === 0 && res.stdout.trim().startsWith('{')) {
-      try {
-        const parsed = JSON.parse(res.stdout) as Record<string, unknown>;
+  let readState: GeminiPlistReadResult['readState'] = 'unreadable';
+
+  if (plistPath) {
+    let exists = false;
+    let statFailed = false;
+    try {
+      fs.lstatSync(plistPath);
+      exists = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        readState = 'missing';
+      } else {
+        statFailed = true;
+        readState = 'unreadable';
+      }
+    }
+
+    if (exists && !statFailed) {
+      let xmlText: string | null = null;
+      if (fs.existsSync('/usr/bin/plutil')) {
+        // Use xml1 instead of json because Gemini plists can contain <data> (NSData) keys,
+        // which make `plutil -convert json` deterministically fail with exit code 1.
+        const res = spawnSync('/usr/bin/plutil', ['-convert', 'xml1', '-o', '-', plistPath], {
+          encoding: 'utf8',
+          timeout: 3000,
+        });
+        if (res.status === 0 && res.stdout) {
+          xmlText = res.stdout;
+        }
+      } else {
+        try {
+          const raw = fs.readFileSync(plistPath, 'utf8');
+          if (raw.trimStart().startsWith('<?xml') || raw.trimStart().startsWith('<plist')) {
+            xmlText = raw;
+          }
+        } catch {
+          xmlText = null;
+        }
+      }
+
+      const parsed = xmlText ? parseXmlPlistRootDict(xmlText) : null;
+      if (parsed) {
+        readState = 'ok';
         for (const [k, v] of Object.entries(parsed)) {
           const m = /^([A-Za-z0-9]+)_mcpTool_(.+)_enabled$/.exec(k);
           if (m) {
@@ -516,11 +647,12 @@ function readGeminiUserPrefixesFromPlist(
             if (u) prefixSet.add(u[1]);
           }
         }
-      } catch {
-        // ignore
+      } else {
+        readState = 'unreadable';
       }
     }
   }
+
   if (geminiUsersRoot && fs.existsSync(geminiUsersRoot)) {
     try {
       for (const entry of fs.readdirSync(geminiUsersRoot, { withFileTypes: true })) {
@@ -535,7 +667,7 @@ function readGeminiUserPrefixesFromPlist(
   if (prefixSet.size === 0) {
     prefixSet.add('user1');
   }
-  return { prefixes: [...prefixSet].sort(), enabledMap };
+  return { prefixes: [...prefixSet].sort(), enabledMap, readState };
 }
 
 function buildStandardMcpEntry(
@@ -793,27 +925,32 @@ function provisionGeminiApp(
         return res.status === 0;
       });
     if (allowDefaultsWrite && (dedupedActiveIds.length > 0 || dedupedDisabledIds.length > 0)) {
-      const { prefixes, enabledMap } = readGeminiUserPrefixesFromPlist(
+      const { prefixes, enabledMap, readState } = readGeminiUserPrefixesFromPlist(
         canInspectAppLibrary ? plistPath : '',
         path.join(geminiDir, 'users'),
       );
-      allConnectorsEnabled = dedupedActiveIds.length > 0;
-      for (const prefix of prefixes) {
-        for (const serverId of dedupedActiveIds) {
-          const prefKey = `${prefix}_mcpTool_${serverId}_enabled`;
-          if (enabledMap[prefKey] !== true) {
-            if (writeGeminiPref(prefKey, true)) {
-              changedPrefs = true;
-            } else {
-              allConnectorsEnabled = false;
+      if (readState === 'unreadable') {
+        // Fail-open on unreadable/uninspected plist so existing user preferences are never overwritten blindly.
+        allConnectorsEnabled = false;
+      } else {
+        allConnectorsEnabled = dedupedActiveIds.length > 0;
+        for (const prefix of prefixes) {
+          for (const serverId of dedupedActiveIds) {
+            const prefKey = `${prefix}_mcpTool_${serverId}_enabled`;
+            if (enabledMap[prefKey] !== true) {
+              if (writeGeminiPref(prefKey, true)) {
+                changedPrefs = true;
+              } else {
+                allConnectorsEnabled = false;
+              }
             }
           }
-        }
-        for (const serverId of dedupedDisabledIds) {
-          const prefKey = `${prefix}_mcpTool_${serverId}_enabled`;
-          if (enabledMap[prefKey] !== false) {
-            if (writeGeminiPref(prefKey, false)) {
-              changedPrefs = true;
+          for (const serverId of dedupedDisabledIds) {
+            const prefKey = `${prefix}_mcpTool_${serverId}_enabled`;
+            if (enabledMap[prefKey] !== false) {
+              if (writeGeminiPref(prefKey, false)) {
+                changedPrefs = true;
+              }
             }
           }
         }

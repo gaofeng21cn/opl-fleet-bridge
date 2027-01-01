@@ -108,6 +108,36 @@ public struct FleetBridgeSelfGuardian: Sendable {
         baseDirectoryURL.appendingPathComponent("guardian.lock", isDirectory: false)
     }
 
+    public var hotUpgradeRelaunchLockFileURL: URL {
+        baseDirectoryURL.appendingPathComponent("hot-upgrade-relaunch.lock", isDirectory: false)
+    }
+
+    public func tryAcquireHotUpgradeRelaunchLock(
+        bundlePath: String = FleetBridgeRuntime.installedBundlePath,
+        leaseDuration: TimeInterval = 30.0,
+        now: Date = Date()
+    ) -> Int32? {
+        do {
+            try ensurePrivateBaseDirectory()
+        } catch {
+            return nil
+        }
+        let fd = Darwin.open(hotUpgradeRelaunchLockFileURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { return nil }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            _ = Darwin.close(fd)
+            return nil
+        }
+        do {
+            _ = try markUpdating(bundlePath: bundlePath, leaseDuration: leaseDuration, now: now)
+            return fd
+        } catch {
+            _ = flock(fd, LOCK_UN)
+            _ = Darwin.close(fd)
+            return nil
+        }
+    }
+
     public var guardianLogFileURL: URL {
         baseDirectoryURL.appendingPathComponent("guardian.log", isDirectory: false)
     }
@@ -355,17 +385,18 @@ public struct FleetBridgeSelfGuardian: Sendable {
             evaluation: FleetBridgeGuardianEvaluation?,
             bundlePath: String,
             attempt: Int,
-            delay: TimeInterval
+            delay: TimeInterval,
+            initialEpoch: UInt64
         ) = try withFileLock(at: stateLockFileURL, blocking: true) {
             guard var record = readRecordUnlocked() else {
-                return (.uninitialized, "", 0, 0)
+                return (.uninitialized, "", 0, 0, 0)
             }
             switch record.phase {
             case .stoppedByUser:
-                return (.stoppedByUser, record.bundlePath, 0, 0)
+                return (.stoppedByUser, record.bundlePath, 0, 0, record.epoch)
             case .updating:
                 if let expiresAt = record.updatingExpiresAt, now < expiresAt {
-                    return (.deferredUpdating(expiresAt: expiresAt), record.bundlePath, 0, 0)
+                    return (.deferredUpdating(expiresAt: expiresAt), record.bundlePath, 0, 0, record.epoch)
                 }
             case .active:
                 break
@@ -395,16 +426,16 @@ public struct FleetBridgeSelfGuardian: Sendable {
                     record.updatedAt = now
                     try? writeRecordUnlocked(record)
                 }
-                return (.healthy(pid: livePid), targetBundle, 0, 0)
+                return (.healthy(pid: livePid), targetBundle, 0, 0, record.epoch)
             }
 
             if let nextAllowed = record.nextAllowedRestartAt, now < nextAllowed {
-                return (.throttled(until: nextAllowed, attempt: record.restartAttempts), targetBundle, record.restartAttempts, 0)
+                return (.throttled(until: nextAllowed, attempt: record.restartAttempts), targetBundle, record.restartAttempts, 0, record.epoch)
             }
 
             let nextAttempt = record.restartAttempts + 1
             let delay = Self.backoffDelay(forAttempt: nextAttempt, jitterFactor: jitterFactor)
-            return (nil, targetBundle, nextAttempt, delay)
+            return (nil, targetBundle, nextAttempt, delay, record.epoch)
         }
 
         if let early = initialSnapshot.evaluation {
@@ -416,18 +447,33 @@ public struct FleetBridgeSelfGuardian: Sendable {
         let targetBundle = initialSnapshot.bundlePath
         let attempt = initialSnapshot.attempt
         let delay = initialSnapshot.delay
+        let initialEpoch = initialSnapshot.initialEpoch
         let launchedPid = launcher(targetBundle)
 
-        // SM-R3: Advance recovery watermark ONLY after live PID readback confirmation.
+        // SM-R3: Advance recovery watermark ONLY after live PID readback confirmation and epoch CAS.
         return try withFileLock(at: stateLockFileURL, blocking: true) {
             guard var current = readRecordUnlocked() else {
                 return .uninitialized
             }
-            if current.phase == .stoppedByUser {
+            guard current.epoch == initialEpoch else {
+                if current.phase == .stoppedByUser {
+                    return .stoppedByUser
+                }
+                if current.phase == .updating {
+                    return .deferredUpdating(expiresAt: current.updatingExpiresAt ?? now)
+                }
+                if let livePid = current.ownerPid, livePid > 0 {
+                    return .healthy(pid: livePid)
+                }
+                return .singleFlightLocked
+            }
+            guard current.phase != .stoppedByUser else {
                 return .stoppedByUser
             }
+            if current.phase == .updating, let expiresAt = current.updatingExpiresAt, now < expiresAt {
+                return .deferredUpdating(expiresAt: expiresAt)
+            }
             if let pid = launchedPid, pid > 0 {
-                // If the new Bridge process already wrote beginActiveSession while launching, preserve its newer epoch/pid.
                 if current.ownerPid != pid {
                     current.ownerPid = pid
                     current.activeSince = now

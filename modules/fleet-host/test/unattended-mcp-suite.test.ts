@@ -1,13 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { startAgentDaemon } from '../src/agent-daemon.ts';
-import { provisionMcpClients, upsertCodexTomlMcpServers } from '../src/mcp-auto-config.ts';
+import {
+  provisionMcpClients,
+  readGeminiUserPrefixesFromPlist,
+  upsertCodexTomlMcpServers,
+} from '../src/mcp-auto-config.ts';
 import {
   annotateDesktopTool,
   readPersistedMcpPolicyState,
@@ -860,5 +865,111 @@ test('Layer D: per-client MCP allowlist supports Gemini Remote Compute Only pres
     if (prevBridgeStateDir !== undefined) process.env.OPL_BRIDGE_STATE_DIR = prevBridgeStateDir;
     fs.rmSync(fakeHome, { recursive: true, force: true });
     fs.rmSync(stateRoot, { recursive: true, force: true });
+  }
+});
+
+test('reads plists containing NSData (<data>) keys via xml1 and refuses to overwrite when plist is unreadable or skipped (INV-S03-07)', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-plist-inv-s03-07-'));
+  const fakeHome = path.join(root, 'home');
+  const stateRoot = path.join(root, 'state');
+  const prefsDir = path.join(fakeHome, 'Library', 'Preferences');
+  fs.mkdirSync(prefsDir, { recursive: true });
+  fs.mkdirSync(stateRoot, { recursive: true });
+
+  try {
+    // 1. XML plist containing <data> (base64 overriddenValue=false) alongside boolean connector keys
+    const xmlPlistPath = path.join(prefsDir, 'xml-with-data.plist');
+    const overrideFalseB64 = Buffer.from('{"overriddenValue":{"_0":false}}', 'utf8').toString('base64');
+    fs.writeFileSync(
+      xmlPlistPath,
+      [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+        '<plist version="1.0">',
+        '<dict>',
+        '  <key>user1_enableLocalMcpDirectTools</key>',
+        `  <data>${overrideFalseB64}</data>`,
+        '  <key>user1_mcpTool_opl-remote-compute_enabled</key>',
+        '  <true/>',
+        '  <key>user1_mcpTool_opl-agent-runner_enabled</key>',
+        '  <false/>',
+        '  <key>nested_dict</key>',
+        '  <dict><key>inner</key><true/></dict>',
+        '</dict>',
+        '</plist>',
+      ].join('\n'),
+    );
+    const xmlRead = readGeminiUserPrefixesFromPlist(xmlPlistPath);
+    assert.equal(xmlRead.readState, 'ok');
+    assert.deepEqual(xmlRead.prefixes, ['user1']);
+    assert.equal(xmlRead.enabledMap['user1_mcpTool_opl-remote-compute_enabled'], true);
+    assert.equal(xmlRead.enabledMap['user1_mcpTool_opl-agent-runner_enabled'], false);
+
+    // 2. Binary plist with -data on macOS fails `plutil -convert json` (rc=1) yet succeeds via xml1
+    if (process.platform === 'darwin' && fs.existsSync('/usr/bin/defaults') && fs.existsSync('/usr/bin/plutil')) {
+      const binPlistDomain = path.join(root, 'bin-with-data');
+      const binPlistPath = `${binPlistDomain}.plist`;
+      const hex = Buffer.from('{"overriddenValue":{"_0":false}}', 'utf8').toString('hex');
+      assert.equal(
+        spawnSync('/usr/bin/defaults', ['write', binPlistDomain, 'user1_enableLocalMcpDirectTools', '-data', hex]).status,
+        0,
+      );
+      assert.equal(
+        spawnSync('/usr/bin/defaults', ['write', binPlistDomain, 'user1_mcpTool_opl-remote-compute_enabled', '-bool', 'true']).status,
+        0,
+      );
+      assert.equal(fs.existsSync(binPlistPath), true, 'defaults write must create target plist file');
+      assert.notEqual(
+        spawnSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', binPlistPath]).status,
+        0,
+        'Sanity check: plutil -convert json must fail on NSData plist',
+      );
+      const binRead = readGeminiUserPrefixesFromPlist(binPlistPath);
+      assert.equal(binRead.readState, 'ok');
+      assert.equal(binRead.enabledMap['user1_mcpTool_opl-remote-compute_enabled'], true);
+    }
+
+    // 3. Corrupt/unreadable plist causes provisionMcpClients to fail-open and skip all defaults writes
+    const corruptPlistPath = path.join(prefsDir, 'corrupt.plist');
+    fs.writeFileSync(corruptPlistPath, 'not-a-valid-plist-<<<');
+    assert.equal(readGeminiUserPrefixesFromPlist(corruptPlistPath).readState, 'unreadable');
+
+    const corruptWrites: Record<string, boolean> = {};
+    const corruptSummary = provisionMcpClients({
+      homeDir: fakeHome,
+      repoDir: REPO_DIR,
+      stateRoot,
+      geminiAppPath: fakeHome,
+      geminiPlistPath: corruptPlistPath,
+      enableGeminiDefaultsWrite: true,
+      geminiDefaultsWriter: (key, enabled) => {
+        corruptWrites[key] = enabled;
+        return true;
+      },
+      provisionSkills: false,
+    });
+    assert.deepEqual(corruptWrites, {}, 'Must not overwrite user prefs when plist is unreadable');
+    assert.equal(corruptSummary.clients.find((c) => c.client === 'gemini')?.connectors_enabled, false);
+
+    // 4. fdaGranted: false without explicit coreData store skips reading plist AND must skip defaults writes
+    const skippedWrites: Record<string, boolean> = {};
+    const skippedSummary = provisionMcpClients({
+      homeDir: fakeHome,
+      repoDir: REPO_DIR,
+      stateRoot,
+      geminiAppPath: fakeHome,
+      geminiPlistPath: xmlPlistPath,
+      fdaGranted: false,
+      enableGeminiDefaultsWrite: true,
+      geminiDefaultsWriter: (key, enabled) => {
+        skippedWrites[key] = enabled;
+        return true;
+      },
+      provisionSkills: false,
+    });
+    assert.deepEqual(skippedWrites, {}, 'Must not overwrite user prefs when plist inspection was skipped (no FDA)');
+    assert.equal(skippedSummary.clients.find((c) => c.client === 'gemini')?.connectors_enabled, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

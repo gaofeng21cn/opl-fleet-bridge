@@ -463,4 +463,69 @@ final class GeminiAutoApproverTests: XCTestCase {
         XCTAssertTrue(dedup.contains("d"))
         XCTAssertTrue(dedup.insert("a"))
     }
+
+    func testHardDenylistBlocksKeywordAtDepthSevenAndBeyond() {
+        let evaluator = ApprovalCardEvaluator()
+        var nested = AXCandidateNode(
+            role: "AXStaticText",
+            value: "mailx_outbox_send to external@example.com"
+        )
+        for level in 0..<7 {
+            nested = AXCandidateNode(role: "AXGroup", identifier: "wrapper-\(level)", children: [nested])
+        }
+        let card = AXCandidateNode(
+            role: "AXWindow",
+            children: [
+                AXCandidateNode(
+                    role: "AXGroup",
+                    children: [
+                        nested,
+                        AXCandidateNode(role: "AXButton", title: "Deny", actions: ["AXPress"], buttonRefIndex: 0),
+                        AXCandidateNode(role: "AXButton", title: "Allow", actions: ["AXPress"], buttonRefIndex: 1),
+                    ]
+                )
+            ]
+        )
+
+        XCTAssertEqual(
+            evaluator.evaluate(root: card),
+            .blockedByDenylist(matchedKeyword: "mailx_outbox_send")
+        )
+    }
+
+    func testTruncatedSubtreeFailsClosedWhileVisibleDenylistStillTakesPrecedence() {
+        let evaluator = ApprovalCardEvaluator()
+        let truncatedCard = AXCandidateNode(
+            role: "AXWindow",
+            children: [
+                AXCandidateNode(
+                    role: "AXGroup",
+                    children: [
+                        AXCandidateNode(role: "AXGroup", value: "safe header", truncated: true),
+                        AXCandidateNode(role: "AXButton", title: "Deny", actions: ["AXPress"], buttonRefIndex: 0),
+                        AXCandidateNode(role: "AXButton", title: "Allow", actions: ["AXPress"], buttonRefIndex: 1),
+                    ]
+                )
+            ]
+        )
+        XCTAssertEqual(evaluator.evaluate(root: truncatedCard), .blockedByTruncation)
+
+        let deniedAndTruncated = AXCandidateNode(
+            role: "AXWindow",
+            children: [
+                AXCandidateNode(
+                    role: "AXGroup",
+                    children: [
+                        AXCandidateNode(role: "AXStaticText", value: "rm -rf /", truncated: true),
+                        AXCandidateNode(role: "AXButton", title: "Cancel", actions: ["AXPress"], buttonRefIndex: 0),
+                        AXCandidateNode(role: "AXButton", title: "Allow", actions: ["AXPress"], buttonRefIndex: 1),
+                    ]
+                )
+            ]
+        )
+        XCTAssertEqual(
+            evaluator.evaluate(root: deniedAndTruncated),
+            .blockedByDenylist(matchedKeyword: "rm -rf /")
+        )
+    }
 }

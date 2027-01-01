@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
 import {
   matrixBus,
   type MatrixBridgeNodeBrief,
@@ -115,73 +117,118 @@ function defaultStateRoot(): string {
 
 const heldStateLocks = new Set<string>();
 const SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+let cachedLockDbCtor: typeof DatabaseSyncType | null = null;
 
-function isLockOwnerAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  if (pid === process.pid) return true;
+function getLockDatabaseSyncCtor(): typeof DatabaseSyncType {
+  if (cachedLockDbCtor) return cachedLockDbCtor;
+  const req = createRequire(import.meta.url);
+  const origEmitWarning = process.emitWarning;
+  process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
+    const msg = typeof warning === 'string' ? warning : warning?.message || '';
+    if (msg.includes('SQLite is an experimental feature')) {
+      return;
+    }
+    return (origEmitWarning as (...args: unknown[]) => void).call(process, warning, ...rest);
+  }) as typeof process.emitWarning;
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === 'EPERM';
+    const mod = req('node:sqlite') as { DatabaseSync: typeof DatabaseSyncType };
+    cachedLockDbCtor = mod.DatabaseSync;
+    return cachedLockDbCtor;
+  } finally {
+    process.emitWarning = origEmitWarning;
   }
 }
 
-export function withBridgeStateLock<T>(stateRoot: string, fn: () => T, timeoutMs = 4000): T {
+function isSqliteBusyError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /database is locked|SQLITE_BUSY/i.test(msg);
+}
+
+function enforceLockFilePermissions(dbPath: string): void {
+  for (const suffix of ['', '-wal', '-shm']) {
+    const candidate = `${dbPath}${suffix}`;
+    try {
+      if (fs.existsSync(candidate)) {
+        fs.chmodSync(candidate, 0o600);
+      }
+    } catch {
+      // ignore chmod failures on restricted filesystems
+    }
+  }
+}
+
+export function withBridgeStateLock<T>(stateRoot: string, fn: () => T, timeoutMs = 5000): T {
   const resolvedRoot = path.resolve(stateRoot || defaultStateRoot());
   if (heldStateLocks.has(resolvedRoot)) {
     return fn();
   }
   fs.mkdirSync(resolvedRoot, { recursive: true, mode: 0o700 });
-  const lockPath = path.join(resolvedRoot, '.bridge-state.lock');
-  const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`;
-  const deadline = Date.now() + Math.max(100, timeoutMs);
-  let acquired = false;
+  const lockDbPath = path.join(resolvedRoot, '.bridge-state.lock.sqlite');
+  const waitBudgetMs = Math.max(100, timeoutMs);
+  const deadline = Date.now() + waitBudgetMs;
+  const DatabaseSync = getLockDatabaseSyncCtor();
+  const db = new DatabaseSync(lockDbPath);
+  let transactionStarted = false;
 
-  while (Date.now() < deadline) {
-    try {
-      const fd = fs.openSync(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
-      try {
-        fs.writeFileSync(fd, token, 'utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-      acquired = true;
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
-        break;
-      }
-      try {
-        const raw = fs.readFileSync(lockPath, 'utf8').trim();
-        const [pidStr, tsStr] = raw.split(':');
-        const ownerPid = Number.parseInt(pidStr || '', 10);
-        const ownerTs = Number.parseInt(tsStr || '', 10);
-        const ageMs = Number.isFinite(ownerTs) ? Date.now() - ownerTs : Number.POSITIVE_INFINITY;
-        if ((!isLockOwnerAlive(ownerPid) && ageMs >= 0) || ageMs > 10_000) {
-          fs.unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        // lock vanished or unreadable; retry immediately
-      }
-      Atomics.wait(SYNC_SLEEP_BUF, 0, 0, 5);
-    }
-  }
-
-  heldStateLocks.add(resolvedRoot);
   try {
-    return fn();
-  } finally {
-    heldStateLocks.delete(resolvedRoot);
-    if (acquired) {
+    enforceLockFilePermissions(lockDbPath);
+    while (true) {
+      const remainingMs = Math.max(1, deadline - Date.now());
       try {
-        if (fs.readFileSync(lockPath, 'utf8').trim() === token) {
-          fs.unlinkSync(lockPath);
+        db.exec(`PRAGMA busy_timeout = ${remainingMs};`);
+        db.exec('PRAGMA journal_mode = WAL;');
+        db.exec('PRAGMA synchronous = NORMAL;');
+        db.exec('PRAGMA foreign_keys = ON;');
+        db.exec('CREATE TABLE IF NOT EXISTS lock_meta (id INTEGER PRIMARY KEY CHECK (id = 1));');
+        db.exec('BEGIN IMMEDIATE;');
+        transactionStarted = true;
+        break;
+      } catch (err) {
+        if (!isSqliteBusyError(err)) {
+          throw err;
         }
-      } catch {
-        // already cleaned up
+        if (Date.now() >= deadline) {
+          throw new Error(`Timed out acquiring bridge state lock at ${lockDbPath} after ${waitBudgetMs}ms`, {
+            cause: err,
+          });
+        }
+        const sleepMs = Math.min(20, Math.max(5, deadline - Date.now()));
+        Atomics.wait(SYNC_SLEEP_BUF, 0, 0, sleepMs);
       }
+    }
+
+    heldStateLocks.add(resolvedRoot);
+    try {
+      const result = fn();
+      db.exec('COMMIT;');
+      transactionStarted = false;
+      enforceLockFilePermissions(lockDbPath);
+      return result;
+    } catch (err) {
+      if (transactionStarted) {
+        try {
+          db.exec('ROLLBACK;');
+        } catch {
+          // ignore if SQLite already rolled back
+        }
+        transactionStarted = false;
+      }
+      throw err;
+    } finally {
+      heldStateLocks.delete(resolvedRoot);
+    }
+  } finally {
+    if (transactionStarted) {
+      try {
+        db.exec('ROLLBACK;');
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      db.close();
+    } catch {
+      // ignore close errors
     }
   }
 }

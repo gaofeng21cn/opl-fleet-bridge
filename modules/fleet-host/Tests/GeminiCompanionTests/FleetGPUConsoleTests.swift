@@ -753,4 +753,114 @@ final class FleetGPUConsoleTests: XCTestCase {
         XCTAssertEqual(unavailableRes.statusCode, 503)
         StubGatewayURLProtocol.handler = nil
     }
+
+    @MainActor
+    func testRequestGenerationGuardRejectsOutOfOrderStaleSnapshot() {
+        let store = FleetGPUConsoleStore(fixtureSnapshot: nil)
+        let doc1 = FleetGPUSnapshotDocument(
+            schema: "opl_fleet_gpu_status.v1",
+            controller: "ctrl-1",
+            observedAt: "2027-01-01T10:00:00Z",
+            nodes: []
+        )
+        let doc2 = FleetGPUSnapshotDocument(
+            schema: "opl_fleet_gpu_status.v1",
+            controller: "ctrl-2",
+            observedAt: "2027-01-01T10:00:05Z",
+            nodes: []
+        )
+
+        let gen1 = store.nextSnapshotRequestGeneration()
+        let gen2 = store.nextSnapshotRequestGeneration()
+        XCTAssertLessThan(gen1, gen2)
+
+        XCTAssertTrue(store.applySnapshotIfCurrent(generation: gen2, document: doc2))
+        XCTAssertEqual(store.snapshot?.controller, "ctrl-2")
+
+        // Late response from gen1 must NOT overwrite newer gen2 state
+        XCTAssertFalse(store.applySnapshotIfCurrent(generation: gen1, document: doc1))
+        XCTAssertEqual(store.snapshot?.controller, "ctrl-2")
+    }
+
+    func testResolveFleetGatewayURLUsesExactKeyAndLoopbackValidation() async throws {
+        let tmpHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("opl-gw-loopback-test-\(UUID().uuidString)", isDirectory: true)
+        let cfgDir = tmpHome.appendingPathComponent(".config/opl", isDirectory: true)
+        try FileManager.default.createDirectory(at: cfgDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpHome) }
+
+        // Accept valid localhost & IPv6 loopback URLs
+        XCTAssertEqual(
+            FleetGPUConsoleStore.resolveFleetGatewayURL(
+                environment: ["OPL_FLEET_GATEWAY_URL": "http://localhost:19945/"],
+                homeDirectory: tmpHome
+            ).absoluteString,
+            "http://localhost:19945"
+        )
+        XCTAssertEqual(
+            FleetGPUConsoleStore.resolveFleetGatewayURL(
+                environment: ["OPL_FLEET_GATEWAY_URL": "http://[::1]:19945/"],
+                homeDirectory: tmpHome
+            ).absoluteString,
+            "http://[::1]:19945"
+        )
+
+        // Reject non-loopback or credential-bearing env URLs (fallback to default loopback)
+        XCTAssertEqual(
+            FleetGPUConsoleStore.resolveFleetGatewayURL(
+                environment: ["OPL_FLEET_GATEWAY_URL": "http://evil.example.com:18945"],
+                homeDirectory: tmpHome
+            ).absoluteString,
+            "http://127.0.0.1:18945"
+        )
+        XCTAssertEqual(
+            FleetGPUConsoleStore.resolveFleetGatewayURL(
+                environment: ["OPL_FLEET_GATEWAY_URL": "http://user:pass@127.0.0.1:19945"],
+                homeDirectory: tmpHome
+            ).absoluteString,
+            "http://127.0.0.1:18945"
+        )
+
+        // Exact key matching: ignore `fleet_gateway_url_override` and reject non-loopback `fleet_gateway_url`
+        try """
+        fleet_gateway_url_override = "http://127.0.0.1:29999"
+        fleet_gateway_url = "http://evil.example.com:28888"
+        """.write(to: cfgDir.appendingPathComponent("node.toml"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(
+            FleetGPUConsoleStore.resolveFleetGatewayURL(environment: [:], homeDirectory: tmpHome).absoluteString,
+            "http://127.0.0.1:18945"
+        )
+
+        try """
+        fleet_gateway_url_override = "http://127.0.0.1:29999"
+        fleet_gateway_url = "http://[::1]:21945/"
+        """.write(to: cfgDir.appendingPathComponent("node.toml"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(
+            FleetGPUConsoleStore.resolveFleetGatewayURL(environment: [:], homeDirectory: tmpHome).absoluteString,
+            "http://[::1]:21945"
+        )
+
+        // releaseLeaseViaGateway must refuse sending CAS nonce to non-loopback gatewayURL
+        let lease = FleetGPUActiveLease(
+            leaseId: "lease-nonloop",
+            nodeId: "cuda-primary-host",
+            generation: 1,
+            nonce: "secret-cas-nonce",
+            ownerTask: "cap-demo",
+            workloadClass: "foreground",
+            priority: 850,
+            expiresAt: "2027-01-01T10:05:00Z",
+            ttlRemainingSeconds: 300,
+            exclusiveNode: false
+        )
+        let blocked = await FleetGPUConsoleStore.releaseLeaseViaGateway(
+            nodeId: "cuda-primary-host",
+            lease: lease,
+            gatewayURL: URL(string: "http://attacker.example.com:18945")!
+        )
+        XCTAssertTrue(blocked.handled)
+        XCTAssertFalse(blocked.succeeded)
+        XCTAssertEqual(blocked.statusCode, 0)
+        XCTAssertTrue(blocked.detail.contains("非回环"))
+    }
 }
