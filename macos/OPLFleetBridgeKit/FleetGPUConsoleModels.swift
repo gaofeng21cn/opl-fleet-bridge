@@ -1011,14 +1011,24 @@ public struct FleetGPUSnapshotDocument: Codable, Equatable, Sendable {
         case balanceZone = "balance_zone"
     }
 
+    private enum GatewayCodingKeys: String, CodingKey {
+        case gpuNodes = "gpu_nodes"
+    }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.schema = try c.decodeIfPresent(String.self, forKey: .schema) ?? "opl_fleet_gpu_status.v1"
         self.controller = try c.decodeIfPresent(String.self, forKey: .controller) ?? "local-controller"
         self.observedAt = try c.decodeIfPresent(String.self, forKey: .observedAt) ?? ""
-        self.snapshotSource = try c.decodeIfPresent(String.self, forKey: .snapshotSource) ?? "cache"
         self.snapshotAgeMs = try c.decodeIfPresent(Int.self, forKey: .snapshotAgeMs) ?? 0
-        self.nodes = try c.decodeIfPresent([FleetGPUNodeSnapshot].self, forKey: .nodes) ?? []
+        if let directNodes = try c.decodeIfPresent([FleetGPUNodeSnapshot].self, forKey: .nodes) {
+            self.nodes = directNodes
+            self.snapshotSource = try c.decodeIfPresent(String.self, forKey: .snapshotSource) ?? "cache"
+        } else {
+            let gw = try decoder.container(keyedBy: GatewayCodingKeys.self)
+            self.nodes = try gw.decodeIfPresent([FleetGPUNodeSnapshot].self, forKey: .gpuNodes) ?? []
+            self.snapshotSource = try c.decodeIfPresent(String.self, forKey: .snapshotSource) ?? "gateway"
+        }
         self.waitingDemand = try c.decodeIfPresent([FleetGPUDemandTicket].self, forKey: .waitingDemand) ?? []
         self.balanceZone = try c.decodeIfPresent(FleetGPUBalanceZoneSnapshot.self, forKey: .balanceZone)
     }

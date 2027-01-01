@@ -494,8 +494,31 @@ public final class FleetGPUConsoleStore: ObservableObject {
 
     public func reloadFastSnapshot(forceDecode: Bool) async {
         guard !isStaticFixtureMode else { return }
-        let snapURL = Self.resolveGPUSnapshotURL()
+        let env = ProcessInfo.processInfo.environment
+        let explicitSnapshotPath = env["OPL_FLEET_GPU_SNAPSHOT_PATH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let gatewayDisabled = env["OPL_FLEET_GATEWAY_DISABLE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
         let hostCopy = latestHostPayload
+
+        if explicitSnapshotPath.isEmpty && !gatewayDisabled {
+            if let decoded = await Self.fetchGatewayStatus() {
+                if !decoded.nodes.isEmpty {
+                    let shouldReloadCaps = capabilitiesMap.isEmpty || forceDecode
+                    let caps = shouldReloadCaps
+                        ? await Task.detached(priority: .utility) { Self.readCapabilitiesFromDisk() }.value
+                        : [:]
+                    self.snapshot = Self.enrichSnapshotWithTiers(raw: decoded, hostPayload: hostCopy)
+                    if !caps.isEmpty {
+                        self.capabilitiesMap = caps
+                    }
+                    ensureValidSelections()
+                    return
+                }
+            }
+        }
+
+        let snapURL = Self.resolveGPUSnapshotURL()
         let prevMtime = lastSnapshotMtime
 
         let outcome = await Task.detached(priority: .userInitiated) { () -> (Date?, FleetGPUSnapshotDocument?, [String: FleetCapabilitySpec])? in
@@ -852,6 +875,40 @@ public final class FleetGPUConsoleStore: ObservableObject {
         recoverableError = nil
         defer { inFlightActions.remove(key) }
 
+        let gatewayDisabled = ProcessInfo.processInfo.environment["OPL_FLEET_GATEWAY_DISABLE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+        if let nonce = lease.nonce, !nonce.isEmpty, !gatewayDisabled {
+            let gwURL = Self.resolveFleetGatewayURL()
+            let gwResult = await Self.releaseLeaseViaGateway(nodeId: nodeId, lease: lease, gatewayURL: gwURL)
+            if gwResult.handled {
+                let gwCmd = "POST \(gwURL.absoluteString)/v1/leases/release"
+                if gwResult.succeeded {
+                    statusBannerMessage = "已安全归还租约 \(lease.ownerTask)"
+                    appendLog(
+                        title: "手动归还租约成功",
+                        command: gwCmd,
+                        durationMs: gwResult.durationMs,
+                        succeeded: true,
+                        detail: gwResult.detail
+                    )
+                    await reloadFastSnapshot(forceDecode: true)
+                } else {
+                    recoverableError = (
+                        reason: "手动归还租约未通过 CAS 校验（\(gwResult.detail)）",
+                        suggestion: "活跃租约需持有原始 nonce 才允许归还；若为过期孤儿租约，下次申请或过期回收将自动清理。"
+                    )
+                    appendLog(
+                        title: "手动归还租约被拒绝",
+                        command: gwCmd,
+                        durationMs: gwResult.durationMs,
+                        succeeded: false,
+                        detail: gwResult.detail
+                    )
+                }
+                return
+            }
+        }
+
         let args: [String]
         let cmdLabel: String
         if let nonce = lease.nonce, !nonce.isEmpty {
@@ -990,6 +1047,148 @@ public final class FleetGPUConsoleStore: ObservableObject {
                 .joined(separator: " ")
             if raw.isEmpty { return "退出码 \(exitCode)" }
             return raw.count > 140 ? String(raw.prefix(139)) + "…" : raw
+        }
+    }
+
+    nonisolated internal static let defaultFleetGatewayURL = URL(string: "http://127.0.0.1:18945")!
+
+    nonisolated internal static func resolveFleetGatewayURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        if let raw = environment["OPL_FLEET_GATEWAY_URL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let parsed = URL(string: raw.hasSuffix("/") ? String(raw.dropLast()) : raw),
+           let scheme = parsed.scheme, !scheme.isEmpty, parsed.host != nil
+        {
+            return parsed
+        }
+        let nodeTomlURL = homeDirectory.appendingPathComponent(".config/opl/node.toml")
+        if let content = try? String(contentsOf: nodeTomlURL, encoding: .utf8) {
+            for line in content.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard !trimmed.hasPrefix("#"),
+                      trimmed.hasPrefix("fleet_gateway_url"),
+                      let eq = trimmed.firstIndex(of: "=")
+                else { continue }
+                let rhs = trimmed[trimmed.index(after: eq)...]
+                    .trimmingCharacters(in: .whitespaces)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                let cleaned = rhs.hasSuffix("/") ? String(rhs.dropLast()) : rhs
+                if !cleaned.isEmpty,
+                   let parsed = URL(string: cleaned),
+                   let scheme = parsed.scheme, !scheme.isEmpty, parsed.host != nil
+                {
+                    return parsed
+                }
+            }
+        }
+        return defaultFleetGatewayURL
+    }
+
+    nonisolated private static func makeLoopbackSession(timeout: TimeInterval) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout
+        return URLSession(configuration: config)
+    }
+
+    nonisolated internal static func fetchGatewayStatus(
+        gatewayURL: URL? = nil,
+        timeout: TimeInterval = 1.5,
+        session: URLSession? = nil
+    ) async -> FleetGPUSnapshotDocument? {
+        let base = gatewayURL ?? resolveFleetGatewayURL()
+        let url = base.appendingPathComponent("v1/status")
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let activeSession = session ?? makeLoopbackSession(timeout: timeout)
+        defer {
+            if session == nil {
+                activeSession.finishTasksAndInvalidate()
+            }
+        }
+        do {
+            let (data, response) = try await activeSession.data(for: req)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                return nil
+            }
+            var decoded = try JSONDecoder().decode(FleetGPUSnapshotDocument.self, from: data)
+            if decoded.snapshotSource == "cache" {
+                decoded.snapshotSource = "gateway"
+            }
+            return decoded
+        } catch {
+            return nil
+        }
+    }
+
+    nonisolated internal static func releaseLeaseViaGateway(
+        nodeId: String,
+        lease: FleetGPUActiveLease,
+        gatewayURL: URL? = nil,
+        timeout: TimeInterval = 5.0,
+        session: URLSession? = nil
+    ) async -> (handled: Bool, succeeded: Bool, statusCode: Int, durationMs: Int, detail: String) {
+        let nonce = lease.nonce?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !nonce.isEmpty else {
+            return (false, false, 0, 0, "missing nonce")
+        }
+        let base = gatewayURL ?? resolveFleetGatewayURL()
+        let url = base.appendingPathComponent("v1/leases/release")
+        let bodyObj: [String: Any] = [
+            "lease_id": lease.leaseId,
+            "node_id": nodeId,
+            "generation": lease.generation,
+            "nonce": nonce,
+            "owner_task": lease.ownerTask,
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: bodyObj) else {
+            return (false, false, 0, 0, "failed to encode release payload")
+        }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "POST"
+        req.httpBody = bodyData
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        let activeSession = session ?? makeLoopbackSession(timeout: timeout)
+        defer {
+            if session == nil {
+                activeSession.finishTasksAndInvalidate()
+            }
+        }
+        let t0 = Date()
+        do {
+            let (data, response) = try await activeSession.data(for: req)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            guard let http = response as? HTTPURLResponse else {
+                return (false, false, 0, ms, "non-HTTP response")
+            }
+            let code = http.statusCode
+            let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            let rawText = String(data: data, encoding: .utf8)?
+                .components(separatedBy: .whitespacesAndNewlines)
+                .filter { !$0.isEmpty }
+                .joined(separator: " ") ?? ""
+            let preview = rawText.count > 220 ? String(rawText.prefix(219)) + "…" : rawText
+            if code == 200 && (parsed?["ok"] as? Bool) == true {
+                return (true, true, code, ms, preview.isEmpty ? "归还成功" : preview)
+            }
+            if code == 400 || code == 404 || code == 409 {
+                let msg = (parsed?["message"] as? String)
+                    ?? (parsed?["error"] as? String)
+                    ?? (parsed?["error_code"] as? String)
+                    ?? (preview.isEmpty ? "HTTP \(code)" : preview)
+                return (true, false, code, ms, msg)
+            }
+            let fallbackMsg = (parsed?["message"] as? String) ?? (preview.isEmpty ? "HTTP \(code)" : preview)
+            return (false, false, code, ms, fallbackMsg)
+        } catch {
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            return (false, false, 0, ms, error.localizedDescription)
         }
     }
 
