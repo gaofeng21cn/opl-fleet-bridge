@@ -61,6 +61,31 @@ public final class FleetGPUConsoleStore: ObservableObject {
     private var lastSnapshotMtime: Date?
     private var lastModelsReloadAt: Date = .distantPast
     private var latestHostPayload: FleetHostSlotPayload?
+    private var snapshotRequestGeneration: UInt64 = 0
+    private var appliedSnapshotGeneration: UInt64 = 0
+
+    internal func nextSnapshotRequestGeneration() -> UInt64 {
+        snapshotRequestGeneration &+= 1
+        return snapshotRequestGeneration
+    }
+
+    @discardableResult
+    internal func applySnapshotIfCurrent(
+        generation: UInt64,
+        document: FleetGPUSnapshotDocument,
+        capabilities: [String: FleetCapabilitySpec] = [:],
+        hostPayload: FleetHostSlotPayload? = nil
+    ) -> Bool {
+        guard generation >= appliedSnapshotGeneration else { return false }
+        appliedSnapshotGeneration = generation
+        let effectiveHost = hostPayload ?? latestHostPayload
+        self.snapshot = Self.enrichSnapshotWithTiers(raw: document, hostPayload: effectiveHost)
+        if !capabilities.isEmpty {
+            self.capabilitiesMap = capabilities
+        }
+        ensureValidSelections()
+        return true
+    }
 
     public init() {
         self.isStaticFixtureMode = false
@@ -494,6 +519,7 @@ public final class FleetGPUConsoleStore: ObservableObject {
 
     public func reloadFastSnapshot(forceDecode: Bool) async {
         guard !isStaticFixtureMode else { return }
+        let requestGen = nextSnapshotRequestGeneration()
         let env = ProcessInfo.processInfo.environment
         let explicitSnapshotPath = env["OPL_FLEET_GPU_SNAPSHOT_PATH"]?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -508,16 +534,19 @@ public final class FleetGPUConsoleStore: ObservableObject {
                     let caps = shouldReloadCaps
                         ? await Task.detached(priority: .utility) { Self.readCapabilitiesFromDisk() }.value
                         : [:]
-                    self.snapshot = Self.enrichSnapshotWithTiers(raw: decoded, hostPayload: hostCopy)
-                    if !caps.isEmpty {
-                        self.capabilitiesMap = caps
-                    }
-                    ensureValidSelections()
+                    guard requestGen >= appliedSnapshotGeneration else { return }
+                    applySnapshotIfCurrent(
+                        generation: requestGen,
+                        document: decoded,
+                        capabilities: caps,
+                        hostPayload: hostCopy
+                    )
                     return
                 }
             }
         }
 
+        guard requestGen >= appliedSnapshotGeneration else { return }
         let snapURL = Self.resolveGPUSnapshotURL()
         let prevMtime = lastSnapshotMtime
 
@@ -537,14 +566,16 @@ public final class FleetGPUConsoleStore: ObservableObject {
             return (mtime, decoded, caps)
         }.value
 
+        guard requestGen >= appliedSnapshotGeneration else { return }
         if let (mtime, decodedOpt, caps) = outcome {
             lastSnapshotMtime = mtime
             if let decoded = decodedOpt {
-                self.snapshot = Self.enrichSnapshotWithTiers(raw: decoded, hostPayload: hostCopy)
-                if !caps.isEmpty {
-                    self.capabilitiesMap = caps
-                }
-                ensureValidSelections()
+                applySnapshotIfCurrent(
+                    generation: requestGen,
+                    document: decoded,
+                    capabilities: caps,
+                    hostPayload: hostCopy
+                )
             }
         } else if snapshot == nil {
             await forceFreshRefresh()
@@ -562,6 +593,7 @@ public final class FleetGPUConsoleStore: ObservableObject {
         recoverableError = nil
         defer { inFlightActions.remove(key) }
 
+        let requestGen = nextSnapshotRequestGeneration()
         let hostCopy = latestHostPayload
         let t0 = Date()
         let result = await Self.runFleetCoreAsync(["gpu", "status", "--fresh"], timeout: 10.0)
@@ -571,16 +603,20 @@ public final class FleetGPUConsoleStore: ObservableObject {
            let decoded = try? JSONDecoder().decode(FleetGPUSnapshotDocument.self, from: out)
         {
             let caps = await Task.detached(priority: .utility) { Self.readCapabilitiesFromDisk() }.value
-            if !caps.isEmpty { self.capabilitiesMap = caps }
-            self.snapshot = Self.enrichSnapshotWithTiers(raw: decoded, hostPayload: hostCopy)
-            ensureValidSelections()
-            appendLog(
-                title: "强制穿透缓存探活完成",
-                command: "opl-fleet-core gpu status --fresh",
-                durationMs: elapsedMs,
-                succeeded: true,
-                detail: "成功刷新 \(decoded.nodes.count) 台 CUDA 节点实时显存与服务驻留快照。"
-            )
+            if applySnapshotIfCurrent(
+                generation: requestGen,
+                document: decoded,
+                capabilities: caps,
+                hostPayload: hostCopy
+            ) {
+                appendLog(
+                    title: "强制穿透缓存探活完成",
+                    command: "opl-fleet-core gpu status --fresh",
+                    durationMs: elapsedMs,
+                    succeeded: true,
+                    detail: "成功刷新 \(decoded.nodes.count) 台 CUDA 节点实时显存与服务驻留快照。"
+                )
+            }
             await refreshModelsAndRuns(checkUpstream: false)
         } else {
             recoverableError = (
@@ -1059,28 +1095,26 @@ public final class FleetGPUConsoleStore: ObservableObject {
         if let raw = environment["OPL_FLEET_GATEWAY_URL"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty,
-           let parsed = URL(string: raw.hasSuffix("/") ? String(raw.dropLast()) : raw),
-           let scheme = parsed.scheme, !scheme.isEmpty, parsed.host != nil
+           case .success(let validated) = MatrixDeepLinkRouter.validateLoopbackOrigin(raw)
         {
-            return parsed
+            return validated
         }
         let nodeTomlURL = homeDirectory.appendingPathComponent(".config/opl/node.toml")
         if let content = try? String(contentsOf: nodeTomlURL, encoding: .utf8) {
             for line in content.components(separatedBy: .newlines) {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 guard !trimmed.hasPrefix("#"),
-                      trimmed.hasPrefix("fleet_gateway_url"),
                       let eq = trimmed.firstIndex(of: "=")
                 else { continue }
+                let key = trimmed[..<eq].trimmingCharacters(in: .whitespaces)
+                guard key == "fleet_gateway_url" else { continue }
                 let rhs = trimmed[trimmed.index(after: eq)...]
                     .trimmingCharacters(in: .whitespaces)
                     .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                let cleaned = rhs.hasSuffix("/") ? String(rhs.dropLast()) : rhs
-                if !cleaned.isEmpty,
-                   let parsed = URL(string: cleaned),
-                   let scheme = parsed.scheme, !scheme.isEmpty, parsed.host != nil
+                if !rhs.isEmpty,
+                   case .success(let validated) = MatrixDeepLinkRouter.validateLoopbackOrigin(rhs)
                 {
-                    return parsed
+                    return validated
                 }
             }
         }
@@ -1100,7 +1134,10 @@ public final class FleetGPUConsoleStore: ObservableObject {
         timeout: TimeInterval = 1.5,
         session: URLSession? = nil
     ) async -> FleetGPUSnapshotDocument? {
-        let base = gatewayURL ?? resolveFleetGatewayURL()
+        let candidate = gatewayURL ?? resolveFleetGatewayURL()
+        guard case .success(let base) = MatrixDeepLinkRouter.validateLoopbackOrigin(candidate.absoluteString) else {
+            return nil
+        }
         let url = base.appendingPathComponent("v1/status")
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = "GET"
@@ -1137,7 +1174,10 @@ public final class FleetGPUConsoleStore: ObservableObject {
         guard !nonce.isEmpty else {
             return (false, false, 0, 0, "missing nonce")
         }
-        let base = gatewayURL ?? resolveFleetGatewayURL()
+        let candidate = gatewayURL ?? resolveFleetGatewayURL()
+        guard case .success(let base) = MatrixDeepLinkRouter.validateLoopbackOrigin(candidate.absoluteString) else {
+            return (true, false, 0, 0, "已拦截非回环网关地址，拒绝发送 CAS nonce")
+        }
         let url = base.appendingPathComponent("v1/leases/release")
         let bodyObj: [String: Any] = [
             "lease_id": lease.leaseId,

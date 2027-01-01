@@ -71,6 +71,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
     private lazy var selfGuardian = FleetBridgeSelfGuardian(bus: bus)
     private var lifecycleEpoch: UInt64 = 0
     private var selfRelaunchInFlight = false
+    private var hotUpgradeRelaunchLockFd: Int32 = -1
     private var diskBuildProbeInFlight = false
     private let stateDir = ProcessInfo.processInfo.environment["OPL_BRIDGE_STATE_DIR"] ?? "/tmp/opl-gemini-companion"
     private let contents = Bundle.main.bundleURL.appendingPathComponent("Contents")
@@ -492,14 +493,35 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
 
     private func performHotUpgradeSelfRelaunch(bundlePath: String) {
         guard !selfRelaunchInFlight, !isQuitting else { return }
+        guard let lockFd = selfGuardian.tryAcquireHotUpgradeRelaunchLock(
+            bundlePath: bundlePath,
+            leaseDuration: 30.0
+        ) else {
+            return
+        }
+        hotUpgradeRelaunchLockFd = lockFd
         selfRelaunchInFlight = true
         let launcher = Process()
         launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
-        launcher.arguments = ["-c", "sleep 0.6; /usr/bin/open -n -g \"$1\" >/dev/null 2>&1 || /usr/bin/open -g \"$1\" >/dev/null 2>&1", "--", bundlePath]
+        launcher.arguments = [
+            "-c",
+            "i=0; while kill -0 \"$2\" 2>/dev/null && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done; /usr/bin/open -g \"$1\" >/dev/null 2>&1",
+            "--",
+            bundlePath,
+            "\(getpid())",
+        ]
         launcher.standardInput = FileHandle.nullDevice
         launcher.standardOutput = FileHandle.nullDevice
         launcher.standardError = FileHandle.nullDevice
-        try? launcher.run()
+        do {
+            try launcher.run()
+        } catch {
+            selfRelaunchInFlight = false
+            _ = flock(hotUpgradeRelaunchLockFd, LOCK_UN)
+            _ = Darwin.close(hotUpgradeRelaunchLockFd)
+            hotUpgradeRelaunchLockFd = -1
+            return
+        }
         NSApp.terminate(nil)
     }
 

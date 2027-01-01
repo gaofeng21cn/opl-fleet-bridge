@@ -268,5 +268,70 @@ final class FleetBridgeSelfGuardianTests: XCTestCase {
             bundlePath: "/tmp/Other.app"
         ))
     }
+
+    func testEpochCasPreventsOverwritingConcurrentUpdatingLeaseOrNewSession() throws {
+        let guardian = FleetBridgeSelfGuardian(baseDirectoryURL: tempDirectoryURL)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let initial = try guardian.beginActiveSession(pid: 60_001, now: t0)
+        let updateExpires = t0.addingTimeInterval(90)
+
+        var concurrentUpdatingRecord: FleetBridgeLifecycleRecord?
+        let outcomeAfterUpdating = guardian.evaluateAndHeal(
+            now: t0.addingTimeInterval(5),
+            jitterFactor: 1.0,
+            findRunningBridgePid: { _ in nil },
+            launcher: { _ in
+                concurrentUpdatingRecord = try? guardian.markUpdating(leaseDuration: 85, now: t0.addingTimeInterval(5))
+                return 60_002
+            }
+        )
+        XCTAssertNotNil(concurrentUpdatingRecord)
+        XCTAssertEqual(outcomeAfterUpdating, .deferredUpdating(expiresAt: updateExpires))
+        let persistedAfterUpdating = try XCTUnwrap(guardian.readRecord())
+        XCTAssertEqual(persistedAfterUpdating.phase, .updating)
+        XCTAssertEqual(persistedAfterUpdating.epoch, initial.epoch + 1)
+        XCTAssertEqual(persistedAfterUpdating.updatingExpiresAt, updateExpires)
+
+        // Reset to active, then simulate concurrent beginActiveSession during launcher()
+        let reset = try guardian.beginActiveSession(pid: 60_010, now: t0.addingTimeInterval(100))
+        let outcomeAfterNewSession = guardian.evaluateAndHeal(
+            now: t0.addingTimeInterval(105),
+            jitterFactor: 1.0,
+            findRunningBridgePid: { _ in nil },
+            launcher: { _ in
+                _ = try? guardian.beginActiveSession(pid: 60_099, now: t0.addingTimeInterval(106))
+                return 60_011
+            }
+        )
+        XCTAssertEqual(outcomeAfterNewSession, .healthy(pid: 60_099))
+        let persistedAfterNewSession = try XCTUnwrap(guardian.readRecord())
+        XCTAssertEqual(persistedAfterNewSession.epoch, reset.epoch + 1)
+        XCTAssertEqual(persistedAfterNewSession.ownerPid, 60_099)
+    }
+
+    func testHotUpgradeRelaunchLockIsSingleInstanceAndMarksUpdating() throws {
+        let guardian = FleetBridgeSelfGuardian(baseDirectoryURL: tempDirectoryURL)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = try guardian.beginActiveSession(pid: 70_001, now: t0)
+
+        let fd1 = guardian.tryAcquireHotUpgradeRelaunchLock(leaseDuration: 30, now: t0.addingTimeInterval(2))
+        XCTAssertNotNil(fd1)
+        XCTAssertEqual(guardian.readRecord()?.phase, .updating)
+
+        // Concurrent second acquisition must be rejected while first lock fd is held
+        let fd2 = guardian.tryAcquireHotUpgradeRelaunchLock(leaseDuration: 30, now: t0.addingTimeInterval(3))
+        XCTAssertNil(fd2)
+
+        if let fd1 {
+            _ = flock(fd1, LOCK_UN)
+            _ = Darwin.close(fd1)
+        }
+        let fd3 = guardian.tryAcquireHotUpgradeRelaunchLock(leaseDuration: 30, now: t0.addingTimeInterval(4))
+        XCTAssertNotNil(fd3)
+        if let fd3 {
+            _ = flock(fd3, LOCK_UN)
+            _ = Darwin.close(fd3)
+        }
+    }
 }
 #endif
