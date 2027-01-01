@@ -49,7 +49,7 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: modules/**/package-lock.json
-      - uses: gaofeng21cn/opl-release/.github/actions/setup-rust-cached@0b87eee7b185917533473217f0bb26ea679e9298
+      - uses: gaofeng21cn/opl-release/.github/actions/setup-rust-cached@943fecae21a5fcce7ca5a0720b8f6ec28b8389d9
         with:
           workspaces: native/fleet-core -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -76,7 +76,7 @@ jobs:
     name: macOS Swift Build & Tests
     needs: changes
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true'
-    runs-on: macos-26-intel
+    runs-on: macos-15
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
