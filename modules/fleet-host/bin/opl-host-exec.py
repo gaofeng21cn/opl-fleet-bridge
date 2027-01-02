@@ -176,6 +176,7 @@ def print_usage() -> None:
         '  opl-host-exec [--cwd <dir>] [--host <local|auto|host_id>] [--timeout <sec>] [--json] -c "<shell command>"\n'
         "  opl-host-exec --ping\n"
         "  opl-host-exec --rpc '<daemon-rpc-json>'\n"
+        "  opl-host-exec --gemini-event <taskId> --kind <progress|question|completed|failed> [--turn <N>] [--message <text>] [--summary-file <path>] [--wait-reply] [--timeout <sec>]\n"
     )
 
 
@@ -188,6 +189,12 @@ def main(argv: list[str]) -> int:
     raw_rpc = None
     ping_only = False
     json_output = False
+    gemini_event_task_id = None
+    gemini_event_kind = None
+    gemini_event_turn = None
+    gemini_event_message = None
+    gemini_event_summary_file = None
+    gemini_event_wait_reply = False
     cmd_argv: list[str] = []
 
     i = 0
@@ -228,6 +235,30 @@ def main(argv: list[str]) -> int:
             raw_rpc = argv[i + 1]
             i += 2
             continue
+        if arg == "--gemini-event" and i + 1 < len(argv):
+            gemini_event_task_id = argv[i + 1]
+            i += 2
+            continue
+        if arg == "--kind" and i + 1 < len(argv):
+            gemini_event_kind = argv[i + 1]
+            i += 2
+            continue
+        if arg == "--turn" and i + 1 < len(argv):
+            gemini_event_turn = int(argv[i + 1])
+            i += 2
+            continue
+        if arg == "--message" and i + 1 < len(argv):
+            gemini_event_message = argv[i + 1]
+            i += 2
+            continue
+        if arg == "--summary-file" and i + 1 < len(argv):
+            gemini_event_summary_file = argv[i + 1]
+            i += 2
+            continue
+        if arg == "--wait-reply":
+            gemini_event_wait_reply = True
+            i += 1
+            continue
         if not arg.startswith("-"):
             cmd_argv = argv[i:]
             break
@@ -246,6 +277,41 @@ def main(argv: list[str]) -> int:
         resp = send_file_ipc(payload, state_root=state_root, timeout_ms=t_ms)
         sys.stdout.write(json.dumps(resp, indent=2) + "\n")
         return 0 if resp.get("ok") else 1
+
+    if gemini_event_task_id:
+        kind = gemini_event_kind or "progress"
+        eff_timeout = timeout_sec if (isinstance(timeout_sec, int) and timeout_sec > 0) else (3600 if gemini_event_wait_reply else 60)
+        cb_args: dict = {
+            "task_id": gemini_event_task_id,
+            "kind": kind,
+            "wait_reply": gemini_event_wait_reply,
+            "timeout_sec": eff_timeout,
+        }
+        if isinstance(gemini_event_turn, int) and gemini_event_turn > 0:
+            cb_args["turn_seq"] = gemini_event_turn
+        if gemini_event_message is not None:
+            cb_args["message"] = gemini_event_message
+        if gemini_event_summary_file:
+            cb_args["summary_file"] = gemini_event_summary_file
+        resp = send_file_ipc(
+            {"action": "gemini_supervisor_callback", "args": cb_args},
+            state_root=state_root,
+            timeout_ms=max(15_000, eff_timeout * 1000 + 15_000),
+        )
+        if not resp.get("ok"):
+            if json_output:
+                sys.stdout.write(json.dumps(resp, indent=2) + "\n")
+            else:
+                sys.stderr.write(f"[opl-host-exec] {resp.get('error') or 'Gemini supervisor callback failed.'}\n")
+            return 1
+        res_obj = resp.get("result") or {}
+        if json_output:
+            sys.stdout.write(json.dumps(res_obj, indent=2) + "\n")
+        elif gemini_event_wait_reply and isinstance(res_obj.get("answer"), str):
+            sys.stdout.write(res_obj["answer"] + "\n")
+        else:
+            sys.stdout.write(json.dumps(res_obj) + "\n")
+        return 0
 
     if shell_command is None and not cmd_argv:
         print_usage()

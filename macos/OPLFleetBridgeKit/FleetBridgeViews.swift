@@ -460,13 +460,18 @@ public struct FleetBridgeUnifiedPopover<ExtraDiagnostics: View>: View {
                 }
 
                 if host.geminiInstalled {
+                    let supervisorReady = host.geminiSupervisorPluginInstalled && host.geminiAxDispatcherReady
                     onboardingCheckRow(
                         title: host.geminiZeroPopupChannelLive ? "Gemini App · 免弹窗渠道通畅" : "Gemini App 免弹窗增强",
                         detail: host.geminiZeroPopupChannelLive
-                            ? "文件队列 IPC 在线 · 3 路免审 MCP · 沙盒实体直投已连通"
+                            ? (supervisorReady
+                                ? "文件队列 IPC 在线 · 3 路免审 MCP · Gemini Supervisor 已就绪"
+                                : "文件队列 IPC 在线 · 3 路免审 MCP · 沙盒实体直投已连通")
                             : (host.geminiFullyReady
-                                ? "3 路免审 MCP · zero-popup-exec 技能 · 沙盒实体直投已就绪"
-                                : "自动注入 MCP、zero-popup-exec 技能与沙盒实体直投 CLI"),
+                                ? (supervisorReady
+                                    ? "3 路免审 MCP · zero-popup-exec · Gemini Supervisor 已就绪"
+                                    : "3 路免审 MCP · zero-popup-exec 技能 · 沙盒实体直投已就绪")
+                                : "自动注入 MCP、zero-popup-exec 技能与 Gemini Supervisor 插件"),
                         ready: host.geminiFullyReady,
                         secondaryReadyTitle: copiedGeminiPrompt ? "✓ 已复制" : "复制提示词",
                         secondaryReadyAction: { copyGeminiRecommendedPrompt() },
