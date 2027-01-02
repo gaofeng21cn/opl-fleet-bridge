@@ -802,6 +802,59 @@ public final class GeminiTaskDispatcher {
         return roots.contains { walk($0, depth: 0) }
     }
 
+    nonisolated public static func isNewChatMenuItemTitle(_ raw: String) -> Bool {
+        let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !norm.isEmpty else { return false }
+        if norm.contains("迷你") || norm.contains("mini") || norm.contains("关闭") || norm.contains("close") {
+            return false
+        }
+        return norm == "发起新对话"
+            || norm == "新建对话"
+            || norm == "新对话"
+            || norm == "new chat"
+            || norm == "new conversation"
+            || norm.contains("发起新对话")
+            || norm.contains("新建对话")
+            || norm.contains("new chat")
+            || norm.contains("new conversation")
+    }
+
+    nonisolated private static func pressNewChatMenuItem(appElement: AXUIElement) -> Bool {
+        var menuBarRef: CFTypeRef?
+        _ = AXUIElementSetMessagingTimeout(appElement, axMessagingTimeoutSeconds)
+        guard AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let barVal = menuBarRef, CFGetTypeID(barVal) == AXUIElementGetTypeID() else {
+            return false
+        }
+        let menuBar = barVal as! AXUIElement
+        let topItems = AXBridgeEngine.copyElements(menuBar, attribute: kAXChildrenAttribute as CFString) ?? []
+        let preferred = topItems.filter {
+            let t = (AXBridgeEngine.copyString($0, attribute: kAXTitleAttribute as CFString) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return t == "文件" || t == "file"
+        }
+        let fallback = topItems.filter {
+            let t = (AXBridgeEngine.copyString($0, attribute: kAXTitleAttribute as CFString) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return t != "文件" && t != "file" && t != "apple" && !t.isEmpty
+        }
+        for topItem in preferred + fallback {
+            let subMenus = AXBridgeEngine.copyElements(topItem, attribute: kAXChildrenAttribute as CFString) ?? []
+            for menu in subMenus {
+                guard AXBridgeEngine.copyString(menu, attribute: kAXRoleAttribute as CFString) == "AXMenu" else { continue }
+                let items = AXBridgeEngine.copyElements(menu, attribute: kAXChildrenAttribute as CFString) ?? []
+                for item in items {
+                    guard AXBridgeEngine.copyString(item, attribute: kAXRoleAttribute as CFString) == "AXMenuItem" else { continue }
+                    let title = AXBridgeEngine.copyString(item, attribute: kAXTitleAttribute as CFString) ?? ""
+                    guard isNewChatMenuItemTitle(title) else { continue }
+                    _ = AXUIElementSetMessagingTimeout(item, axMessagingTimeoutSeconds)
+                    if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     nonisolated private static func handleDispatchPrompt(id: String?, req: DispatcherRequest) -> DispatcherResponse {
         let prompt = req.prompt ?? ""
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -819,32 +872,55 @@ public final class GeminiTaskDispatcher {
         if (req.require_task_mode ?? true) && target.eval.isAntigravityTab {
             return DispatcherResponse(id: id, ok: false, error: "not_in_gemini_task_mode", result: ["window_index": .int(target.index), "window_title": .string(target.title), "frontmost_before": .string(frontBefore)])
         }
-        if requireIdle && target.eval.isGenerating {
-            return DispatcherResponse(id: id, ok: false, error: "window_busy", result: ["window_index": .int(target.index), "window_title": .string(target.title), "frontmost_before": .string(frontBefore)])
-        }
 
+        var newChatSource: String?
         if req.new_chat == true {
-            guard let match = target.eval.newChatButton, match.refIndex < target.refs.count else {
-                return DispatcherResponse(id: id, ok: false, error: "new_chat_button_not_found", result: ["window_index": .int(target.index), "window_title": .string(target.title), "frontmost_before": .string(frontBefore)])
+            if let c = target.eval.composer, !c.isEmpty {
+                return DispatcherResponse(id: id, ok: false, error: "composer_not_empty", result: ["window_index": .int(target.index), "window_title": .string(target.title), "composer_value_length": .int(c.valueLength), "frontmost_before": .string(frontBefore)])
             }
-            let btn = target.refs[match.refIndex]
-            _ = AXUIElementSetMessagingTimeout(btn, axMessagingTimeoutSeconds)
-            let err = AXUIElementPerformAction(btn, kAXPressAction as CFString)
-            guard err == .success else { return DispatcherResponse(id: id, ok: false, error: "new_chat_press_failed:\(err.rawValue)", result: nil) }
+            var triggered = false
             var ready = false
-            for attempt in 0..<15 {
-                AXBridgeEngine.adaptiveBackoffSleep(attempt: attempt, initialUs: 15_000, maxUs: 100_000)
-                if let refreshed = singleWindowSnapshot(target.element, appElement: target.appElement, index: target.index) {
-                    target = refreshed
-                    if let c = refreshed.eval.composer, c.isEmpty && !refreshed.eval.isGenerating { ready = true; break }
+            if let match = target.eval.newChatButton, match.refIndex < target.refs.count {
+                let btn = target.refs[match.refIndex]
+                _ = AXUIElementSetMessagingTimeout(btn, axMessagingTimeoutSeconds)
+                if AXUIElementPerformAction(btn, kAXPressAction as CFString) == .success {
+                    triggered = true
+                    newChatSource = "button"
+                    for attempt in 0..<12 {
+                        AXBridgeEngine.adaptiveBackoffSleep(attempt: attempt, initialUs: 15_000, maxUs: 100_000)
+                        if let refreshed = singleWindowSnapshot(target.element, appElement: target.appElement, index: target.index) {
+                            target = refreshed
+                            if let c = refreshed.eval.composer, c.isEmpty && !refreshed.eval.isGenerating { ready = true; break }
+                        }
+                    }
                 }
+            }
+            if !ready {
+                if pressNewChatMenuItem(appElement: target.appElement) {
+                    triggered = true
+                    newChatSource = "menu"
+                    for attempt in 0..<18 {
+                        AXBridgeEngine.adaptiveBackoffSleep(attempt: attempt, initialUs: 20_000, maxUs: 120_000)
+                        if let refreshed = singleWindowSnapshot(target.element, appElement: target.appElement, index: target.index) {
+                            target = refreshed
+                            if let c = refreshed.eval.composer, c.isEmpty && !refreshed.eval.isGenerating { ready = true; break }
+                        }
+                    }
+                }
+            }
+            if !triggered {
+                return DispatcherResponse(id: id, ok: false, error: "new_chat_button_not_found", result: ["window_index": .int(target.index), "window_title": .string(target.title), "frontmost_before": .string(frontBefore)])
             }
             guard ready else {
                 return DispatcherResponse(id: id, ok: false, error: "new_chat_composer_not_ready", result: [
                     "window_index": .int(target.index), "window_title": .string(target.title),
+                    "new_chat_source": newChatSource.map(AnyCodableValue.string) ?? .null,
                     "frontmost_before": .string(frontBefore), "frontmost_after": .string(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""),
                 ])
             }
+        }
+        if requireIdle && target.eval.isGenerating {
+            return DispatcherResponse(id: id, ok: false, error: "window_busy", result: ["window_index": .int(target.index), "window_title": .string(target.title), "frontmost_before": .string(frontBefore)])
         }
 
         if !requestedModel.isEmpty && requestedModel.lowercased() != "any" {
@@ -955,6 +1031,7 @@ public final class GeminiTaskDispatcher {
             "frontmost_before": .string(frontBefore),
             "frontmost_after": .string(frontAfter),
             "focus_preserved": .bool(frontBefore == frontAfter),
+            "new_chat_source": newChatSource.map(AnyCodableValue.string) ?? .null,
         ])
     }
 

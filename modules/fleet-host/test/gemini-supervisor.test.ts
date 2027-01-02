@@ -479,3 +479,112 @@ test('gemini-supervisor holds task-scoped display-awake assertion with grace per
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('gemini-supervisor supports single-window multi-chat concurrency with serialized dispatch and watchdog isolation', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-gem-multichat-'));
+  const stateRoot = path.join(tmpRoot, 'state');
+  const workdir = path.join(tmpRoot, 'repo');
+  fs.mkdirSync(workdir, { recursive: true });
+  execFileSync('git', ['init', '-q', workdir]);
+
+  let held = false;
+  const fakeDriver: DisplayAwakeDriver = {
+    acquire: () => {
+      held = true;
+      return true;
+    },
+    release: () => {
+      held = false;
+    },
+    isHeld: () => held,
+  };
+
+  let dispatchCount = 0;
+  let mockStopFound = false;
+  const mockAx = startMockAxResponder(stateRoot, (req) => {
+    if (req.action === 'dispatch_prompt') {
+      dispatchCount += 1;
+      assert.equal(req.new_chat, true);
+      return {
+        ok: true,
+        result: {
+          window_index: 0,
+          window_title: 'Gemini - 新对话',
+          model_label: 'Carbon，选择模型',
+          new_chat_source: 'menu',
+          composer_cleared: true,
+          started_generating: true,
+          focus_preserved: true,
+        },
+      };
+    }
+    if (req.action === 'check_idle') {
+      return {
+        ok: true,
+        result: {
+          window_index: 0,
+          window_title: 'Gemini - 新对话',
+          screen_locked: false,
+          stop_button_found: mockStopFound,
+          composer_empty: true,
+          is_generating: mockStopFound,
+          recent_text_tail: 'fg idle',
+        },
+      };
+    }
+    if (req.action === 'interrupt') {
+      return { ok: true, result: { window_title: 'Gemini - 新对话' } };
+    }
+    return { ok: false, error: 'unexpected_action' };
+  });
+
+  const sup = new GeminiSupervisorManager({
+    stateRoot,
+    persistentDir: path.join(tmpRoot, 'persist'),
+    tokenProvider: () => 'tok-test',
+    displayAwakeDriver: fakeDriver,
+    isScreenLockedFn: () => false,
+    watchdogIntervalMs: 0,
+    dispatchGraceMs: 0,
+    idleConfirmTicks: 2,
+  });
+
+  try {
+    sup.updateConfig({ displayAwakeGraceSec: 0 });
+    const [t1, t2, t3] = (await Promise.all([
+      sup.startTask({ workdir, name: 'Concurrent 1', prompt: 'p1', newChat: true }),
+      sup.startTask({ workdir, name: 'Concurrent 2', prompt: 'p2', newChat: true }),
+      sup.startTask({ workdir, name: 'Concurrent 3', prompt: 'p3', newChat: true }),
+    ])) as Array<{ task_id: string }>;
+
+    assert.equal(dispatchCount, 3);
+    assert.equal(held, true);
+    assert.equal((sup.getTaskStatus(t1.task_id) as { backgrounded_in_window: boolean }).backgrounded_in_window, true);
+    assert.equal((sup.getTaskStatus(t2.task_id) as { backgrounded_in_window: boolean }).backgrounded_in_window, true);
+    assert.equal((sup.getTaskStatus(t3.task_id) as { backgrounded_in_window: boolean }).backgrounded_in_window, false);
+
+    // Watchdog idle ticks only affect foreground task t3, never backgrounded t1/t2
+    mockStopFound = false;
+    await sup.runWatchdogCycle();
+    await sup.runWatchdogCycle();
+    assert.equal((sup.getTaskStatus(t3.task_id) as { state: string }).state, 'idle_without_receipt');
+    assert.equal((sup.getTaskStatus(t1.task_id) as { state: string }).state, 'running');
+    assert.equal((sup.getTaskStatus(t2.task_id) as { state: string }).state, 'running');
+    assert.equal(held, true);
+
+    // Interrupting backgrounded task skips AX interrupt safely
+    const int1 = (await sup.interruptTask(t1.task_id)) as { state: string; ax_interrupt_skipped_reason?: string };
+    assert.equal(int1.state, 'interrupted');
+    assert.equal(int1.ax_interrupt_skipped_reason, 'backgrounded_in_window');
+    assert.equal(held, true);
+
+    // Completing remaining backgrounded task releases display-awake assertion
+    await sup.handleCallback({ taskId: t2.task_id, turnSeq: 1, kind: 'completed', message: 'done 2' });
+    assert.equal((sup.getTaskStatus(t2.task_id) as { state: string }).state, 'completed');
+    assert.equal(held, false);
+  } finally {
+    sup.shutdown();
+    mockAx.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

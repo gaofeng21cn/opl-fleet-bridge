@@ -60,7 +60,7 @@ Check:
    - `--model <carbon|neon|any>`: override default model (`carbon`) for this task.
    - `--window "<title substring>"`: bind a dedicated worker window (enables parallel multi-window dispatch).
    - `--window-index <N>`: target window index from `inspect`.
-   - `--new-chat`: click the window's New Chat button before dispatching (refuses if composer already has a draft unless clean).
+   - `--new-chat`: start a fresh conversation before dispatching (refuses only if composer holds an unsent draft). Supports **single-window multi-chat concurrency**: `gemini-supervisor` serializes AX dispatch with a short lock, falls back to `AXMenuBar -> 文件/File -> 发起新对话/New Chat` without stealing focus when the sidebar button is hidden, marks earlier active tasks in the same window `backgrounded_in_window: true` so the watchdog never false-fails them as `idle_without_receipt`, and lets you run parallel `wait <task_id> --after <cursor>` watchers for every concurrent `task_id`.
    - `--allow-cua-fallback`: permit reporting Tier-2 `cua-driver` fallback metadata when AX write cannot be verified.
 
    Record `task_id` and `cursor` from the JSON response.

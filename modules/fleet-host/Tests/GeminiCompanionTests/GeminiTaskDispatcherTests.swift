@@ -109,6 +109,18 @@ final class GeminiTaskDispatcherTests: XCTestCase {
         XCTAssertNil(eval.sendButton)
     }
 
+    func testIsNewChatMenuItemTitleMatchesLocalizedAndExcludesMiniChat() {
+        XCTAssertTrue(GeminiTaskDispatcher.isNewChatMenuItemTitle("发起新对话"))
+        XCTAssertTrue(GeminiTaskDispatcher.isNewChatMenuItemTitle("新建对话"))
+        XCTAssertTrue(GeminiTaskDispatcher.isNewChatMenuItemTitle("New Chat"))
+        XCTAssertTrue(GeminiTaskDispatcher.isNewChatMenuItemTitle("New Conversation…"))
+        XCTAssertFalse(GeminiTaskDispatcher.isNewChatMenuItemTitle("打开迷你对话"))
+        XCTAssertFalse(GeminiTaskDispatcher.isNewChatMenuItemTitle("Open Mini Chat"))
+        XCTAssertFalse(GeminiTaskDispatcher.isNewChatMenuItemTitle("关闭"))
+        XCTAssertFalse(GeminiTaskDispatcher.isNewChatMenuItemTitle("Close Window"))
+        XCTAssertFalse(GeminiTaskDispatcher.isNewChatMenuItemTitle(""))
+    }
+
     func testConstantTimeEqualAndAtomicClaimAndRecovery() throws {
         XCTAssertTrue(GeminiTaskDispatcherIPC.constantTimeEqual("abc123", "abc123"))
         XCTAssertFalse(GeminiTaskDispatcherIPC.constantTimeEqual("abc123", "abc124"))
