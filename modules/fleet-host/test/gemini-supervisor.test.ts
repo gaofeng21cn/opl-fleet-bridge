@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { startAgentDaemon } from '../src/agent-daemon.ts';
+import { GeminiSupervisorManager, type DisplayAwakeDriver } from '../src/gemini-supervisor.ts';
 import { provisionGeminiSupervisorPlugin } from '../src/gemini-supervisor-provision.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -337,5 +338,144 @@ test('provisionGeminiSupervisorPlugin is idempotent and never modifies config.js
     assert.equal(second.files_updated, 0);
   } finally {
     fs.rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test('gemini-supervisor holds task-scoped display-awake assertion with grace period and pauses watchdog while screen is locked', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-gem-awake-'));
+  const stateRoot = path.join(tmpRoot, 'state');
+  const workdir = path.join(tmpRoot, 'repo');
+  fs.mkdirSync(workdir, { recursive: true });
+  execFileSync('git', ['init', '-q', workdir]);
+
+  let held = false;
+  let acquireCount = 0;
+  let releaseCount = 0;
+  const fakeDriver: DisplayAwakeDriver = {
+    acquire: () => {
+      if (!held) {
+        held = true;
+        acquireCount += 1;
+      }
+      return true;
+    },
+    release: () => {
+      if (held) {
+        held = false;
+        releaseCount += 1;
+      }
+    },
+    isHeld: () => held,
+  };
+
+  let mockScreenLocked = false;
+  let mockStopFound = true;
+  const mockAx = startMockAxResponder(stateRoot, (req) => {
+    if (req.action === 'dispatch_prompt') {
+      return {
+        ok: true,
+        result: {
+          window_index: 0,
+          window_title: 'Gemini Worker',
+          model_label: 'Gemini 4 Carbon',
+          composer_cleared: true,
+          started_generating: true,
+          focus_preserved: true,
+        },
+      };
+    }
+    if (req.action === 'inspect') {
+      return {
+        ok: true,
+        result: {
+          accessibility_trusted: true,
+          gemini_running: true,
+          gemini_pid: 4242,
+          screen_locked: mockScreenLocked,
+          windows: mockScreenLocked
+            ? []
+            : [{ window_index: 0, window_title: 'Gemini Worker', composer_found: true, composer_empty: true, is_generating: false }],
+        },
+      };
+    }
+    if (req.action === 'check_idle') {
+      if (mockScreenLocked) {
+        return { ok: false, error: 'target_window_not_found', result: { screen_locked: true } };
+      }
+      return {
+        ok: true,
+        result: {
+          window_index: 0,
+          window_title: 'Gemini Worker',
+          screen_locked: false,
+          stop_button_found: mockStopFound,
+          composer_empty: true,
+          is_generating: mockStopFound,
+          recent_text_tail: 'idle tail',
+        },
+      };
+    }
+    return { ok: false, error: 'unexpected_action' };
+  });
+
+  const sup = new GeminiSupervisorManager({
+    stateRoot,
+    persistentDir: path.join(tmpRoot, 'persist'),
+    tokenProvider: () => 'tok-test',
+    displayAwakeDriver: fakeDriver,
+    isScreenLockedFn: () => mockScreenLocked,
+    watchdogIntervalMs: 0,
+    dispatchGraceMs: 0,
+    idleConfirmTicks: 2,
+  });
+
+  try {
+    // 1. Default config enables display-awake with 120s grace; idle start does not hold assertion
+    const initialCfg = sup.getConfig();
+    assert.equal(initialCfg.keep_display_awake_during_tasks, true);
+    assert.equal(initialCfg.display_awake_grace_sec, 120);
+    assert.equal(held, false);
+
+    // 2. Short grace period for deterministic lifecycle test
+    sup.updateConfig({ displayAwakeGraceSec: 1 });
+    const t1 = (await sup.startTask({ workdir, name: 'Awake T1', prompt: 'run 1' })) as { task_id: string };
+    assert.equal(held, true);
+    assert.equal(acquireCount, 1);
+    const insp1 = (await sup.inspect()) as { display_awake_held: boolean };
+    assert.equal(insp1.display_awake_held, true);
+
+    // 3. While screen is locked, watchdog never emits idle_without_receipt even across multiple ticks
+    mockScreenLocked = true;
+    mockStopFound = false;
+    await sup.runWatchdogCycle();
+    await sup.runWatchdogCycle();
+    await sup.runWatchdogCycle();
+    const stLocked = sup.getTaskStatus(t1.task_id) as { state: string };
+    assert.equal(stLocked.state, 'running');
+
+    // 4. After unlock with stop button still absent, watchdog confirms idle_without_receipt in 2 ticks
+    mockScreenLocked = false;
+    await sup.runWatchdogCycle();
+    assert.equal((sup.getTaskStatus(t1.task_id) as { state: string }).state, 'running');
+    await sup.runWatchdogCycle();
+    assert.equal((sup.getTaskStatus(t1.task_id) as { state: string }).state, 'idle_without_receipt');
+
+    // 5. Grace period keeps assertion held briefly, then releases when still idle
+    assert.equal(held, true);
+    await new Promise((r) => setTimeout(r, 1200));
+    assert.equal(held, false);
+    assert.equal(releaseCount, 1);
+
+    // 6. New task re-acquires, and disabling config releases immediately
+    await sup.startTask({ workdir, name: 'Awake T2', prompt: 'run 2' });
+    assert.equal(held, true);
+    assert.equal(acquireCount, 2);
+    sup.updateConfig({ keepDisplayAwakeDuringTasks: false });
+    assert.equal(held, false);
+    assert.equal(releaseCount, 2);
+  } finally {
+    sup.shutdown();
+    mockAx.stop();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
