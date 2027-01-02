@@ -106,6 +106,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        signal(SIGPIPE, SIG_IGN)
         NSApp.setActivationPolicy(.accessory)
         ProcessInfo.processInfo.disableAutomaticTermination("OPL Fleet Bridge")
         signalSource = EmbeddedLifecycle.terminateApplicationOnSignal()

@@ -291,6 +291,7 @@ public final class AXInFlightGuard: @unchecked Sendable {
 /// Minimal `0600` Unix domain socket NDJSON server for sub-millisecond Node <-> Swift IPC.
 public final class AXUnixSocketServer: @unchecked Sendable {
     private let socketPath: String
+    private let ioTimeoutSeconds: TimeInterval
     private let handler: @Sendable (Data) -> Data
     private let acceptQueue = DispatchQueue(
         label: "io.github.gaofeng21cn.opl-fleet-bridge.ax-uds-accept",
@@ -311,8 +312,13 @@ public final class AXUnixSocketServer: @unchecked Sendable {
         return running && listenFd >= 0
     }
 
-    public init(socketPath: String, handler: @escaping @Sendable (Data) -> Data) {
+    public init(
+        socketPath: String,
+        ioTimeoutSeconds: TimeInterval = 5.0,
+        handler: @escaping @Sendable (Data) -> Data
+    ) {
         self.socketPath = socketPath
+        self.ioTimeoutSeconds = max(0.05, ioTimeoutSeconds)
         self.handler = handler
     }
 
@@ -332,6 +338,16 @@ public final class AXUnixSocketServer: @unchecked Sendable {
             return false
         }
 
+        let parentDir = (socketPath as NSString).deletingLastPathComponent
+        if !parentDir.isEmpty {
+            try? FileManager.default.createDirectory(
+                atPath: parentDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            _ = Darwin.chmod(parentDir, 0o700)
+        }
+
         // Remove stale regular/socket file safely (never follow symlinks).
         var st = stat()
         if Darwin.lstat(socketPath, &st) == 0 {
@@ -344,6 +360,12 @@ public final class AXUnixSocketServer: @unchecked Sendable {
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         _ = Darwin.fcntl(fd, F_SETFD, FD_CLOEXEC)
+        // Set SO_NOSIGPIPE on the listening socket so accepted client fds inherit it atomically on macOS
+        // even if the peer closes before acceptLoop runs (setsockopt on a peer-closed AF_UNIX fd returns EINVAL).
+        var noSigPipe: Int32 = 1
+        _ = withUnsafePointer(to: &noSigPipe) { ptr in
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, ptr, socklen_t(MemoryLayout<Int32>.size))
+        }
 
         addr.sun_family = sa_family_t(AF_UNIX)
         pathBytes.withUnsafeBufferPointer { src in
@@ -411,6 +433,21 @@ public final class AXUnixSocketServer: @unchecked Sendable {
                 continue
             }
             _ = Darwin.fcntl(clientFd, F_SETFD, FD_CLOEXEC)
+            var noSigPipe: Int32 = 1
+            _ = withUnsafePointer(to: &noSigPipe) { ptr in
+                setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, ptr, socklen_t(MemoryLayout<Int32>.size))
+            }
+            let wholeSec = floor(ioTimeoutSeconds)
+            var tv = timeval(
+                tv_sec: Int(wholeSec),
+                tv_usec: __darwin_suseconds_t((ioTimeoutSeconds - wholeSec) * 1_000_000)
+            )
+            _ = withUnsafePointer(to: &tv) { ptr in
+                setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+            }
+            _ = withUnsafePointer(to: &tv) { ptr in
+                setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+            }
             workerQueue.async { [handler] in
                 Self.handleClient(fd: clientFd, handler: handler)
             }
@@ -424,9 +461,12 @@ public final class AXUnixSocketServer: @unchecked Sendable {
         let maxBytes = 4 * 1024 * 1024
         while reqData.count < maxBytes {
             let n = Darwin.read(fd, &buf, buf.count)
-            if n <= 0 {
-                if n < 0 && errno == EINTR { continue }
+            if n == 0 {
                 break
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return
             }
             if let nlIndex = buf[0..<n].firstIndex(of: 0x0A) {
                 reqData.append(contentsOf: buf[0..<nlIndex])

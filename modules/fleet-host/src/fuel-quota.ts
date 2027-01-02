@@ -1,9 +1,11 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 export type FuelFields = Record<string, unknown>;
 
@@ -93,39 +95,111 @@ function clampPct(n: number): number {
   return Math.min(100, Math.max(0, n));
 }
 
-export function resolveFuelCoreBinary(): string | undefined {
+const FUEL_QUOTA_MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+export interface ResolveFuelCoreOptions {
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  cwd?: string;
+  moduleDir?: string;
+}
+
+export function resolveFuelCoreBinary(options?: ResolveFuelCoreOptions): string | undefined {
+  const env = options?.env ?? process.env;
+  const homeDir = options?.homeDir ?? (deps ? home() : (env.HOME || os.homedir()));
+  const cwd = options?.cwd ?? process.cwd();
+  const moduleDir = options?.moduleDir ?? FUEL_QUOTA_MODULE_DIR;
   return findFirstExecutable([
-    process.env.OPL_FUEL_CORE_BIN,
-    path.join(home(), '.local/bin/opl-fuel-core'),
-    path.resolve(process.cwd(), 'native/fleet-core/target/release/opl-fuel-core'),
-    path.resolve(process.cwd(), '../../native/fleet-core/target/release/opl-fuel-core'),
+    env.OPL_FUEL_CORE_BIN,
+    path.resolve(moduleDir, '../../../Helpers/opl-fuel-core'),
+    path.resolve(moduleDir, '../../../.build/linux/opl-pulse-fuel'),
+    path.resolve(moduleDir, '../../../native/fleet-core/target/release/opl-fuel-core'),
+    path.resolve(moduleDir, '../../../native/fleet-core/target/release/opl-fuel-core.exe'),
+    path.join(homeDir, '.local/bin/opl-fuel-core'),
+    path.resolve(cwd, 'native/fleet-core/target/release/opl-fuel-core'),
+    path.resolve(cwd, '../../native/fleet-core/target/release/opl-fuel-core'),
   ]);
 }
 
-export function parseCookiesWithNativeCore(cookieFilePath: string, domains: string[]): string | null {
-  const bin = resolveFuelCoreBinary();
-  if (!bin) return null;
-  const res = spawnSync(bin, ['parse-cookies', cookieFilePath, ...domains], {
-    encoding: 'utf8',
-    timeout: 3000,
-    maxBuffer: 256 * 1024,
+async function runFuelCoreProcess(
+  bin: string,
+  args: string[],
+  timeoutMs: number,
+  limit: number,
+  input?: Buffer,
+): Promise<FuelProcessResult> {
+  if (deps) {
+    return run(bin, args, timeoutMs, limit, input);
+  }
+  return new Promise<FuelProcessResult>((resolve) => {
+    let settled = false;
+    let timedOut = false;
+    let stdoutTruncated = false;
+    let stdoutLen = 0;
+    const outChunks: Buffer[] = [];
+    const errChunks: Buffer[] = [];
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        code,
+        timedOut,
+        stdout: Buffer.concat(outChunks),
+        stderr: Buffer.concat(errChunks),
+        stdoutTruncated,
+      });
+    };
+    const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stdoutLen >= limit) {
+        stdoutTruncated = true;
+        return;
+      }
+      const remaining = limit - stdoutLen;
+      if (chunk.length > remaining) {
+        outChunks.push(chunk.subarray(0, remaining));
+        stdoutLen = limit;
+        stdoutTruncated = true;
+      } else {
+        outChunks.push(chunk);
+        stdoutLen += chunk.length;
+      }
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (errChunks.length < 16) errChunks.push(chunk);
+    });
+    child.on('error', () => finish(null));
+    child.on('close', (code) => finish(code));
+    child.stdin?.on('error', () => { /* ignore EPIPE */ });
+    if (input !== undefined) {
+      child.stdin?.end(input);
+    } else {
+      child.stdin?.end();
+    }
   });
-  if (res.status !== 0) return null;
-  return (res.stdout || '').trim() || null;
 }
 
-function parseGeminiGraphQLWithNativeCore(body: string): GeminiWebGraphQLParseResult | null {
+export async function parseCookiesWithNativeCore(cookieFilePath: string, domains: string[]): Promise<string | null> {
   const bin = resolveFuelCoreBinary();
   if (!bin) return null;
-  const res = spawnSync(bin, ['parse-gemini-graphql'], {
-    input: body,
-    encoding: 'utf8',
-    timeout: 3000,
-    maxBuffer: 512 * 1024,
-  });
-  if (res.status !== 0 || !res.stdout) return null;
+  const res = await runFuelCoreProcess(bin, ['parse-cookies', cookieFilePath, ...domains], 3000, 256 * 1024);
+  if (res.timedOut || res.stdoutTruncated || res.code !== 0) return null;
+  return res.stdout.toString('utf8').trim() || null;
+}
+
+async function parseGeminiGraphQLWithNativeCore(body: string): Promise<GeminiWebGraphQLParseResult | null> {
+  const bin = resolveFuelCoreBinary();
+  if (!bin) return null;
+  const res = await runFuelCoreProcess(bin, ['parse-gemini-graphql'], 3000, 512 * 1024, Buffer.from(body, 'utf8'));
+  if (res.timedOut || res.stdoutTruncated || res.code !== 0 || res.stdout.length === 0) return null;
   try {
-    const parsed = JSON.parse(res.stdout) as Fields;
+    const parsed = JSON.parse(res.stdout.toString('utf8')) as Fields;
     if (parsed.status === 'ok' && isObj(parsed.payload)) return { status: 'ok', payload: parsed.payload };
     if (parsed.status === 'retry_next_account') return { status: 'retry_next_account' };
     if (parsed.status === 'signed_out') return { status: 'signed_out' };
@@ -708,7 +782,7 @@ async function syncGeminiAppNativeSidecar(
     try {
       const st = fs.statSync(safariPath);
       if (st.isFile() && st.size <= MAX_COOKIES_BYTES) {
-        cookieHeader = parseCookiesWithNativeCore(safariPath, ['google.com', 'gemini.google.com'])
+        cookieHeader = (await parseCookiesWithNativeCore(safariPath, ['google.com', 'gemini.google.com']))
           ?? parseSafariBinaryCookiesForDomains(fs.readFileSync(safariPath), ['google.com', 'gemini.google.com']);
         if (!cookieHeader) console.error('[fuel-sync] gemini_app: no_safari_google_session');
       }
@@ -756,7 +830,7 @@ async function syncGeminiAppNativeSidecar(
         console.error('[fuel-sync] gemini_app: html_login_page');
         return setBackoff(GEMINI_APP_TRANSIENT_BACKOFF_MS);
       }
-      const parsed = parseGeminiGraphQLWithNativeCore(body) ?? parseGeminiWebGraphQLResponse(body);
+      const parsed = (await parseGeminiGraphQLWithNativeCore(body)) ?? parseGeminiWebGraphQLResponse(body);
       if (parsed.status === 'ok') {
         geminiAppBackoff.delete(cacheDir);
         return writeFuelSidecarAtomically(cacheDir, 'gemini_app.json', parsed.payload);
