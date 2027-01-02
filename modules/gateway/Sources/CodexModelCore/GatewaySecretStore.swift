@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import LocalAuthentication
 import Security
 
 public enum GatewaySecretSlot: Hashable, Sendable {
@@ -145,6 +146,9 @@ public struct KeychainSecretStore: GatewaySecretStore {
         ]
         if !allowUserInteraction {
             query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            query[kSecUseAuthenticationContext as String] = context
         }
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)

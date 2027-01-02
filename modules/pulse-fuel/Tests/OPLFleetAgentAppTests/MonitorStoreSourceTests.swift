@@ -297,7 +297,7 @@ final class MonitorStoreSourceTests: XCTestCase {
   }
 }
 
-private final class MigrationFakeKeychainBackend: AmbientOpsKeychainBackend {
+private final class MigrationFakeKeychainBackend: AmbientOpsKeychainBackend, @unchecked Sendable {
   private(set) var deletedServices: [String] = []
 
   func read(service: String, account: String) -> AmbientOpsKeychainRead {

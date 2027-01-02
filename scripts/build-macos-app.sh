@@ -584,13 +584,16 @@ create_dmg_with_retry() {
     return 1
 }
 
-stage_dmg="$staging/dmg"
-mkdir "$stage_dmg"
-/usr/bin/ditto "$app" "$stage_dmg/OPL Fleet Bridge.app"
-ln -s /Applications "$stage_dmg/Applications"
-create_dmg_with_retry "$stage_dmg" "$staging/OPL-Fleet-Bridge.dmg" "OPL Fleet Bridge"
-/usr/bin/codesign --force "$codesign_timestamp_arg" ${codesign_keychain_args[@]+"${codesign_keychain_args[@]}"} --sign "$identity" "$staging/OPL-Fleet-Bridge.dmg"
-/usr/bin/codesign --verify --strict "$staging/OPL-Fleet-Bridge.dmg"
+build_and_sign_dmg() {
+    stage_dmg="$staging/dmg"
+    /bin/rm -rf "$stage_dmg"
+    mkdir -p "$stage_dmg"
+    /usr/bin/ditto "$app" "$stage_dmg/OPL Fleet Bridge.app"
+    ln -s /Applications "$stage_dmg/Applications"
+    create_dmg_with_retry "$stage_dmg" "$staging/OPL-Fleet-Bridge.dmg" "OPL Fleet Bridge"
+    /usr/bin/codesign --force "$codesign_timestamp_arg" ${codesign_keychain_args[@]+"${codesign_keychain_args[@]}"} --sign "$identity" "$staging/OPL-Fleet-Bridge.dmg"
+    /usr/bin/codesign --verify --strict "$staging/OPL-Fleet-Bridge.dmg"
+}
 
 submit_notary() {
     local submission="$1"
@@ -648,18 +651,14 @@ if [[ ${#notary_args[@]} -gt 0 ]]; then
     bg_pids+=("$notary_embedded_pid")
 
     (
+        /usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge-app-notary.zip"
+        submit_notary "$staging/bridge-app-notary.zip"
+        staple_with_retry "$app"
+        /usr/sbin/spctl -a -vvv --type execute "$app"
+        build_and_sign_dmg
         submit_notary "$staging/OPL-Fleet-Bridge.dmg"
         staple_with_retry "$staging/OPL-Fleet-Bridge.dmg"
         /usr/sbin/spctl -a -vvv --type open --context context:primary-signature "$staging/OPL-Fleet-Bridge.dmg"
-        # Reuse the notarization ticket published for $app's identical CDHash inside OPL-Fleet-Bridge.dmg,
-        # falling back to an explicit zip submission only if CloudKit ticket propagation misses.
-        if ! staple_with_retry "$app"; then
-            echo "Note: CDHash ticket reuse for standalone app did not propagate in time; falling back to zip submission." >&2
-            /usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge-fallback.zip"
-            submit_notary "$staging/bridge-fallback.zip"
-            staple_with_retry "$app"
-        fi
-        /usr/sbin/spctl -a -vvv --type execute "$app"
     ) >"$notary_dmg_log" 2>&1 &
     notary_dmg_pid="$!"
     bg_pids+=("$notary_dmg_pid")
@@ -693,6 +692,7 @@ if [[ ${#notary_args[@]} -gt 0 ]]; then
         exit 1
     fi
 else
+    build_and_sign_dmg
     pack_embedded_archive
 fi
 
