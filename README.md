@@ -76,7 +76,7 @@ bash scripts/build-macos-app.sh
 
 ### Windows
 
-Use Windows with PowerShell 7, the .NET 8 SDK, and Node.js 24+. The build stages the tray app and managed helpers. Gateway needs Python, and Fleet Host needs WSL with Node.js. [Windows build script](windows/build.ps1) · [Gateway setup and tests](windows/gateway/README.md)
+Use Windows with PowerShell 7, the .NET 8 SDK, and Node.js 24+. The build stages the tray app and managed helpers. Gateway catalog sync runs in-process on Node.js, and Fleet Host needs WSL with Node.js. [Windows build script](windows/build.ps1)
 
 ```powershell
 pwsh -File windows/build.ps1

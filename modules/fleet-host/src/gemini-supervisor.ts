@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import type { DesktopBridgeManager } from './desktop-daemon-bridge.ts';
@@ -328,6 +329,7 @@ export class GeminiSupervisorManager {
   private readonly tasksSandboxDir: string;
   private readonly axReqDir: string;
   private readonly axResDir: string;
+  private readonly axSocketPath: string;
   private readonly hooksDir: string;
   private readonly hostExecPath: string;
   private readonly tokenProvider: () => string;
@@ -361,6 +363,7 @@ export class GeminiSupervisorManager {
     this.tasksSandboxDir = path.join(this.stateRoot, 'gemini-tasks');
     this.axReqDir = path.join(this.stateRoot, 'gemini-ax-ipc', 'req');
     this.axResDir = path.join(this.stateRoot, 'gemini-ax-ipc', 'res');
+    this.axSocketPath = path.join(this.stateRoot, 'gemini-ax.sock');
     this.hooksDir = path.join(this.stateRoot, 'gemini-supervisor', 'hooks');
     this.hostExecPath = path.join(this.stateRoot, 'bin', 'opl-host-exec');
     this.tokenProvider = options.tokenProvider;
@@ -574,14 +577,62 @@ export class GeminiSupervisorManager {
     return 'default';
   }
 
-  private sendAxIpc(payload: Record<string, unknown>, timeoutMs = this.axTimeoutMs): Promise<AxIpcResponse> {
-    this.ensureDirs();
+  private sendAxUnixSocket(rawBody: string, timeoutMs: number): Promise<AxIpcResponse | null> {
+    if (!fs.existsSync(this.axSocketPath)) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const sock = net.createConnection({ path: this.axSocketPath });
+      let settled = false;
+      const chunks: Buffer[] = [];
+      const finish = (value: AxIpcResponse | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        sock.destroy();
+        resolve(value);
+      };
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      timer.unref?.();
+      sock.once('error', () => finish(null));
+      sock.once('connect', () => {
+        sock.write(`${rawBody}\n`);
+      });
+      sock.on('data', (rawChunk) => {
+        const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+        chunks.push(chunk);
+        if (chunk.indexOf(0x0a) !== -1) {
+          try {
+            const text = Buffer.concat(chunks).toString('utf8').split('\n', 1)[0];
+            finish(JSON.parse(text) as AxIpcResponse);
+          } catch {
+            finish(null);
+          }
+        }
+      });
+      sock.once('end', () => {
+        try {
+          const text = Buffer.concat(chunks).toString('utf8').trim();
+          finish(text ? (JSON.parse(text) as AxIpcResponse) : null);
+        } catch {
+          finish(null);
+        }
+      });
+    });
+  }
+
+  private async sendAxIpc(payload: Record<string, unknown>, timeoutMs = this.axTimeoutMs): Promise<AxIpcResponse> {
     const reqId = `${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+    const body = JSON.stringify({ id: reqId, token: this.tokenProvider(), ...payload });
+
+    // Fast path: 0600 Unix domain socket (<0.2ms RTT, zero disk churn).
+    const udsResp = await this.sendAxUnixSocket(body, timeoutMs);
+    if (udsResp) return udsResp;
+
+    // Fallback path: atomic file queue for legacy bridges or unit-test harnesses.
+    this.ensureDirs();
     const filename = `${reqId}.json`;
     const tmpPath = path.join(this.axReqDir, `.${filename}.tmp`);
     const reqPath = path.join(this.axReqDir, filename);
     const resPath = path.join(this.axResDir, filename);
-    const body = JSON.stringify({ id: reqId, token: this.tokenProvider(), ...payload });
 
     fs.writeFileSync(tmpPath, body, { mode: 0o600 });
     fs.renameSync(tmpPath, reqPath);
@@ -601,11 +652,13 @@ export class GeminiSupervisorManager {
       const finish = (resp: AxIpcResponse) => {
         if (done) return;
         done = true;
-        clearInterval(timer);
+        clearTimeout(timer);
         cleanup();
         resolve(resp);
       };
-      const timer = setInterval(() => {
+      let backoffMs = 15;
+      let timer: ReturnType<typeof setTimeout>;
+      const poll = () => {
         if (this.closed) {
           finish({ id: reqId, ok: false, error: 'daemon_closing' });
           return;
@@ -621,8 +674,13 @@ export class GeminiSupervisorManager {
         }
         if (Date.now() >= deadline) {
           finish({ id: reqId, ok: false, error: 'ax_dispatcher_timeout' });
+          return;
         }
-      }, 30);
+        backoffMs = Math.min(200, Math.round(backoffMs * 1.5));
+        timer = setTimeout(poll, backoffMs);
+        timer.unref?.();
+      };
+      timer = setTimeout(poll, backoffMs);
       timer.unref?.();
     });
   }

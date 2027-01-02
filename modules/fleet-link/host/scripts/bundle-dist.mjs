@@ -54,24 +54,27 @@ for (const dtsName of ["embedded.d.ts", "control.d.ts"]) {
   if (exists) await copyFile(srcDts, join(bundleDist, dtsName));
 }
 
-// Self-contain vendor/dsh-remote/*.mjs so zod & @deepseek-ai/dsh-client-connection require zero node_modules at runtime.
-for (const vendorFile of ["host.mjs", "loopback.mjs", "rtc.mjs"]) {
-  const sourceText = await readFile(join(hostRoot, "vendor", "dsh-remote", vendorFile), "utf8");
-  const definesRequire = /\bconst\s+require\s*=/.test(sourceText);
-  await build({
-    absWorkingDir: hostRoot,
-    entryPoints: [join(hostRoot, "vendor", "dsh-remote", vendorFile)],
-    outfile: join(bundleVendor, vendorFile),
-    bundle: true,
-    platform: "node",
-    format: "esm",
-    target: "node24",
-    minify: true,
-    legalComments: "none",
-    ...(definesRequire ? {} : { banner: { js: cjsRequireBanner } }),
-    external: ["@roamhq/wrtc", "bufferutil", "utf-8-validate"],
-  });
-}
+// Self-contain vendor/dsh-remote/*.mjs with code splitting so shared deps (e.g. zod) are bundled once with zero node_modules at runtime.
+await build({
+  absWorkingDir: hostRoot,
+  entryPoints: [
+    join(hostRoot, "vendor", "dsh-remote", "host.mjs"),
+    join(hostRoot, "vendor", "dsh-remote", "loopback.mjs"),
+    join(hostRoot, "vendor", "dsh-remote", "rtc.mjs"),
+  ],
+  outdir: bundleVendor,
+  outExtension: { ".js": ".mjs" },
+  bundle: true,
+  splitting: true,
+  treeShaking: true,
+  platform: "node",
+  format: "esm",
+  target: "node24",
+  minify: true,
+  legalComments: "none",
+  chunkNames: "chunk-[hash]",
+  external: ["@roamhq/wrtc", "bufferutil", "utf-8-validate"],
+});
 
 for (const metaFile of ["LICENSE", "provenance.json"]) {
   const srcMeta = join(hostRoot, "vendor", "dsh-remote", metaFile);

@@ -20,7 +20,7 @@ const childEnv = {
   OPL_FLEET_BRIDGE_STATE_DIR: state,
   OPL_BRIDGE_STATE_DIR: process.env.OPL_BRIDGE_STATE_DIR || join(state, "host"),
   OPL_DAEMON_ALLOWED_ROOTS: process.env.OPL_DAEMON_ALLOWED_ROOTS || home,
-  PYTHONPATH: [join(root, "windows", "gateway", "src"), process.env.PYTHONPATH].filter(Boolean).join(delimiter),
+  PYTHONPATH: process.env.PYTHONPATH || "",
 };
 if (process.env.OPL_FLEET_BRIDGE_NODE_IS_ELECTRON === "1") {
   childEnv.ELECTRON_RUN_AS_NODE = "1";
@@ -105,7 +105,7 @@ function resolvePluginSpec(id) {
   }
   if (id === "gateway") {
     if (win) return [node, [join(root, "windows", "gateway-worker.mjs")], "gateway"];
-    return [process.env.OPL_BRIDGE_PYTHON || "python3", [join(root, "scripts", "gateway-worker.py")], "gateway"];
+    return [node, [join(root, "scripts", "gateway-catalog-sync.mjs"), "--watch"], "gateway"];
   }
   if (id === "fleet-host") {
     if (win) {

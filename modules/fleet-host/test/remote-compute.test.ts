@@ -2081,70 +2081,23 @@ test('Gemini Web GraphQL v2 signature, includeUsageLimits, @defer chunks, expire
   );
   assert.deepEqual(mergedAfterExpiry.map((e) => e.provider), ['codex']);
 
-  // 5. sync-gemini-app-quota.py parity (v2 signature, includeUsageLimits, @defer, /u/0 -> /u/1 retry & legacy compat)
-  const pyScript = path.resolve(repo, '..', 'pulse-fuel', 'scripts', 'sync-gemini-app-quota.py');
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opl-py-gemini-sync-'));
-  try {
-    const headerFile = path.join(tmpDir, 'header.txt');
-    const outDir = path.join(tmpDir, 'fuel-plugins');
-    fs.writeFileSync(headerFile, 'SID=sid-test; __Secure-1PSID=psid-test', { mode: 0o600 });
-
-    const pyTest = spawnSync(
-      'python3',
-      [
-        '-c',
-        [
-          'import importlib.util, io, json, os, urllib.parse, urllib.request',
-          `spec = importlib.util.spec_from_file_location("sync_mod", ${JSON.stringify(pyScript)})`,
-          'mod = importlib.util.module_from_spec(spec)',
-          'spec.loader.exec_module(mod)',
-          'assert mod.QUERY_ID == "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg="',
-          'assert mod.VARIABLES.get("includeUsageLimits") is True',
-          '# Legacy format compatibility',
-          'st_leg, pay_leg = mod.parse_gemini_graphql_response(")]}' + "'" + '\\n" + json.dumps([{"data":{"viewer":{"rpcs":{"getUsageInfo":{"pools":[{"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.25,"gxu":{"windowRefreshesAt":"2026-12-10T05:00:00Z"}}]}}}}}]), "2026-12-10T00:00:00Z")',
-          'assert st_leg == "ok" and abs(pay_leg["primary"]["usedPercent"] - 25.0) < 0.01',
-          '# Mock opener verifying /u/0 retry -> /u/1 @defer success',
-          'seen_urls = []',
-          'class FakeResp:',
-          '    def __init__(self, body): self.status = 200; self._b = body.encode("utf-8")',
-          '    def read(self): return self._b',
-          '    def __enter__(self): return self',
-          '    def __exit__(self, *a): return False',
-          'class FakeOpener:',
-          '    def open(self, req, timeout=8):',
-          '        seen_urls.append(req.full_url)',
-          '        parsed_u = urllib.parse.urlparse(req.full_url)',
-          '        qs = urllib.parse.parse_qs(parsed_u.query)',
-          '        assert qs["query_signature"][0] == mod.QUERY_ID',
-          '        assert json.loads(qs["variables"][0])["includeUsageLimits"] is True',
-          '        if "/u/1/" not in parsed_u.path:',
-          `            return FakeResp(${JSON.stringify(v2PermDeniedBody)})`,
-          `        return FakeResp(${JSON.stringify(deferredBody)})`,
-          'urllib.request.build_opener = lambda *a: FakeOpener()',
-          'assert mod.main() == 0',
-          'assert len(seen_urls) == 2 and "/u/1/" in seen_urls[1]',
-        ].join('\n'),
-      ],
-      {
-        env: {
-          ...process.env,
-          OPL_GEMINI_APP_HEADER_FILE: headerFile,
-          OPL_FLEET_FUEL_PLUGIN_DIR: outDir,
-        },
-        encoding: 'utf8',
-      },
-    );
-    assert.equal(pyTest.status, 0, pyTest.stderr || pyTest.stdout);
-    const pySidecar = path.join(outDir, 'gemini_app.json');
-    assert.equal(fs.existsSync(pySidecar), true);
-    assert.equal(fs.statSync(pySidecar).mode & 0o777, 0o600);
-    const pyWritten = JSON.parse(fs.readFileSync(pySidecar, 'utf8'));
-    assert.equal(pyWritten.provider, 'gemini_app');
-    assert.ok(Math.abs(pyWritten.primary.usedPercent - 32) < 0.01);
-    assert.ok(Math.abs(pyWritten.secondary.usedPercent - 63) < 0.01);
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
+  // 5. Native Rust opl-fuel-core parity (replaces removed sync-gemini-app-quota.py)
+  const fuelCoreBin = path.resolve(repo, '..', '..', 'native/fleet-core/target/release/opl-fuel-core');
+  assert.ok(fs.existsSync(fuelCoreBin), `Expected native binary at ${fuelCoreBin}`);
+  const gqlCheck = spawnSync(fuelCoreBin, ['parse-gemini-graphql'], {
+    input: deferredBody,
+    encoding: 'utf8',
+  });
+  assert.equal(gqlCheck.status, 0, gqlCheck.stderr || gqlCheck.stdout);
+  const gqlNullCheck = spawnSync(fuelCoreBin, ['parse-gemini-graphql'], {
+    input: dasherNullLimitsBody,
+    encoding: 'utf8',
+  });
+  assert.equal(gqlNullCheck.status, 0, gqlNullCheck.stderr || gqlNullCheck.stdout);
+  assert.equal(JSON.parse(gqlNullCheck.stdout).status, 'retry_next_account');
+  const verCheck = spawnSync(fuelCoreBin, ['--version'], { encoding: 'utf8' });
+  assert.equal(verCheck.status, 0);
+  assert.match(verCheck.stdout, /opl-fuel-core/);
 });
 
 test('host=auto with allow_wake=true scales out to wake offline secondary CUDA host when online primary holds gpu-exclusive', async (t) => {

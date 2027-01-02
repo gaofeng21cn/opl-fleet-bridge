@@ -16,5 +16,4 @@ Architecture, plugin governance, and cross-platform module guides for `OPL Fleet
 | [../modules/pulse-fuel/docs/architecture.md](../modules/pulse-fuel/docs/architecture.md) | Multi-client session scanner, token event parser, outbound privacy boundary, and AmbientOps direct/push telemetry |
 | [../modules/pulse-fuel/docs/operations.md](../modules/pulse-fuel/docs/operations.md) | Operator configuration, Gateway pairing, credential handling, and installed-runtime acceptance |
 | [../modules/pulse-fuel/docs/development.md](../modules/pulse-fuel/docs/development.md) | Swift/C# build toolchains, WinSparkle appcast packaging, and CI/Release verification boundaries |
-| [../windows/pulse-fuel/README.md](../windows/pulse-fuel/README.md) | Windows Pulse & Fuel agent solution (`OPLFleetAgent.Windows.sln`), tray packaging, and WSL collection |
-| [../windows/gateway/README.md](../windows/gateway/README.md) | Windows Gateway & model protocol adapter runtime, configuration, and portable build |
+| [../windows/pulse-fuel/README.md](../windows/pulse-fuel/README.md) | Windows Pulse & Fuel core/provider solution (`OPLFleetAgent.Windows.sln`), tray shared controls, and WSL collection |
