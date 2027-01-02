@@ -642,6 +642,17 @@ final class OPLGeminiCompanionMenuDelegate: NSObject {
         env["OPL_BRIDGE_STATE_DIR"] = stateDir
         env["OPL_DAEMON_ALLOWED_ROOTS"] = allowedRoots
         env["OPL_COMPANION_RUNTIME_DIR"] = runtimeDir
+        if env["OPL_FUEL_CORE_BIN"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            let fm = FileManager.default
+            var fuelCandidates = [Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/opl-fuel-core").path]
+            if let executable = Bundle.main.executableURL,
+               let helpersDir = FleetBridgeRuntime.enclosingBridgeHelpersDirectory(for: executable) {
+                fuelCandidates.append(helpersDir.appendingPathComponent("opl-fuel-core").path)
+            }
+            if let fuelBin = fuelCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
+                env["OPL_FUEL_CORE_BIN"] = fuelBin
+            }
+        }
         env["PATH"] = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\(env["PATH"] ?? "")"
         proc.environment = env
         let outHandle = FileHandle(forWritingAtPath: outPath)

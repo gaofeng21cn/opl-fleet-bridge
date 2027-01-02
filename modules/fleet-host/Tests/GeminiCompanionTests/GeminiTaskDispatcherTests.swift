@@ -139,4 +139,73 @@ final class GeminiTaskDispatcherTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: reqURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: claim!.inflightURL.path))
     }
+
+    func testAXUnixSocketServerSetsPermissionsHandlesTimeoutAndBrokenPipe() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ax-uds-\(UUID().uuidString.prefix(8))")
+        let sockPath = tmpRoot.appendingPathComponent("nested/bridge.sock").path
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let server = AXUnixSocketServer(socketPath: sockPath, ioTimeoutSeconds: 0.25) { req in
+            if req == Data("slow".utf8) {
+                usleep(300_000)
+            }
+            return Data("{\"ok\":true}".utf8)
+        }
+        XCTAssertTrue(server.start())
+        defer { server.stop() }
+
+        var parentSt = stat()
+        XCTAssertEqual(Darwin.lstat((sockPath as NSString).deletingLastPathComponent, &parentSt), 0)
+        XCTAssertEqual(parentSt.st_mode & 0o777, 0o700)
+
+        var sockSt = stat()
+        XCTAssertEqual(Darwin.lstat(sockPath, &sockSt), 0)
+        XCTAssertEqual(sockSt.st_mode & 0o777, 0o600)
+
+        func connectClient() -> Int32 {
+            let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+            XCTAssertGreaterThanOrEqual(fd, 0)
+            var addr = sockaddr_un()
+            addr.sun_family = sa_family_t(AF_UNIX)
+            let bytes = sockPath.utf8CString
+            bytes.withUnsafeBufferPointer { src in
+                withUnsafeMutablePointer(to: &addr.sun_path) { dstPtr in
+                    let dst = UnsafeMutableRawPointer(dstPtr).assumingMemoryBound(to: CChar.self)
+                    dst.initialize(from: src.baseAddress!, count: src.count)
+                }
+            }
+            let rc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
+            }
+            XCTAssertEqual(rc, 0)
+            return fd
+        }
+
+        // 1. Half-open client sending partial payload without newline times out without stalling server
+        let halfOpen = connectClient()
+        let partial = Data("partial".utf8)
+        partial.withUnsafeBytes { _ = Darwin.write(halfOpen, $0.baseAddress, partial.count) }
+        Thread.sleep(forTimeInterval: 0.45)
+        Darwin.close(halfOpen)
+
+        // 2. Client disconnecting before slow response must not kill the server with SIGPIPE
+        let earlyClose = connectClient()
+        let slowReq = Data("slow\n".utf8)
+        slowReq.withUnsafeBytes { _ = Darwin.write(earlyClose, $0.baseAddress, slowReq.count) }
+        Darwin.close(earlyClose)
+        Thread.sleep(forTimeInterval: 0.4)
+
+        // 3. Subsequent normal request still succeeds
+        let normal = connectClient()
+        defer { Darwin.close(normal) }
+        let req = Data("ping\n".utf8)
+        req.withUnsafeBytes { _ = Darwin.write(normal, $0.baseAddress, req.count) }
+        var buf = [UInt8](repeating: 0, count: 128)
+        let n = Darwin.read(normal, &buf, buf.count)
+        XCTAssertGreaterThan(n, 0)
+        XCTAssertEqual(String(decoding: buf[0..<n], as: UTF8.self), "{\"ok\":true}\n")
+    }
 }

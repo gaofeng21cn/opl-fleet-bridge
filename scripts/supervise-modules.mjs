@@ -29,6 +29,9 @@ const node = process.execPath;
 const pulse = process.env.OPL_BRIDGE_PULSE_BINARY || (win
   ? join(root, "windows", "runtime", "OPLFleetAgentProvider.exe")
   : join(root, ".build", "linux", "opl-pulse-fuel"));
+if (!process.env.OPL_FUEL_CORE_BIN && !win && existsSync(pulse)) {
+  childEnv.OPL_FUEL_CORE_BIN = pulse;
+}
 
 let cachedWslOplLinux = null;
 let cachedWslProbeAt = 0;

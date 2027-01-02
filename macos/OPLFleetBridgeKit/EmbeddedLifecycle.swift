@@ -38,6 +38,7 @@ public enum EmbeddedLifecycle {
     @MainActor
     public static func terminateApplicationOnSignal() -> DispatchSourceSignal {
         startParentWatchdogIfNeeded()
+        signal(SIGPIPE, SIG_IGN)
         signal(SIGTERM, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         source.setEventHandler { NSApp.terminate(nil) }
