@@ -14,6 +14,28 @@ public enum FuelProviderID {
   public static let claude = "claude"
 }
 
+private func firstDictValue(_ dict: [String: Any]?, keys: [String]) -> Any? {
+  guard let dict else { return nil }
+  for key in keys {
+    if let value = dict[key], !(value is NSNull) { return value }
+  }
+  return nil
+}
+
+private func firstDictDouble(_ dict: [String: Any], keys: [String]) -> Double? {
+  for key in keys {
+    if let num = dict[key] as? NSNumber { return num.doubleValue }
+  }
+  return nil
+}
+
+private func firstDictString(_ dict: [String: Any], keys: [String]) -> String? {
+  for key in keys {
+    if let str = dict[key] as? String { return str }
+  }
+  return nil
+}
+
 public struct FuelQuotaPluginSnapshot: Codable, Equatable, Sendable {
   public let pluginID: String
   public let primaryWindow: SubscriptionRateWindow?
@@ -355,17 +377,18 @@ public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
     for group in groups {
       let gName = (group["displayName"] as? String) ?? (group["name"] as? String) ?? ""
       for b in (group["buckets"] as? [[String: Any]]) ?? [] {
-        let rem = (b["remainingFraction"] as? NSNumber)?.doubleValue
-          ?? (b["remaining_fraction"] as? NSNumber)?.doubleValue
-          ?? ((b["remaining"] as? [String: Any])?["remainingFraction"] as? NSNumber)?.doubleValue
-          ?? ((b["remaining"] as? [String: Any])?["remaining_fraction"] as? NSNumber)?.doubleValue
+        let remDict = b["remaining"] as? [String: Any]
+        let rem = firstDictDouble(b, keys: ["remainingFraction", "remaining_fraction"])
+          ?? remDict.flatMap { firstDictDouble($0, keys: ["remainingFraction", "remaining_fraction"]) }
         guard let rem, rem.isFinite else { continue }
-        let bid = ((b["bucketId"] as? String) ?? (b["id"] as? String) ?? "").lowercased()
-        let disp = ((b["displayName"] as? String) ?? (b["name"] as? String) ?? "").lowercased()
+        let bid = (firstDictString(b, keys: ["bucketId", "id"]) ?? "").lowercased()
+        let disp = (firstDictString(b, keys: ["displayName", "name"]) ?? "").lowercased()
         let rawWin = ((b["window"] as? String) ?? "").lowercased()
         let cadence = (rawWin == "5h" || rawWin == "five_hour" || bid.contains("5h") || disp.contains("five hour") || disp.contains("5 hour") || disp.contains("session")) ? "5h"
           : (rawWin == "weekly" || rawWin == "7d" || bid.contains("weekly") || disp.contains("weekly")) ? "weekly" : rawWin
-        buckets.append((gName, bid, cadence, min(100, max(0, (1 - min(1, max(0, rem))) * 100)), parseTimestamp(b["resetTime"] ?? b["reset_time"] ?? b["resetsAt"] ?? b["resets_at"])))
+        let usedPct = min(100, max(0, (1 - min(1, max(0, rem))) * 100))
+        let resetRaw = firstDictValue(b, keys: ["resetTime", "reset_time", "resetsAt", "resets_at"])
+        buckets.append((gName, bid, cadence, usedPct, parseTimestamp(resetRaw)))
       }
     }
     func pick(_ cadence: String, _ pref: String, _ label: String) -> SubscriptionRateWindow? {
@@ -611,7 +634,9 @@ public struct CodexBarQuotaPlugin: FuelQuotaPlugin {
             enabled == nil || enabled!.contains(raw.lowercased()),
             let canon = canonicalProviderID(rawProvider: raw, rawSource: e["source"] as? String) else { continue }
       let c = (e["usage"] as? [String: Any]) ?? e
-      let ts = AntigravityLocalServerQuotaPlugin.parseTimestamp(e["updatedAt"] ?? e["generatedAt"] ?? c["updatedAt"] ?? c["generatedAt"]) ?? outer
+      let tsRaw = firstDictValue(e, keys: ["updatedAt", "generatedAt"])
+        ?? firstDictValue(c, keys: ["updatedAt", "generatedAt"])
+      let ts = AntigravityLocalServerQuotaPlugin.parseTimestamp(tsRaw) ?? outer
       if let ts, now.timeIntervalSince(ts) > ttl { continue }
       if let snap = parseWindowPair(c, pluginID: pluginID, observedAt: ts, now: now) { out[canon] = snap }
     }
@@ -908,7 +933,8 @@ public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
       for c in 0..<count {
         guard let rel = u32LE(ps + 8 + c * 4) else { continue }
         let co = ps + rel; guard co >= ps, co + 56 <= pe else { continue }
-        let ce = ((u32LE(co) ?? 0) >= 56 && co + (u32LE(co) ?? 0) <= pe) ? co + (u32LE(co) ?? 0) : pe
+        let recLen = u32LE(co) ?? 0
+        let ce = (recLen >= 56 && co + recLen <= pe) ? co + recLen : pe
         if let exp = f64LE(co + 40), exp.isFinite, exp > 0, exp + macEpoch < nowUnix { continue }
         let cre = f64LE(co + 48).flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 0
         guard let ru = u32LE(co+16), let rn = u32LE(co+20), let rp = u32LE(co+24), let rv = u32LE(co+28),
@@ -1066,11 +1092,17 @@ public struct SidecarDirectoryQuotaPlugin: FuelQuotaPlugin {
   fileprivate static func parseGeminiAppPoolArray(_ pools: [[String: Any]], pluginID: String, observedAt: Date?, now: Date) -> FuelQuotaPluginSnapshot? {
     var p: SubscriptionRateWindow?, s: SubscriptionRateWindow?
     for pool in pools {
-      let type = ((pool["poolType"] as? String) ?? (pool["pool_type"] as? String) ?? (pool["budgetPoolType"] as? String) ?? (pool["budget_pool_type"] as? String) ?? (pool["type"] as? String) ?? "").uppercased()
-      let rawPct: Double? = (pool["usedPercent"] as? NSNumber)?.doubleValue ?? (pool["used_percent"] as? NSNumber)?.doubleValue ?? ((pool["percentageUsed"] as? NSNumber)?.doubleValue ?? (pool["pct_used"] as? NSNumber)?.doubleValue).map { $0 > 0 && $0 <= 1 ? $0 * 100 : $0 }
-      guard let used = rawPct, used.isFinite else { continue }
+      let type = (firstDictString(pool, keys: ["poolType", "pool_type", "budgetPoolType", "budget_pool_type", "type"]) ?? "").uppercased()
+      let directPct = firstDictDouble(pool, keys: ["usedPercent", "used_percent"])
+      let fracRaw = firstDictDouble(pool, keys: ["percentageUsed", "pct_used"])
+      let fracPct: Double? = fracRaw.map { value in
+        (value > 0 && value <= 1) ? value * 100 : value
+      }
+      guard let used = directPct ?? fracPct, used.isFinite else { continue }
       let gxu = pool["gxu"] as? [String: Any]
-      let resetsAt = AntigravityLocalServerQuotaPlugin.parseTimestamp(gxu?["windowRefreshesAt"] ?? gxu?["window_refreshes_at"] ?? pool["windowRefreshesAt"] ?? pool["window_refreshes_at"] ?? pool["resetsAt"] ?? pool["resets_at"])
+      let resetRaw = firstDictValue(gxu, keys: ["windowRefreshesAt", "window_refreshes_at"])
+        ?? firstDictValue(pool, keys: ["windowRefreshesAt", "window_refreshes_at", "resetsAt", "resets_at"])
+      let resetsAt = AntigravityLocalServerQuotaPlugin.parseTimestamp(resetRaw)
       if p == nil && (type.contains("GXU_FIVE_HOURLY") || type.contains("5H")) { p = makeRateWindow(label: "5h 会话窗口", usedPercent: used, resetsAt: resetsAt, now: now) }
       else if s == nil && (type.contains("GXU_WEEKLY") || type.contains("WEEKLY")) { s = makeRateWindow(label: "7d 周限额", usedPercent: used, resetsAt: resetsAt, now: now) }
     }

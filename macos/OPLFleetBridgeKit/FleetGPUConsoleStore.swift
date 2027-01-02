@@ -644,7 +644,11 @@ public final class FleetGPUConsoleStore: ObservableObject {
             let rawText = String(data: data, encoding: .utf8)?.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ") ?? ""
             let preview = rawText.count > 220 ? String(rawText.prefix(219)) + "…" : rawText
             if code == 200 && (parsed?["ok"] as? Bool) == true { return (true, true, code, ms, preview.isEmpty ? "归还成功" : preview) }
-            let msg = (parsed?["message"] as? String) ?? (parsed?["error"] as? String) ?? (parsed?["error_code"] as? String) ?? (preview.isEmpty ? "HTTP \(code)" : preview)
+            let fallbackMsg = preview.isEmpty ? "HTTP \(code)" : preview
+            let msg = (parsed?["message"] as? String)
+                ?? (parsed?["error"] as? String)
+                ?? (parsed?["error_code"] as? String)
+                ?? fallbackMsg
             return ([400, 404, 409].contains(code), false, code, ms, msg)
         } catch {
             return (false, false, 0, Int(Date().timeIntervalSince(t0) * 1000), error.localizedDescription)
@@ -822,13 +826,51 @@ public final class FleetGPUConsoleStore: ObservableObject {
                 let details = nsMap.keys.sorted().compactMap { nid -> FleetModelNodeCheckDetail? in
                     guard let d = nsMap[nid] else { return nil }
                     let rawSt = ((d["status"] as? String) ?? "aligned").lowercased()
-                    let miss = (d["missing_files"] as? [String]) ?? [], mism = (d["mismatched_files"] as? [String]) ?? [], dep = (d["deprecated_files"] as? [String]) ?? []
-                    let st: FleetNodeModelAlignmentState = (!miss.isEmpty || !mism.isEmpty || rawSt == "drifted" || rawSt == "missing") ? .drifted : (!dep.isEmpty || rawSt == "prunable_legacy") ? .prunableLegacy : rawSt == "sleeping" ? .sleepingPending : (rawSt == "offline" || rawSt == "unreachable") ? .unreachable : .aligned
+                    let miss = (d["missing_files"] as? [String]) ?? []
+                    let mism = (d["mismatched_files"] as? [String]) ?? []
+                    let dep = (d["deprecated_files"] as? [String]) ?? []
+                    let st: FleetNodeModelAlignmentState
+                    if !miss.isEmpty || !mism.isEmpty || rawSt == "drifted" || rawSt == "missing" {
+                        st = .drifted
+                    } else if !dep.isEmpty || rawSt == "prunable_legacy" {
+                        st = .prunableLegacy
+                    } else if rawSt == "sleeping" {
+                        st = .sleepingPending
+                    } else if rawSt == "offline" || rawSt == "unreachable" {
+                        st = .unreachable
+                    } else {
+                        st = .aligned
+                    }
                     return FleetModelNodeCheckDetail(nodeId: nid, nodeDisplayName: nodeDisplayNames[nid] ?? nid, status: st, missingFiles: miss, mismatchedFiles: mism, deprecatedFiles: dep)
                 }
-                let rt = svc == "comfy" ? "ComfyUI \(runtimeBaseline.comfyUIVersion) · \(runtimeBaseline.pytorchVersion)" : svc == "tts" ? "opl-tts-cuda · 180s IdleTTL" : svc == "rp-llm" ? "llama.cpp / systemd · 切离即停" : svc == "immich-ml" ? "Immich ML · \(runtimeBaseline.immichBaselineSummary)" : svc
+                let rt: String
+                switch svc {
+                case "comfy": rt = "ComfyUI \(runtimeBaseline.comfyUIVersion) · \(runtimeBaseline.pytorchVersion)"
+                case "tts": rt = "opl-tts-cuda · 180s IdleTTL"
+                case "rp-llm": rt = "llama.cpp / systemd · 切离即停"
+                case "immich-ml": rt = "Immich ML · \(runtimeBaseline.immichBaselineSummary)"
+                default: rt = svc
+                }
                 let up = upstreamByModel[ref]
-                return FleetModelAlignmentRow(modelRef: ref, lockedVersion: (m["version"] as? String) ?? ref.components(separatedBy: "@").last ?? "locked", serviceId: svc, capabilities: (m["capabilities"] as? [String]) ?? [], targetGroups: (m["target_groups"] as? [String]) ?? [], fileCount: (m["file_count"] as? Int) ?? 1, totalBytes: (m["total_bytes"] as? Int64) ?? Int64((m["total_bytes"] as? Int) ?? 0), runtimeSummary: rt, nodeStates: details, upstreamRepo: m["upstream_repo"] as? String, upstreamAvailableVersion: up?.0, upstreamUpdateAvailable: up?.1 ?? false)
+                let lockedVersion = (m["version"] as? String) ?? ref.components(separatedBy: "@").last ?? "locked"
+                let capabilities = (m["capabilities"] as? [String]) ?? []
+                let targetGroups = (m["target_groups"] as? [String]) ?? []
+                let fileCount = (m["file_count"] as? Int) ?? 1
+                let totalBytes = (m["total_bytes"] as? Int64) ?? Int64((m["total_bytes"] as? Int) ?? 0)
+                return FleetModelAlignmentRow(
+                    modelRef: ref,
+                    lockedVersion: lockedVersion,
+                    serviceId: svc,
+                    capabilities: capabilities,
+                    targetGroups: targetGroups,
+                    fileCount: fileCount,
+                    totalBytes: totalBytes,
+                    runtimeSummary: rt,
+                    nodeStates: details,
+                    upstreamRepo: m["upstream_repo"] as? String,
+                    upstreamAvailableVersion: up?.0,
+                    upstreamUpdateAvailable: up?.1 ?? false
+                )
             }
         }
         guard let dir = discoverFleetRegistryDir(), let data = try? Data(contentsOf: dir.appendingPathComponent("models.lock.json")),
@@ -836,7 +878,27 @@ public final class FleetGPUConsoleStore: ObservableObject {
         return modelsMap.keys.sorted().compactMap { key in
             guard let m = modelsMap[key] else { return nil }
             let files = (m["files"] as? [[String: Any]]) ?? []
-            return FleetModelAlignmentRow(modelRef: key, lockedVersion: (m["version"] as? String) ?? "locked", serviceId: (m["service_id"] as? String) ?? "comfy", capabilities: [], targetGroups: (m["target_groups"] as? [String]) ?? [], fileCount: files.count, totalBytes: files.reduce(0) { $0 + (($1["bytes"] as? Int64) ?? Int64(($1["bytes"] as? Int) ?? 0)) }, runtimeSummary: "ComfyUI \(runtimeBaseline.comfyUIVersion)", nodeStates: [], upstreamRepo: m["upstream_repo"] as? String, upstreamAvailableVersion: nil, upstreamUpdateAvailable: false)
+            let lockedVersion = (m["version"] as? String) ?? "locked"
+            let serviceId = (m["service_id"] as? String) ?? "comfy"
+            let targetGroups = (m["target_groups"] as? [String]) ?? []
+            let totalBytes: Int64 = files.reduce(0) { acc, entry in
+                let size = (entry["bytes"] as? Int64) ?? Int64((entry["bytes"] as? Int) ?? 0)
+                return acc + size
+            }
+            return FleetModelAlignmentRow(
+                modelRef: key,
+                lockedVersion: lockedVersion,
+                serviceId: serviceId,
+                capabilities: [],
+                targetGroups: targetGroups,
+                fileCount: files.count,
+                totalBytes: totalBytes,
+                runtimeSummary: "ComfyUI \(runtimeBaseline.comfyUIVersion)",
+                nodeStates: [],
+                upstreamRepo: m["upstream_repo"] as? String,
+                upstreamAvailableVersion: nil,
+                upstreamUpdateAvailable: false
+            )
         }
     }
 

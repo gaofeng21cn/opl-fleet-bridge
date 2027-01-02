@@ -299,10 +299,15 @@ public struct DualTrackFuelCollector: Sendable {
       label = defaultLabel
     }
 
+    let resetKeys = ["resets_at", "resetsAt", "reset_at", "resetAt"]
+    var resetRaw: Any?
+    for key in resetKeys {
+      if let value = dict[key], !(value is NSNull) { resetRaw = value; break }
+    }
     var resetsDate: Date?
-    if let epoch = ((dict["resets_at"] ?? dict["resetsAt"] ?? dict["reset_at"] ?? dict["resetAt"]) as? NSNumber)?.doubleValue {
+    if let epoch = (resetRaw as? NSNumber)?.doubleValue {
       resetsDate = Date(timeIntervalSince1970: epoch > 10_000_000_000 ? epoch / 1000.0 : epoch)
-    } else if let iso = (dict["resets_at"] ?? dict["resetsAt"] ?? dict["reset_at"] ?? dict["resetAt"]) as? String {
+    } else if let iso = resetRaw as? String {
       let frac = ISO8601DateFormatter()
       frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
       resetsDate = frac.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)

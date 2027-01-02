@@ -125,7 +125,18 @@ public struct OPLGatewayControlClient: Sendable {
 
     public func usage(accessToken: String) async throws -> GatewayUsage {
         let r = try await requestRecord(path: "/usage/dashboard/stats", accessToken: accessToken)
-        return GatewayUsage(todayTokens: r["today_tokens"]?.int64Value ?? r["todayTokens"]?.int64Value, totalTokens: r["total_tokens"]?.int64Value ?? r["totalTokens"]?.int64Value, todayCost: r["today_actual_cost"]?.doubleValue ?? r["todayCost"]?.doubleValue, totalCost: r["total_actual_cost"]?.doubleValue ?? r["totalCost"]?.doubleValue, currency: r["currency"]?.stringValue ?? "USD")
+        let todayTokens = r["today_tokens"]?.int64Value ?? r["todayTokens"]?.int64Value
+        let totalTokens = r["total_tokens"]?.int64Value ?? r["totalTokens"]?.int64Value
+        let todayCost = r["today_actual_cost"]?.doubleValue ?? r["todayCost"]?.doubleValue
+        let totalCost = r["total_actual_cost"]?.doubleValue ?? r["totalCost"]?.doubleValue
+        let currency = r["currency"]?.stringValue ?? "USD"
+        return GatewayUsage(
+            todayTokens: todayTokens,
+            totalTokens: totalTokens,
+            todayCost: todayCost,
+            totalCost: totalCost,
+            currency: currency
+        )
     }
 
     public func availableGroups(accessToken: String) async throws -> [GatewayAvailableGroup] {
