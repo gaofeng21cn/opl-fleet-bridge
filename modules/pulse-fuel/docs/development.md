@@ -69,9 +69,8 @@ x64 emulation; a native Arm64 build is not a qualified target.
 
 [CI](../../../.github/workflows/ci.yml) runs on push and pull request across two jobs:
 `source` on `macos-latest` runs Swift lint/tests, focused shell checks
-(including [sparkle-updater-contract.test.sh](../Tests/sparkle-updater-contract.test.sh)
-and [windows-winsparkle-contract.test.sh](../Tests/windows-winsparkle-contract.test.sh)
-to enforce both desktop in-app updater contracts), and Package adapter tests;
+(including [windows-winsparkle-contract.test.sh](../Tests/windows-winsparkle-contract.test.sh)
+for the Windows in-app updater contract), and Package adapter tests;
 `windows` on `windows-latest` verifies pinned WinSparkle `0.9.4`, runs all
 Windows Core/UI tests (including native `WinSparkle.dll` checks), builds the
 Inno Setup installer, and runs [verify-updater.ps1](../../../windows/pulse-fuel/scripts/verify-updater.ps1)

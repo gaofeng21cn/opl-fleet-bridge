@@ -17,8 +17,6 @@ let package = Package(
         .executable(name: "OPLFleetHostPlugin", targets: ["GeminiCompanion"]),
         .executable(name: "CodexModelManager", targets: ["CodexModelManager"]),
         .executable(name: "CodexModelSync", targets: ["CodexModelSync"]),
-        .executable(name: "opl-fleet-agent-headless", targets: ["OPLFleetAgentHeadless"]),
-        .executable(name: "opl-fleet-agent-snapshot", targets: ["OPLFleetAgentSnapshot"]),
         .executable(name: "OPLFleetAgentProvider", targets: ["OPLFleetAgentProvider"]),
     ],
     dependencies: [
@@ -33,8 +31,6 @@ let package = Package(
         .executableTarget(name: "OPLFleetBridge", dependencies: ui, path: "macos/OPLFleetBridgeApp", linkerSettings: rpath),
         .target(name: "OPLFleetAgentCore", path: "modules/pulse-fuel/Sources/OPLFleetAgentCore", swiftSettings: [.swiftLanguageMode(.v6)]),
         .executableTarget(name: "OPLFleetAgent", dependencies: ui + ["OPLFleetAgentCore"], path: "modules/pulse-fuel/Sources/OPLFleetAgent", linkerSettings: rpath),
-        .executableTarget(name: "OPLFleetAgentHeadless", dependencies: ["OPLFleetAgentCore"], path: "modules/pulse-fuel/Sources/OPLFleetAgentHeadless"),
-        .executableTarget(name: "OPLFleetAgentSnapshot", dependencies: ["OPLFleetAgentCore"], path: "modules/pulse-fuel/Sources/OPLFleetAgentSnapshot"),
         .executableTarget(name: "OPLFleetAgentProvider", dependencies: ["OPLFleetAgentCore"], path: "modules/pulse-fuel/Sources/OPLFleetAgentProvider"),
         .executableTarget(name: "OPLFleetLinkMenuBar", dependencies: ui, path: "modules/fleet-link/Sources/OPLFleetLinkMenuBar", linkerSettings: rpath),
         .executableTarget(name: "GeminiCompanion", dependencies: ui, path: "modules/fleet-host/Sources/GeminiCompanion", linkerSettings: rpath),

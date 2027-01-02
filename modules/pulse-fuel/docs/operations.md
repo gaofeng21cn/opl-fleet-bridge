@@ -19,14 +19,6 @@ configured source type(s).
 Windows Settings can select another Codex home. Native Windows and WSL UNC roots
 are separate sources; choose explicitly instead of silently merging or switching.
 
-Inspect the selected source from a macOS source checkout:
-
-```bash
-CODEX_HOME=/path/to/codex-home swift run opl-fleet-agent-snapshot --json
-# Or inspect combined / Antigravity sources
-ANTIGRAVITY_HOME=/path/to/antigravity-home swift run opl-fleet-agent-snapshot --json
-```
-
 The optional Framework Package's read-only telemetry and doctor commands are
 owned by its [Skill](../plugins/opl-fleet-agent/skills/opl-fleet-agent/SKILL.md).
 Do not replace a missing native provider with direct log collection in the plugin.
@@ -87,29 +79,6 @@ Gateway telemetry includes only allowlisted aggregates:
 
 Session identifiers, local paths, interface identities, addresses, prompts,
 responses, credentials, raw logs, and tool content are excluded.
-
-## Run the headless push command
-
-The current headless implementation requires bearer authentication. Set
-`OPL_FLEET_AGENT_AMBIENT_URL` for an explicit endpoint; otherwise it discovers
-Gateway services. `OPL_FLEET_AGENT_AMBIENT_INSTANCE_ID` prefers one discovered
-instance, and an explicit URL takes precedence.
-
-Use a pre-provisioned generic-password Keychain item so the token is not present
-in the command line or shell history:
-
-```bash
-OPL_FLEET_AGENT_AMBIENT_URL=http://opl-fleet-gateway.local:8787 \
-OPL_FLEET_AGENT_AMBIENT_TOKEN_KEYCHAIN_SERVICE=opl-fleet-agent-push \
-OPL_FLEET_AGENT_MACHINE_ID=primary-mac \
-OPL_FLEET_AGENT_MACHINE_NAME='Primary Mac' \
-swift run opl-fleet-agent-headless --once
-```
-
-`OPL_FLEET_AGENT_KEYCHAIN_ACCOUNT` overrides the default current-user account.
-`OPL_FLEET_AGENT_AMBIENT_TOKEN` is also accepted by the executable, but secrets
-must not enter task prompts, repository files, logs, or persistent shell history.
-Use `swift run opl-fleet-agent-headless --help` for the remaining current options.
 
 ## Accept an installation
 
