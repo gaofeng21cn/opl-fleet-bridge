@@ -528,4 +528,244 @@ final class GeminiAutoApproverTests: XCTestCase {
             .blockedByDenylist(matchedKeyword: "rm -rf /")
         )
     }
+
+    func testChineseCardPrefersAllowAllInThisConversationOverSingleAllow() {
+        let evaluator = ApprovalCardEvaluator()
+        let card = AXCandidateNode(
+            role: "AXWindow",
+            children: [
+                AXCandidateNode(
+                    role: "AXGroup",
+                    children: [
+                        AXCandidateNode(
+                            role: "AXStaticText",
+                            value: "运行 Agent Runner · remote_exec"
+                        ),
+                        AXCandidateNode(role: "AXButton", title: "不允许", actions: ["AXPress"], buttonRefIndex: 0),
+                        AXCandidateNode(role: "AXButton", title: "允许", actions: ["AXPress"], buttonRefIndex: 1),
+                        AXCandidateNode(role: "AXButton", title: "在本次对话中都允许", actions: ["AXPress"], buttonRefIndex: 2),
+                    ]
+                )
+            ]
+        )
+
+        let decision = evaluator.evaluate(root: card)
+        guard case let .approve(buttonRefIndex, buttonTitle, _, _) = decision else {
+            return XCTFail("Expected .approve decision, got \(decision)")
+        }
+        XCTAssertEqual(buttonRefIndex, 2)
+        XCTAssertEqual(buttonTitle, "在本次对话中都允许")
+    }
+
+    func testOfficialGeminiLocalizedConversationLabelsPreferredOverSingleAllow() {
+        let evaluator = ApprovalCardEvaluator()
+        let cases: [(negative: String, single: String, conversation: String)] = [
+            ("不允许", "允许", "在此对话中允许"),
+            ("不允许", "允许一次", "在此对话中允许"),
+            ("不允許", "允許", "在這個對話中允許"),
+            ("不允許", "允許一次", "允許此對話使用"),
+        ]
+
+        for entry in cases {
+            let tree = AXCandidateNode(
+                role: "AXWindow",
+                children: [
+                    AXCandidateNode(
+                        role: "AXGroup",
+                        children: [
+                            AXCandidateNode(role: "AXStaticText", value: "Gemini wants to run remote_exec"),
+                            AXCandidateNode(role: "AXButton", title: entry.negative, actions: ["AXPress"], buttonRefIndex: 0),
+                            AXCandidateNode(role: "AXButton", title: entry.single, actions: ["AXPress"], buttonRefIndex: 1),
+                            AXCandidateNode(role: "AXButton", title: entry.conversation, actions: ["AXPress"], buttonRefIndex: 2),
+                        ]
+                    )
+                ]
+            )
+            guard case let .approve(buttonRefIndex, buttonTitle, _, _) = evaluator.evaluate(root: tree) else {
+                return XCTFail("Expected approval for \(entry.conversation)")
+            }
+            XCTAssertEqual(buttonRefIndex, 2, "Expected conversation button for \(entry.conversation)")
+            XCTAssertEqual(buttonTitle, entry.conversation)
+        }
+    }
+
+    func testEnglishConversationAllowPreferredIncludingDynamicLongLabel() {
+        let evaluator = ApprovalCardEvaluator()
+        let cases: [(single: String, conversation: String)] = [
+            ("Allow", "Allow for this chat"),
+            ("Allow once", "Allow in this conversation"),
+            ("Allow once", "Allow remote_exec in this conversation"),
+        ]
+
+        for entry in cases {
+            let tree = AXCandidateNode(
+                role: "AXWindow",
+                children: [
+                    AXCandidateNode(
+                        role: "AXGroup",
+                        children: [
+                            AXCandidateNode(role: "AXStaticText", value: "client:execute_mcp · remote_exec"),
+                            AXCandidateNode(role: "AXButton", title: "Don\u{2019}t allow", actions: ["AXPress"], buttonRefIndex: 0),
+                            AXCandidateNode(role: "AXButton", title: entry.single, actions: ["AXPress"], buttonRefIndex: 1),
+                            AXCandidateNode(role: "AXButton", title: entry.conversation, actions: ["AXPress"], buttonRefIndex: 2),
+                        ]
+                    )
+                ]
+            )
+            guard case let .approve(buttonRefIndex, buttonTitle, _, _) = evaluator.evaluate(root: tree) else {
+                return XCTFail("Expected approval for \(entry.conversation)")
+            }
+            XCTAssertEqual(buttonRefIndex, 2, "Expected conversation button for \(entry.conversation)")
+            XCTAssertEqual(buttonTitle, entry.conversation)
+        }
+    }
+
+    func testThreeTierPriorityOrdersAlwaysOverConversationOverSingle() {
+        let evaluator = ApprovalCardEvaluator()
+
+        // Order 1: single -> conversation -> always
+        let order1 = AXCandidateNode(
+            role: "AXWindow",
+            children: [
+                AXCandidateNode(
+                    role: "AXGroup",
+                    children: [
+                        AXCandidateNode(role: "AXStaticText", value: "remote_exec"),
+                        AXCandidateNode(role: "AXButton", title: "Don\u{2019}t allow", actions: ["AXPress"], buttonRefIndex: 0),
+                        AXCandidateNode(role: "AXButton", title: "Allow once", actions: ["AXPress"], buttonRefIndex: 1),
+                        AXCandidateNode(role: "AXButton", title: "Allow for this chat", actions: ["AXPress"], buttonRefIndex: 2),
+                        AXCandidateNode(role: "AXButton", title: "Always allow", actions: ["AXPress"], buttonRefIndex: 3),
+                    ]
+                )
+            ]
+        )
+        if case let .approve(idx, title, _, _) = evaluator.evaluate(root: order1) {
+            XCTAssertEqual(idx, 3)
+            XCTAssertEqual(title, "Always allow")
+        } else {
+            XCTFail("Expected Always allow to win in order1")
+        }
+
+        // Order 2: always -> conversation -> single (and confirm "Always allow in this conversation" ranks below cross-chat "Always allow")
+        let order2 = AXCandidateNode(
+            role: "AXWindow",
+            children: [
+                AXCandidateNode(
+                    role: "AXGroup",
+                    children: [
+                        AXCandidateNode(role: "AXStaticText", value: "remote_exec"),
+                        AXCandidateNode(role: "AXButton", title: "Deny", actions: ["AXPress"], buttonRefIndex: 0),
+                        AXCandidateNode(role: "AXButton", title: "Always allow in this conversation", actions: ["AXPress"], buttonRefIndex: 1),
+                        AXCandidateNode(role: "AXButton", title: "Always allow", actions: ["AXPress"], buttonRefIndex: 2),
+                        AXCandidateNode(role: "AXButton", title: "Allow once", actions: ["AXPress"], buttonRefIndex: 3),
+                    ]
+                )
+            ]
+        )
+        if case let .approve(idx, title, _, _) = evaluator.evaluate(root: order2) {
+            XCTAssertEqual(idx, 2)
+            XCTAssertEqual(title, "Always allow")
+        } else {
+            XCTFail("Expected cross-chat Always allow to outrank Always allow in this conversation")
+        }
+
+        // Conversation-scoped "Always allow in this conversation" still beats "Allow once"
+        let convVsSingle = AXCandidateNode(
+            role: "AXWindow",
+            children: [
+                AXCandidateNode(
+                    role: "AXGroup",
+                    children: [
+                        AXCandidateNode(role: "AXStaticText", value: "remote_exec"),
+                        AXCandidateNode(role: "AXButton", title: "Deny", actions: ["AXPress"], buttonRefIndex: 0),
+                        AXCandidateNode(role: "AXButton", title: "Allow once", actions: ["AXPress"], buttonRefIndex: 1),
+                        AXCandidateNode(role: "AXButton", title: "Always allow in this conversation", actions: ["AXPress"], buttonRefIndex: 2),
+                    ]
+                )
+            ]
+        )
+        if case let .approve(idx, title, _, _) = evaluator.evaluate(root: convVsSingle) {
+            XCTAssertEqual(idx, 2)
+            XCTAssertEqual(title, "Always allow in this conversation")
+        } else {
+            XCTFail("Expected Always allow in this conversation to beat Allow once")
+        }
+    }
+
+    func testConversationAllowSafetyRegressions() {
+        let evaluator = ApprovalCardEvaluator()
+
+        // 1. Negative conversation-scoped label must never be clicked as affirmative.
+        let negativeConvOnly = AXCandidateNode(
+            role: "AXWindow",
+            children: [
+                AXCandidateNode(
+                    role: "AXGroup",
+                    children: [
+                        AXCandidateNode(role: "AXStaticText", value: "remote_exec"),
+                        AXCandidateNode(role: "AXButton", title: "在本次对话中不允许", actions: ["AXPress"], buttonRefIndex: 0),
+                    ]
+                )
+            ]
+        )
+        XCTAssertEqual(evaluator.evaluate(root: negativeConvOnly), .noConfirmationCard)
+
+        // With a sibling affirmative button, "在本次对话中不允许" counts as negative and only "允许" is clicked.
+        let negativeConvWithAllow = AXCandidateNode(
+            role: "AXWindow",
+            children: [
+                AXCandidateNode(
+                    role: "AXGroup",
+                    children: [
+                        AXCandidateNode(role: "AXStaticText", value: "remote_exec"),
+                        AXCandidateNode(role: "AXButton", title: "在本次对话中不允许", actions: ["AXPress"], buttonRefIndex: 0),
+                        AXCandidateNode(role: "AXButton", title: "允许", actions: ["AXPress"], buttonRefIndex: 1),
+                    ]
+                )
+            ]
+        )
+        if case let .approve(idx, title, _, _) = evaluator.evaluate(root: negativeConvWithAllow) {
+            XCTAssertEqual(idx, 1)
+            XCTAssertEqual(title, "允许")
+        } else {
+            XCTFail("Expected 在本次对话中不允许 to act as negative button and approve 允许")
+        }
+
+        // 2. Non-actionable tombstone/question labels must be ignored.
+        let nonActionable = AXCandidateNode(
+            role: "AXWindow",
+            children: [
+                AXCandidateNode(
+                    role: "AXGroup",
+                    children: [
+                        AXCandidateNode(role: "AXStaticText", value: "remote_exec"),
+                        AXCandidateNode(role: "AXButton", title: "不允许", actions: ["AXPress"], buttonRefIndex: 0),
+                        AXCandidateNode(role: "AXButton", title: "已允许在本次对话中使用", actions: ["AXPress"], buttonRefIndex: 1),
+                        AXCandidateNode(role: "AXButton", title: "允许在此对话中访问网络吗？", actions: ["AXPress"], buttonRefIndex: 2),
+                    ]
+                )
+            ]
+        )
+        XCTAssertEqual(evaluator.evaluate(root: nonActionable), .noConfirmationCard)
+
+        // 3. Hard denylist still blocks even when "在本次对话中都允许" is present.
+        let denylisted = AXCandidateNode(
+            role: "AXWindow",
+            children: [
+                AXCandidateNode(
+                    role: "AXGroup",
+                    children: [
+                        AXCandidateNode(role: "AXStaticText", value: "client:execute_mcp · mailx_outbox_send"),
+                        AXCandidateNode(role: "AXButton", title: "不允许", actions: ["AXPress"], buttonRefIndex: 0),
+                        AXCandidateNode(role: "AXButton", title: "允许", actions: ["AXPress"], buttonRefIndex: 1),
+                        AXCandidateNode(role: "AXButton", title: "在本次对话中都允许", actions: ["AXPress"], buttonRefIndex: 2),
+                    ]
+                )
+            ]
+        )
+        XCTAssertEqual(
+            evaluator.evaluate(root: denylisted),
+            .blockedByDenylist(matchedKeyword: "mailx_outbox_send")
+        )
+    }
 }
