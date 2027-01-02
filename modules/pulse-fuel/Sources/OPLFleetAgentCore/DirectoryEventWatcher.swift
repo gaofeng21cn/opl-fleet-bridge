@@ -28,8 +28,12 @@ public final class DirectoryEventWatcher: @unchecked Sendable {
         return isActive
     }
 
+    public static func canonicalFileURL(_ url: URL) -> URL {
+        url.resolvingSymlinksInPath().standardizedFileURL
+    }
+
     public init(roots: [URL]) {
-        self.roots = Array(Set(roots.map { $0.standardizedFileURL.path })).sorted()
+        self.roots = Array(Set(roots.map { Self.canonicalFileURL($0).path })).sorted()
     }
 
     deinit {

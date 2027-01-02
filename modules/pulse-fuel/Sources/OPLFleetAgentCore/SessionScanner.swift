@@ -166,12 +166,13 @@ public actor SessionScanner {
 
   private func snapshotDirectoryMtimes(for files: [SessionFile]) -> [String: Date] {
     var map: [String: Date] = [:]
-    var dirs: Set<String> = [sessionsRoot.standardizedFileURL.path]
+    let canonicalRoot = DirectoryEventWatcher.canonicalFileURL(sessionsRoot)
+    var dirs: Set<String> = [canonicalRoot.path]
     for f in files {
       var cur = f.url.deletingLastPathComponent().standardizedFileURL
-      while cur.path.hasPrefix(sessionsRoot.standardizedFileURL.path) {
+      while cur.path.hasPrefix(canonicalRoot.path) {
         dirs.insert(cur.path)
-        if cur.path == sessionsRoot.standardizedFileURL.path { break }
+        if cur.path == canonicalRoot.path { break }
         cur = cur.deletingLastPathComponent()
       }
     }
@@ -220,7 +221,7 @@ public actor SessionScanner {
     let activeStatCutoff = now.addingTimeInterval(-activeStatWindow)
     var candidatePaths: Set<URL> = []
     for rawPath in drain.dirtyPaths where rawPath.hasSuffix(".jsonl") {
-      candidatePaths.insert(URL(fileURLWithPath: rawPath).standardizedFileURL)
+      candidatePaths.insert(DirectoryEventWatcher.canonicalFileURL(URL(fileURLWithPath: rawPath)))
     }
     for (url, sf) in cachedFiles {
       if sf.modifiedAt < cutoff && cursors[url] == nil {
@@ -267,15 +268,14 @@ public actor SessionScanner {
     }
 
     for case let url as URL in enumerator where url.pathExtension == "jsonl" {
-      let values = try url.resourceValues(forKeys: resourceKeys)
-      guard values.isRegularFile == true else { continue }
-      let modifiedAt = values.contentModificationDate ?? .distantPast
-      guard modifiedAt >= cutoff || cursors[url] != nil else { continue }
+      let canonicalURL = DirectoryEventWatcher.canonicalFileURL(url)
+      guard let info = posixStat(canonicalURL.path) else { continue }
+      guard info.modifiedAt >= cutoff || cursors[canonicalURL] != nil else { continue }
       files.append(
         SessionFile(
-          url: url,
-          size: UInt64(max(values.fileSize ?? 0, 0)),
-          modifiedAt: modifiedAt
+          url: canonicalURL,
+          size: info.size,
+          modifiedAt: info.modifiedAt
         )
       )
     }
