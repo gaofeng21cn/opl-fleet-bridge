@@ -282,9 +282,48 @@ final class AmbientOpsKeychainTests: XCTestCase {
       )
     )
   }
+  @MainActor
+  func testTokenAsyncReadsOffMainThreadAndCachesResult() async throws {
+    let backend = FakeKeychainBackend(
+      reads: [
+        AmbientOpsKeychainRead(status: errSecSuccess, data: Data(" async-token \n".utf8)),
+        AmbientOpsKeychainRead(status: errSecInteractionNotAllowed, data: nil),
+      ]
+    )
+    let keychain = AmbientOpsKeychain(backend: backend)
+
+    let first = try await keychain.tokenAsync(account: "tester")
+    let second = try await keychain.tokenAsync(account: "tester")
+
+    XCTAssertEqual(first, "async-token")
+    XCTAssertEqual(second, "async-token")
+    XCTAssertEqual(backend.readCount, 1)
+    XCTAssertEqual(backend.readCalledOnMainThread, [false])
+  }
+
+  @MainActor
+  func testDeviceKeyAsyncReadsOffMainThreadAndCachesResult() async throws {
+    let savedKey = AmbientOpsDeviceKey()
+    let backend = FakeKeychainBackend(
+      reads: [
+        AmbientOpsKeychainRead(status: errSecSuccess, data: savedKey.rawRepresentation),
+        AmbientOpsKeychainRead(status: errSecInteractionNotAllowed, data: nil),
+      ]
+    )
+    let keychain = AmbientOpsKeychain(backend: backend)
+
+    let first = try await keychain.deviceKeyAsync(account: "tester")
+    let second = try await keychain.deviceKeyAsync(account: "tester")
+
+    XCTAssertEqual(first.rawRepresentation, savedKey.rawRepresentation)
+    XCTAssertEqual(second.rawRepresentation, savedKey.rawRepresentation)
+    XCTAssertEqual(backend.readCount, 1)
+    XCTAssertEqual(backend.readCalledOnMainThread, [false])
+  }
 }
 
-private final class FakeKeychainBackend: AmbientOpsKeychainBackend {
+private final class FakeKeychainBackend: AmbientOpsKeychainBackend, @unchecked Sendable {
+  private let lock = NSLock()
   private var reads: [AmbientOpsKeychainRead]
   private var addStatuses: [OSStatus]
   private var deleteStatuses: [OSStatus]
@@ -292,6 +331,7 @@ private final class FakeKeychainBackend: AmbientOpsKeychainBackend {
   private(set) var addCount = 0
   private(set) var deleteCount = 0
   private(set) var deletedServices: [String] = []
+  private(set) var readCalledOnMainThread: [Bool] = []
 
   init(
     reads: [AmbientOpsKeychainRead],
@@ -304,16 +344,23 @@ private final class FakeKeychainBackend: AmbientOpsKeychainBackend {
   }
 
   func read(service: String, account: String) -> AmbientOpsKeychainRead {
+    lock.lock()
+    defer { lock.unlock() }
     readCount += 1
+    readCalledOnMainThread.append(Thread.isMainThread)
     return reads.removeFirst()
   }
 
   func add(service: String, account: String, data: Data) -> OSStatus {
+    lock.lock()
+    defer { lock.unlock() }
     addCount += 1
     return addStatuses.removeFirst()
   }
 
   func delete(service: String, account: String) -> OSStatus {
+    lock.lock()
+    defer { lock.unlock() }
     deleteCount += 1
     deletedServices.append(service)
     return deleteStatuses.isEmpty ? errSecSuccess : deleteStatuses.removeFirst()

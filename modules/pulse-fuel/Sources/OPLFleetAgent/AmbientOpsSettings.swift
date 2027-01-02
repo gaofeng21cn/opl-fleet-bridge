@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import OPLFleetAgentCore
 import Security
 
@@ -154,12 +155,12 @@ enum AmbientOpsPetChoice: String, CaseIterable, Identifiable {
   }
 }
 
-struct AmbientOpsKeychainRead {
+struct AmbientOpsKeychainRead: Sendable {
   let status: OSStatus
   let data: Data?
 }
 
-protocol AmbientOpsKeychainBackend {
+protocol AmbientOpsKeychainBackend: Sendable {
   func read(service: String, account: String) -> AmbientOpsKeychainRead
   func add(service: String, account: String, data: Data) -> OSStatus
   func delete(service: String, account: String) -> OSStatus
@@ -167,11 +168,14 @@ protocol AmbientOpsKeychainBackend {
 
 struct SystemAmbientOpsKeychainBackend: AmbientOpsKeychainBackend {
   func read(service: String, account: String) -> AmbientOpsKeychainRead {
+    let context = LAContext()
+    context.interactionNotAllowed = true
     let query: [CFString: Any] = [
       kSecClass: kSecClassGenericPassword,
       kSecAttrService: service,
       kSecAttrAccount: account,
       kSecUseAuthenticationUI: kSecUseAuthenticationUIFail,
+      kSecUseAuthenticationContext: context,
       kSecReturnData: true,
       kSecMatchLimit: kSecMatchLimitOne,
     ]
@@ -218,7 +222,26 @@ final class AmbientOpsKeychain {
     if let cached = cachedTokens[account] {
       return cached
     }
-    guard let data = try data(service: Self.service, account: account) else { return nil }
+    guard let data = try Self.readData(backend: backend, service: Self.service, account: account)
+    else { return nil }
+    guard
+      let token = String(data: data, encoding: .utf8)?
+        .trimmingCharacters(in: .whitespacesAndNewlines),
+      !token.isEmpty
+    else { throw AmbientOpsKeychainError.invalidToken }
+    cachedTokens[account] = token
+    return token
+  }
+
+  func tokenAsync(account: String = NSUserName()) async throws -> String? {
+    if let cached = cachedTokens[account] {
+      return cached
+    }
+    let backend = self.backend
+    let data = try await Task.detached(priority: .utility) {
+      try Self.readData(backend: backend, service: Self.service, account: account)
+    }.value
+    guard let data else { return nil }
     guard
       let token = String(data: data, encoding: .utf8)?
         .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -232,42 +255,23 @@ final class AmbientOpsKeychain {
     if let cached = cachedDeviceKeys[account] {
       return cached
     }
-    if let saved = try data(service: Self.deviceKeyService, account: account) {
-      do {
-        let existing = try AmbientOpsDeviceKey(rawRepresentation: saved)
-        cachedDeviceKeys[account] = existing
-        return existing
-      } catch {
-        throw AmbientOpsKeychainError.invalidDeviceKey
-      }
-    }
+    let raw = try Self.loadOrCreateDeviceKeyRaw(backend: backend, account: account)
+    let key = try AmbientOpsDeviceKey(rawRepresentation: raw)
+    cachedDeviceKeys[account] = key
+    return key
+  }
 
-    let created = AmbientOpsDeviceKey()
-    let status = backend.add(
-      service: Self.deviceKeyService,
-      account: account,
-      data: created.rawRepresentation
-    )
-    if status == errSecSuccess {
-      cachedDeviceKeys[account] = created
-      return created
+  func deviceKeyAsync(account: String = NSUserName()) async throws -> AmbientOpsDeviceKey {
+    if let cached = cachedDeviceKeys[account] {
+      return cached
     }
-    if status == errSecDuplicateItem {
-      guard let saved = try data(service: Self.deviceKeyService, account: account) else {
-        throw AmbientOpsKeychainError.writeFailed(
-          service: Self.deviceKeyService,
-          status: status
-        )
-      }
-      do {
-        let existing = try AmbientOpsDeviceKey(rawRepresentation: saved)
-        cachedDeviceKeys[account] = existing
-        return existing
-      } catch {
-        throw AmbientOpsKeychainError.invalidDeviceKey
-      }
-    }
-    throw AmbientOpsKeychainError.writeFailed(service: Self.deviceKeyService, status: status)
+    let backend = self.backend
+    let raw = try await Task.detached(priority: .utility) {
+      try Self.loadOrCreateDeviceKeyRaw(backend: backend, account: account)
+    }.value
+    let key = try AmbientOpsDeviceKey(rawRepresentation: raw)
+    cachedDeviceKeys[account] = key
+    return key
   }
 
   func resetDeviceKey(account: String = NSUserName()) throws {
@@ -281,7 +285,50 @@ final class AmbientOpsKeychain {
     }
   }
 
-  private func data(service: String, account: String) throws -> Data? {
+  nonisolated private static func loadOrCreateDeviceKeyRaw(
+    backend: any AmbientOpsKeychainBackend,
+    account: String
+  ) throws -> Data {
+    if let saved = try readData(backend: backend, service: Self.deviceKeyService, account: account) {
+      do {
+        return try AmbientOpsDeviceKey(rawRepresentation: saved).rawRepresentation
+      } catch {
+        throw AmbientOpsKeychainError.invalidDeviceKey
+      }
+    }
+
+    let created = AmbientOpsDeviceKey()
+    let status = backend.add(
+      service: Self.deviceKeyService,
+      account: account,
+      data: created.rawRepresentation
+    )
+    if status == errSecSuccess {
+      return created.rawRepresentation
+    }
+    if status == errSecDuplicateItem {
+      guard
+        let saved = try readData(backend: backend, service: Self.deviceKeyService, account: account)
+      else {
+        throw AmbientOpsKeychainError.writeFailed(
+          service: Self.deviceKeyService,
+          status: status
+        )
+      }
+      do {
+        return try AmbientOpsDeviceKey(rawRepresentation: saved).rawRepresentation
+      } catch {
+        throw AmbientOpsKeychainError.invalidDeviceKey
+      }
+    }
+    throw AmbientOpsKeychainError.writeFailed(service: Self.deviceKeyService, status: status)
+  }
+
+  nonisolated private static func readData(
+    backend: any AmbientOpsKeychainBackend,
+    service: String,
+    account: String
+  ) throws -> Data? {
     let result = backend.read(service: service, account: account)
     switch result.status {
     case errSecSuccess:

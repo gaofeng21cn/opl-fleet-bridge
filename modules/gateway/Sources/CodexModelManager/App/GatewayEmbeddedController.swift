@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import BridgePanels
+import CodexModelCore
 import OPLMacMenuBarKit
 import SwiftUI
 
@@ -19,6 +20,7 @@ public final class GatewayEmbeddedController {
 
     public func start() {
         guard workerTask == nil else { return }
+        KeychainSecretStore.disableUserInteractionForCurrentProcess()
         let store = GatewayCompanionStore(listenForBridgeActions: true)
         gatewayStore = store
         workerTask = Task { @MainActor in

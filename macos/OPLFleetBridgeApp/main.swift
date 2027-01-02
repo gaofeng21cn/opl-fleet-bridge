@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Security
 import ServiceManagement
 import Darwin
 import BridgePanels
@@ -105,8 +106,14 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         return FileManager.default.isExecutableFile(atPath: bundled.path) ? bundled : nil
     }
 
+    @available(macOS, deprecated: 10.10)
+    private static func disableKeychainUserInteraction() {
+        _ = SecKeychainSetUserInteractionAllowed(false)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         signal(SIGPIPE, SIG_IGN)
+        Self.disableKeychainUserInteraction()
         NSApp.setActivationPolicy(.accessory)
         ProcessInfo.processInfo.disableAutomaticTermination("OPL Fleet Bridge")
         signalSource = EmbeddedLifecycle.terminateApplicationOnSignal()

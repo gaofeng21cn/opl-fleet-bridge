@@ -725,7 +725,7 @@ final class MonitorStore: ObservableObject {
         )
         var token: String?
         if !ambientBearerTokenRejected {
-          do { token = try ambientKeychain.token() }
+          do { token = try await ambientKeychain.tokenAsync() }
           catch let err as AmbientOpsKeychainError {
             if pairingOK, case .readFailed(_, let st) = err, st == errSecInteractionNotAllowed || st == errSecAuthFailed {
               ambientBearerTokenRejected = true
@@ -760,12 +760,12 @@ final class MonitorStore: ObservableObject {
             acceptedBearer = token
           } catch let err as AmbientOpsPushError where pairingOK && (err == .server(401) || err == .server(403)) {
             ambientBearerTokenRejected = true
-            let key = try ambientKeychain.deviceKey()
+            let key = try await ambientKeychain.deviceKeyAsync()
             try await pushSignedAmbient(payload, petAsset: petAsset, endpoint: endpoint, name: name, identity: identity, deviceKey: key)
             acceptedKey = key
           }
         } else {
-          let key = try ambientKeychain.deviceKey()
+          let key = try await ambientKeychain.deviceKeyAsync()
           try await pushSignedAmbient(payload, petAsset: petAsset, endpoint: endpoint, name: name, identity: identity, deviceKey: key)
           acceptedKey = key
         }
