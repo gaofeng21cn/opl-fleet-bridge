@@ -219,7 +219,7 @@ public actor AntigravitySessionScanner {
       cachedFiles = Dictionary(uniqueKeysWithValues: full.map { ($0.url, $0) })
       return full
     }
-    let rootPaths = roots.map { $0.standardizedFileURL.path }.sorted()
+    let rootPaths = roots.map { DirectoryEventWatcher.canonicalFileURL($0).path }.sorted()
     if eventWatcher == nil || watchedRootPaths != rootPaths {
       eventWatcher?.stop()
       let watcher = DirectoryEventWatcher(roots: roots)
@@ -254,8 +254,8 @@ public actor AntigravitySessionScanner {
     let cutoff = now.addingTimeInterval(-activeFileHorizon)
     let activeStatCutoff = now.addingTimeInterval(-activeStatWindow)
     var candidateURLs: Set<URL> = []
-    for rawPath in drain.dirtyPaths where rawPath.hasSuffix("/transcript.jsonl") {
-      candidateURLs.insert(URL(fileURLWithPath: rawPath).standardizedFileURL)
+    for rawPath in drain.dirtyPaths where rawPath.hasSuffix("/.system_generated/logs/transcript.jsonl") {
+      candidateURLs.insert(DirectoryEventWatcher.canonicalFileURL(URL(fileURLWithPath: rawPath)))
     }
     for (url, tf) in cachedFiles {
       if tf.modifiedAt < cutoff && cursors[url] == nil {
@@ -296,9 +296,6 @@ public actor AntigravitySessionScanner {
     let cutoff = now.addingTimeInterval(-activeFileHorizon)
     var files: [TranscriptFile] = []
     let conversationKeys: Set<URLResourceKey> = [.isDirectoryKey]
-    let fileKeys: Set<URLResourceKey> = [
-      .isRegularFileKey, .contentModificationDateKey, .fileSizeKey,
-    ]
 
     for root in roots {
       let entries = try fileManager.contentsOfDirectory(
@@ -317,21 +314,17 @@ public actor AntigravitySessionScanner {
           .appendingPathComponent("transcript.jsonl", isDirectory: false)
         guard fileManager.fileExists(atPath: transcriptURL.path) else { continue }
 
-        let values = try transcriptURL.resourceValues(forKeys: fileKeys)
-        guard values.isRegularFile == true else { continue }
+        let canonicalURL = DirectoryEventWatcher.canonicalFileURL(transcriptURL)
+        guard let info = posixStat(canonicalURL.path) else { continue }
+        guard info.modifiedAt >= cutoff || cursors[canonicalURL] != nil else { continue }
 
-        let modifiedAt = values.contentModificationDate ?? .distantPast
-        guard modifiedAt >= cutoff || cursors[transcriptURL] != nil else { continue }
-
-        let attributes = try? fileManager.attributesOfItem(atPath: transcriptURL.path)
-        let fileID = (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value
         files.append(
           TranscriptFile(
-            url: transcriptURL,
+            url: canonicalURL,
             conversationID: conversationURL.lastPathComponent,
-            size: UInt64(max(values.fileSize ?? 0, 0)),
-            modifiedAt: modifiedAt,
-            fileID: fileID
+            size: info.size,
+            modifiedAt: info.modifiedAt,
+            fileID: info.fileID
           )
         )
       }

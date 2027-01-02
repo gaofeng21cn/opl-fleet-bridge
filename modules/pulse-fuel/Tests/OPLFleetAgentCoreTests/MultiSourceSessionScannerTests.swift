@@ -205,6 +205,52 @@ final class MultiSourceSessionScannerTests: XCTestCase {
     )
   }
 
+  func testSymlinkedRootsDoNotDoubleCountActiveSessionsAfterFSEventsDelivery() async throws {
+    let root = try makeTemporaryRoot()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let realRoot = root.appendingPathComponent("real", isDirectory: true)
+    let linkRoot = root.appendingPathComponent("link", isDirectory: true)
+    try FileManager.default.createDirectory(at: realRoot, withIntermediateDirectories: true)
+    try FileManager.default.createSymbolicLink(at: linkRoot, withDestinationURL: realRoot)
+
+    let now = Date()
+    let codexHome = linkRoot.appendingPathComponent("codex", isDirectory: true)
+    let agyBrain = linkRoot.appendingPathComponent("agy/brain", isDirectory: true)
+    try writeCodexSample(in: codexHome, now: now, input: 100, cached: 50, output: 20, reasoning: 10)
+    try writeAntigravitySample(
+      in: agyBrain,
+      conversationID: "conv-sym",
+      now: now,
+      uncachedInput: 80,
+      cacheRead: 200,
+      output: 40
+    )
+
+    let scanner = MultiSourceSessionScanner(
+      configuration: UsageSourceConfiguration(
+        codexEnabled: true,
+        antigravityEnabled: true,
+        codexHome: codexHome,
+        antigravityBrainRoots: [agyBrain]
+      )
+    )
+
+    let initial = await scanner.refresh(now: now)
+    XCTAssertEqual(initial.combined.activeSessions, 2)
+
+    try await Task.sleep(nanoseconds: 150_000_000)
+
+    let both = await scanner.refresh(now: now)
+    XCTAssertEqual(both.combined.activeSessions, 2)
+    XCTAssertEqual(both.breakdown(for: .codex)?.snapshot.activeSessions, 1)
+    XCTAssertEqual(both.breakdown(for: .antigravity)?.snapshot.activeSessions, 1)
+
+    await scanner.setEnabled(false, for: .codex)
+    let agyOnly = await scanner.refresh(now: now)
+    XCTAssertEqual(agyOnly.combined.activeSessions, 1)
+  }
+
   private func makeTemporaryRoot() throws -> URL {
     let url = FileManager.default.temporaryDirectory
       .appendingPathComponent("opl-fleet-multi-tests-\(UUID().uuidString)", isDirectory: true)
