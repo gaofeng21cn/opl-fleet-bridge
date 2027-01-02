@@ -325,6 +325,7 @@ test('provisionGeminiSupervisorPlugin is idempotent and never modifies config.js
     assert.equal(first.installed, true);
     assert.ok(first.files_updated >= 5);
     assert.ok(fs.existsSync(path.join(first.plugin_dir, 'plugin.json')));
+    assert.ok(fs.existsSync(path.join(first.plugin_dir, 'rules', 'AGENTS.md')));
     assert.ok(fs.existsSync(path.join(first.plugin_dir, 'hooks.json')));
     assert.ok(fs.existsSync(path.join(first.plugin_dir, 'hooks', 'gemini-hook.mjs')));
     assert.ok(fs.existsSync(path.join(first.plugin_dir, 'skills', 'gemini-supervisor', 'SKILL.md')));
