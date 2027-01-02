@@ -8,6 +8,7 @@ import { DesktopBridgeManager } from './desktop-daemon-bridge.ts';
 import { buildRunnerTools } from './agent-runner-mcp.ts';
 import { getRegisteredBackendIds } from './backends.ts';
 import { JobManager } from './job-store.ts';
+import { GeminiSupervisorManager } from './gemini-supervisor.ts';
 import { startCockpitMatrixRelay, type RunningCockpitMatrixRelay } from './cockpit-matrix-relay.ts';
 import { startWolRelay, type RunningWolRelay } from './wol-relay.ts';
 import { matrixBus } from './matrix-bus.ts';
@@ -128,6 +129,7 @@ export interface RunningDaemon {
   matrixViewToken: string;
   httpServer: RunningMcpHttpServer | null;
   jobManager: JobManager;
+  geminiSupervisor: GeminiSupervisorManager;
   refreshStateFiles: () => void;
   stop: () => Promise<void>;
 }
@@ -445,6 +447,14 @@ export async function startAgentDaemon({
   );
   const jobManager = new JobManager(stateRoot);
   const desktopBridge = new DesktopBridgeManager();
+  const geminiSupervisor = new GeminiSupervisorManager({
+    stateRoot: paths.stateRoot,
+    persistentDir: paths.persistentStateDir
+      ? path.join(path.dirname(paths.persistentStateDir), 'gemini-supervisor')
+      : path.join(paths.stateRoot, 'gemini-supervisor'),
+    tokenProvider: () => token,
+    desktopBridge,
+  });
   const startedAt = new Date().toISOString();
 
   const isDefaultProductionState = path.resolve(stateRoot) === path.resolve(DEFAULT_BRIDGE_STATE_DIR);
@@ -655,6 +665,190 @@ export async function startAgentDaemon({
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         return { id: req.id ?? null, ok: false, error: message };
+      }
+    }
+    if (req.action === 'gemini_supervisor_inspect') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const result = await geminiSupervisor.inspect({
+          includeControls: args.include_controls === true,
+        });
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (req.action === 'gemini_supervisor_config') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const hasUpdate = typeof args.default_model === 'string' || typeof args.require_task_mode === 'boolean';
+        const result = hasUpdate
+          ? geminiSupervisor.updateConfig({
+              defaultModel: typeof args.default_model === 'string' ? args.default_model : undefined,
+              requireTaskMode: typeof args.require_task_mode === 'boolean' ? args.require_task_mode : undefined,
+            })
+          : geminiSupervisor.getConfig();
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (req.action === 'gemini_supervisor_start') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const result = await geminiSupervisor.startTask({
+          workdir: String(args.workdir || process.cwd()),
+          prompt: String(args.prompt || ''),
+          name: typeof args.name === 'string' ? args.name : undefined,
+          ownerConversationId: typeof args.owner_conversation_id === 'string' ? args.owner_conversation_id : null,
+          windowTitleContains: typeof args.window_title_contains === 'string' ? args.window_title_contains : undefined,
+          windowIndex: typeof args.window_index === 'number' ? args.window_index : undefined,
+          newChat: args.new_chat === true,
+          allowCuaFallback: args.allow_cua_fallback === true,
+          model: typeof args.model === 'string' ? args.model : undefined,
+          requireTaskMode: typeof args.require_task_mode === 'boolean' ? args.require_task_mode : undefined,
+        });
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const diag = (err as { diagnostic?: unknown })?.diagnostic;
+        return {
+          id: req.id ?? null,
+          ok: false,
+          error: diag ? `${msg} :: ${JSON.stringify(diag)}` : msg,
+          ...(diag !== undefined ? { result: { diagnostic: diag } } : {}),
+        };
+      }
+    }
+    if (req.action === 'gemini_supervisor_send') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const result = await geminiSupervisor.sendFollowUp({
+          taskId: String(args.task_id || ''),
+          prompt: String(args.prompt || ''),
+          ownerConversationId: typeof args.owner_conversation_id === 'string' ? args.owner_conversation_id : null,
+          allowCuaFallback: args.allow_cua_fallback === true,
+        });
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (req.action === 'gemini_supervisor_wait') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const result = await geminiSupervisor.waitForTask({
+          taskId: String(args.task_id || ''),
+          afterCursor: typeof args.after_cursor === 'string' ? args.after_cursor : null,
+          events: args.events === 'milestone' ? 'milestone' : 'critical',
+          timeoutSec: typeof args.timeout_sec === 'number' ? args.timeout_sec : 0,
+          stallTimeoutSec: typeof args.stall_timeout_sec === 'number' ? args.stall_timeout_sec : 0,
+        });
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (req.action === 'gemini_supervisor_inbox') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const result = geminiSupervisor.getInbox({
+          conversationId: typeof args.conversation_id === 'string' ? args.conversation_id : null,
+          ack: args.ack !== false,
+        });
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (req.action === 'gemini_supervisor_respond') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const result = geminiSupervisor.respondToQuestion({
+          reqId: String(args.req_id || ''),
+          answer: String(args.answer ?? ''),
+        });
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (req.action === 'gemini_supervisor_interrupt') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const result = await geminiSupervisor.interruptTask(String(args.task_id || ''));
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (req.action === 'gemini_supervisor_status') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const result = geminiSupervisor.getTaskStatus(String(args.task_id || ''));
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (req.action === 'gemini_supervisor_tasks') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const result = geminiSupervisor.listTasks(typeof args.limit === 'number' ? args.limit : 20);
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (req.action === 'gemini_supervisor_result') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const result = geminiSupervisor.getResult({
+          taskId: String(args.task_id || ''),
+          turnSeq: typeof args.turn_seq === 'number' ? args.turn_seq : undefined,
+          offset: typeof args.offset === 'number' ? args.offset : 0,
+          limit: typeof args.limit === 'number' ? args.limit : undefined,
+        });
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (req.action === 'gemini_supervisor_callback') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const rawKind = String(args.kind || 'progress');
+        const kind = (['progress', 'question', 'completed', 'failed'].includes(rawKind) ? rawKind : 'progress') as
+          | 'progress'
+          | 'question'
+          | 'completed'
+          | 'failed';
+        const result = await geminiSupervisor.handleCallback({
+          taskId: String(args.task_id || ''),
+          turnSeq: typeof args.turn_seq === 'number' ? args.turn_seq : undefined,
+          kind,
+          message: typeof args.message === 'string' ? args.message : undefined,
+          summaryFile: typeof args.summary_file === 'string' ? args.summary_file : undefined,
+          waitReply: args.wait_reply === true,
+          timeoutSec: typeof args.timeout_sec === 'number' ? args.timeout_sec : undefined,
+        });
+        return { id: req.id ?? null, ok: true, result };
+      } catch (err) {
+        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    }
+    if (req.action === 'gemini_supervisor_hook_poll') {
+      try {
+        const args = (req.args || {}) as Record<string, unknown>;
+        const eventName = args.hook_event_name === 'Stop' ? 'Stop' : 'PreInvocation';
+        const result = geminiSupervisor.pollHook({
+          conversationId: String(args.conversation_id || ''),
+          hookEventName: eventName,
+          fullyIdle: args.fully_idle === true,
+        });
+        return { id: req.id ?? null, ok: true, result };
+      } catch {
+        return { id: req.id ?? null, ok: true, result: { action: 'none' } };
       }
     }
     if (req.action === 'tool' || req.action === 'remote_tool') {
@@ -873,7 +1067,16 @@ export async function startAgentDaemon({
         atomicWriteText(paths.matrixViewTokenPath, `${matrixViewToken}\n`);
       }
       const hotHostExec = path.join(paths.stateRoot, 'bin', 'opl-host-exec');
-      if (!fs.existsSync(hotHostExec)) {
+      const hotHostExecMjs = path.join(paths.stateRoot, 'bin', 'opl-host-exec.mjs');
+      let hostExecOutdated = !fs.existsSync(hotHostExec);
+      if (!hostExecOutdated) {
+        try {
+          hostExecOutdated = !fs.readFileSync(hotHostExecMjs, 'utf8').includes('--gemini-event');
+        } catch {
+          hostExecOutdated = true;
+        }
+      }
+      if (hostExecOutdated) {
         stagePhysicalHostExecBundle(undefined, path.join(paths.stateRoot, 'bin'));
       }
       atomicWriteJson(paths.metaPath, meta);
@@ -1045,6 +1248,7 @@ export async function startAgentDaemon({
         }),
       ]);
     }
+    geminiSupervisor.shutdown();
     try {
       await desktopBridge.shutdown();
     } catch {
@@ -1105,6 +1309,7 @@ export async function startAgentDaemon({
     matrixViewToken,
     httpServer,
     jobManager,
+    geminiSupervisor,
     refreshStateFiles,
     stop,
   };

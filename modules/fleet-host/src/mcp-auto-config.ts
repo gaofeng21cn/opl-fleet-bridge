@@ -13,6 +13,7 @@ import {
   type McpApprovalPolicy,
   type McpClientServiceDomain,
 } from './mcp-policy.ts';
+import { provisionGeminiSupervisorPlugin } from './gemini-supervisor-provision.ts';
 
 export type McpDomainId = 'runner' | 'remote' | 'desktop' | 'fleet';
 export type ProvisionClientId = 'gemini' | 'claude' | 'codex' | 'cursor';
@@ -39,6 +40,9 @@ export interface GeminiEnhancementReadiness {
   fda_verified: boolean;
   host_exec_paths: string[];
   active_servers: string[];
+  gemini_supervisor_plugin_installed?: boolean;
+  gemini_supervisor_plugin_dir?: string;
+  gemini_ax_dispatcher_ready?: boolean;
 }
 
 export interface ProvisionMcpSummary {
@@ -70,6 +74,7 @@ export interface ProvisionMcpOptions {
   clientServices?: ClientServiceAllowlistMap;
   geminiServicePreset?: GeminiMcpServicePreset;
   geminiDefaultsWriter?: (prefKey: string, enabled: boolean) => boolean;
+  geminiFlagDataWriter?: (prefKey: string, jsonPayload: string) => boolean;
 }
 
 const __filename = fileURLToPath(import.meta.url);
@@ -487,9 +492,85 @@ function inspectGeminiCoreDataStore(storePath: string): CoreDataMcpRow[] {
   return [];
 }
 
+type GeminiStoredBoolFlagState =
+  | 'default_false'
+  | 'default_true'
+  | 'overridden_false'
+  | 'overridden_true';
+
+const GEMINI_DIRECT_LOCAL_MCP_FLAG_SUFFIX = 'enableLocalMcpDirectTools';
+const GEMINI_DIRECT_LOCAL_MCP_OVERRIDE_TRUE_JSON = '{"overriddenValue":{"_0":true}}';
+
+function resolveGeminiAppBundlePath(homeDir: string, opts: ProvisionMcpOptions = {}): string | null {
+  if (opts.geminiAppPath !== undefined) {
+    return opts.geminiAppPath && fs.existsSync(opts.geminiAppPath) ? opts.geminiAppPath : null;
+  }
+  const candidates = ['/Applications/Gemini.app', path.join(homeDir, 'Applications', 'Gemini.app')];
+  for (const cand of candidates) {
+    if (fs.existsSync(cand)) return cand;
+  }
+  return null;
+}
+
+/**
+ * Detects Gemini macOS builds (>= 1.159) where `FirstPartyToolSchemas.bundle/device_tools_agent.json`
+ * removed legacy `list_mcp`/`execute_mcp` operations and therefore requires `enableLocalMcpDirectTools`
+ * (`custom_local_mcp__<id>:<tool>`) to inject local MCP tool declarations into chat sessions.
+ */
+export function doesGeminiAppRequireDirectMcpFlag(
+  homeDir: string,
+  opts: ProvisionMcpOptions = {},
+): boolean {
+  const appBundle = resolveGeminiAppBundlePath(homeDir, opts);
+  if (!appBundle) return false;
+  const schemaFile = path.join(
+    appBundle,
+    'Contents',
+    'Resources',
+    'FirstPartyToolSchemas.bundle',
+    'device_tools_agent.json',
+  );
+  if (!fs.existsSync(schemaFile)) return false;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(schemaFile, 'utf8')) as {
+      operations?: Array<{ name?: string }>;
+    };
+    if (!Array.isArray(parsed.operations)) return false;
+    return !parsed.operations.some((op) => op && op.name === 'execute_mcp');
+  } catch {
+    return false;
+  }
+}
+
+function decodeGeminiStoredBoolFlag(rawVal: unknown): GeminiStoredBoolFlagState | null {
+  if (typeof rawVal !== 'string' || !rawVal.trim()) return null;
+  let jsonText = rawVal.trim();
+  if (!jsonText.startsWith('{')) {
+    try {
+      jsonText = Buffer.from(jsonText, 'base64').toString('utf8').trim();
+    } catch {
+      return null;
+    }
+  }
+  if (!jsonText.startsWith('{')) return null;
+  try {
+    const obj = JSON.parse(jsonText) as Record<string, { _0?: unknown }>;
+    if (obj.overriddenValue && typeof obj.overriddenValue._0 === 'boolean') {
+      return obj.overriddenValue._0 ? 'overridden_true' : 'overridden_false';
+    }
+    if (obj.defaultValue && typeof obj.defaultValue._0 === 'boolean') {
+      return obj.defaultValue._0 ? 'default_true' : 'default_false';
+    }
+  } catch {
+    // ignore malformed flag blob
+  }
+  return null;
+}
+
 export interface GeminiPlistReadResult {
   prefixes: string[];
   enabledMap: Record<string, boolean>;
+  directMcpFlagsMap: Record<string, GeminiStoredBoolFlagState>;
   readState: 'ok' | 'missing' | 'unreadable';
 }
 
@@ -519,6 +600,7 @@ function parseXmlPlistRootDict(xml: string): Record<string, unknown> | null {
   let closedRootDict = false;
   let depth = 0;
   let keyStartIndex: number | null = null;
+  let dataStartIndex: number | null = null;
   let pendingKey: string | null = null;
   let match: RegExpExecArray | null;
 
@@ -559,8 +641,14 @@ function parseXmlPlistRootDict(xml: string): Record<string, unknown> | null {
         if (tag === 'key' && keyStartIndex !== null) {
           pendingKey = decodeXmlEntities(xml.slice(keyStartIndex, match.index));
           keyStartIndex = null;
+        } else if (tag === 'data' && dataStartIndex !== null && pendingKey !== null) {
+          const base64Body = xml.slice(dataStartIndex, match.index).replace(/\s+/g, '');
+          if (!(pendingKey in result)) result[pendingKey] = base64Body;
+          dataStartIndex = null;
+          pendingKey = null;
         } else if (pendingKey !== null) {
           if (!(pendingKey in result)) result[pendingKey] = null;
+          dataStartIndex = null;
           pendingKey = null;
         }
       }
@@ -576,6 +664,8 @@ function parseXmlPlistRootDict(xml: string): Record<string, unknown> | null {
         depth += 1;
       } else if (depth === 1 && tag === 'key') {
         keyStartIndex = match.index + raw.length;
+      } else if (depth === 1 && tag === 'data' && pendingKey !== null) {
+        dataStartIndex = match.index + raw.length;
       }
     }
   }
@@ -591,6 +681,7 @@ export function readGeminiUserPrefixesFromPlist(
   geminiUsersRoot?: string,
 ): GeminiPlistReadResult {
   const enabledMap: Record<string, boolean> = {};
+  const directMcpFlagsMap: Record<string, GeminiStoredBoolFlagState> = {};
   const prefixSet = new Set<string>();
   let readState: GeminiPlistReadResult['readState'] = 'unreadable';
 
@@ -645,6 +736,12 @@ export function readGeminiUserPrefixesFromPlist(
           } else {
             const u = /^(user\d+)_/.exec(k);
             if (u) prefixSet.add(u[1]);
+            if (k.endsWith(`_${GEMINI_DIRECT_LOCAL_MCP_FLAG_SUFFIX}`)) {
+              const decoded = decodeGeminiStoredBoolFlag(v);
+              if (decoded) {
+                directMcpFlagsMap[k] = decoded;
+              }
+            }
           }
         }
       } else {
@@ -667,7 +764,7 @@ export function readGeminiUserPrefixesFromPlist(
   if (prefixSet.size === 0) {
     prefixSet.add('user1');
   }
-  return { prefixes: [...prefixSet].sort(), enabledMap, readState };
+  return { prefixes: [...prefixSet].sort(), enabledMap, directMcpFlagsMap, readState };
 }
 
 function buildStandardMcpEntry(
@@ -913,6 +1010,7 @@ function provisionGeminiApp(
     const allowDefaultsWrite =
       opts.enableGeminiDefaultsWrite ??
       (Boolean(opts.geminiDefaultsWriter) ||
+        Boolean(opts.geminiFlagDataWriter) ||
         (process.platform === 'darwin' && fs.existsSync('/usr/bin/defaults')));
     const writeGeminiPref =
       opts.geminiDefaultsWriter ??
@@ -924,8 +1022,21 @@ function provisionGeminiApp(
         );
         return res.status === 0;
       });
+    const writeGeminiFlagData =
+      opts.geminiFlagDataWriter ??
+      ((prefKey: string, jsonPayload: string): boolean => {
+        const hex = Buffer.from(jsonPayload, 'utf8').toString('hex');
+        const res = spawnSync(
+          '/usr/bin/defaults',
+          ['write', 'com.google.GeminiMacOS', prefKey, '-data', hex],
+          { encoding: 'utf8', timeout: 3000 },
+        );
+        return res.status === 0;
+      });
+    const requiresDirectMcpFlag =
+      dedupedActiveIds.length > 0 && doesGeminiAppRequireDirectMcpFlag(homeDir, opts);
     if (allowDefaultsWrite && (dedupedActiveIds.length > 0 || dedupedDisabledIds.length > 0)) {
-      const { prefixes, enabledMap, readState } = readGeminiUserPrefixesFromPlist(
+      const { prefixes, enabledMap, directMcpFlagsMap, readState } = readGeminiUserPrefixesFromPlist(
         canInspectAppLibrary ? plistPath : '',
         path.join(geminiDir, 'users'),
       );
@@ -935,6 +1046,19 @@ function provisionGeminiApp(
       } else {
         allConnectorsEnabled = dedupedActiveIds.length > 0;
         for (const prefix of prefixes) {
+          if (requiresDirectMcpFlag) {
+            const directKey = `${prefix}_${GEMINI_DIRECT_LOCAL_MCP_FLAG_SUFFIX}`;
+            const curState = directMcpFlagsMap[directKey];
+            if (
+              curState !== 'default_true' &&
+              curState !== 'overridden_true' &&
+              curState !== 'overridden_false'
+            ) {
+              if (writeGeminiFlagData(directKey, GEMINI_DIRECT_LOCAL_MCP_OVERRIDE_TRUE_JSON)) {
+                changedPrefs = true;
+              }
+            }
+          }
           for (const serverId of dedupedActiveIds) {
             const prefKey = `${prefix}_mcpTool_${serverId}_enabled`;
             if (enabledMap[prefKey] !== true) {
@@ -1337,6 +1461,11 @@ export function provisionMcpClients(options: ProvisionMcpOptions = {}): Provisio
       ? provisionZeroPopupSkills(homeDir, { geminiInstalled })
       : [];
 
+  const supervisorPlugin =
+    options.provisionSkills !== false
+      ? provisionGeminiSupervisorPlugin(homeDir, { repoDir, stateRoot, geminiInstalled })
+      : undefined;
+
   if (targets.includes('claude')) {
     const claudePath = path.join(homeDir, '.claude.json');
     const claudeAvailable =
@@ -1439,6 +1568,13 @@ export function provisionMcpClients(options: ProvisionMcpOptions = {}): Provisio
         fda_verified: options.fdaGranted !== false,
         host_exec_paths: hostExecPaths,
         active_servers: geminiReport?.active_servers ?? [],
+        ...(supervisorPlugin
+          ? {
+              gemini_supervisor_plugin_installed: supervisorPlugin.installed,
+              gemini_supervisor_plugin_dir: supervisorPlugin.plugin_dir,
+              gemini_ax_dispatcher_ready: supervisorPlugin.ax_dispatcher_ready,
+            }
+          : {}),
       }
     : {
         installed: false,

@@ -117,7 +117,7 @@ function resolveEffectiveConnectRetryMs(
   } else {
     raw = 3000;
   }
-  const budgetCap = Math.max(0, Math.floor(timeoutMs * 0.5));
+  const budgetCap = timeoutMs > 0 ? Math.max(0, Math.floor(timeoutMs * 0.5)) : 3000;
   return Math.min(raw, budgetCap);
 }
 
@@ -147,7 +147,7 @@ function sendViaUnixSocket(
     const finish = (err: Error | null, value?: DaemonRpcResponse) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       try {
         conn.destroy();
       } catch {
@@ -157,9 +157,12 @@ function sendViaUnixSocket(
       else resolve(value as DaemonRpcResponse);
     };
 
-    const timer = setTimeout(() => {
-      finish(Object.assign(new Error(`Daemon Unix socket request timed out after ${timeoutMs}ms`), { mayHaveRun: payloadWritten }));
-    }, timeoutMs);
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            finish(Object.assign(new Error(`Daemon Unix socket request timed out after ${timeoutMs}ms`), { mayHaveRun: payloadWritten }));
+          }, timeoutMs)
+        : null;
 
     conn.setEncoding('utf8');
     conn.once('error', (err) => {
@@ -216,7 +219,7 @@ function sendViaFileIpc(
     }
 
     let settled = false;
-    const deadline = Date.now() + timeoutMs;
+    const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
 
     const cleanup = () => {
       for (const p of [reqPath, resPath, tmpPath]) {

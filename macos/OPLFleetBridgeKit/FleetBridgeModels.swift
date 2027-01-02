@@ -921,6 +921,8 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
     public var geminiConnectorsEnabled: Bool
     public var geminiSkillInstalled: Bool
     public var geminiSandboxExecReady: Bool
+    public var geminiSupervisorPluginInstalled: Bool
+    public var geminiAxDispatcherReady: Bool
     public var localRunningJobs: Int
     public var remoteRunningJobs: Int
     public var remoteQueuedJobs: Int
@@ -961,6 +963,8 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
         geminiConnectorsEnabled: Bool = false,
         geminiSkillInstalled: Bool = false,
         geminiSandboxExecReady: Bool = false,
+        geminiSupervisorPluginInstalled: Bool = false,
+        geminiAxDispatcherReady: Bool = false,
         localRunningJobs: Int = 0,
         remoteRunningJobs: Int = 0,
         remoteQueuedJobs: Int = 0,
@@ -984,6 +988,8 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
         self.geminiConnectorsEnabled = geminiConnectorsEnabled
         self.geminiSkillInstalled = geminiSkillInstalled
         self.geminiSandboxExecReady = geminiSandboxExecReady
+        self.geminiSupervisorPluginInstalled = geminiSupervisorPluginInstalled
+        self.geminiAxDispatcherReady = geminiAxDispatcherReady
         self.localRunningJobs = localRunningJobs
         self.remoteRunningJobs = remoteRunningJobs
         self.remoteQueuedJobs = max(0, remoteQueuedJobs)
@@ -1000,6 +1006,7 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
         case daemonAlive, daemonVersion, fdaGranted
         case accessibilityGranted, screenRecordingGranted, autoApproveEnabled, autoApprovedCount
         case geminiInstalled, geminiMcpConfigured, geminiConnectorsEnabled, geminiSkillInstalled, geminiSandboxExecReady
+        case geminiSupervisorPluginInstalled, geminiAxDispatcherReady
         case localRunningJobs, remoteRunningJobs, remoteQueuedJobs
         case nodes, nodeSlotStatuses, queuedJobs, recentDispatches
         case flowNeedsActionCount, flowBlockedCount, lastError
@@ -1019,6 +1026,8 @@ public struct FleetHostSlotPayload: Codable, Equatable, Sendable {
         self.geminiConnectorsEnabled = try c.decodeIfPresent(Bool.self, forKey: .geminiConnectorsEnabled) ?? false
         self.geminiSkillInstalled = try c.decodeIfPresent(Bool.self, forKey: .geminiSkillInstalled) ?? false
         self.geminiSandboxExecReady = try c.decodeIfPresent(Bool.self, forKey: .geminiSandboxExecReady) ?? false
+        self.geminiSupervisorPluginInstalled = try c.decodeIfPresent(Bool.self, forKey: .geminiSupervisorPluginInstalled) ?? false
+        self.geminiAxDispatcherReady = try c.decodeIfPresent(Bool.self, forKey: .geminiAxDispatcherReady) ?? false
         self.localRunningJobs = try c.decodeIfPresent(Int.self, forKey: .localRunningJobs) ?? 0
         self.remoteRunningJobs = try c.decodeIfPresent(Int.self, forKey: .remoteRunningJobs) ?? 0
         let decodedQueuedJobs = try c.decodeIfPresent([FleetQueuedJobItem].self, forKey: .queuedJobs) ?? []

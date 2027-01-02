@@ -153,6 +153,7 @@ function printUsage() {
       '  opl-host-exec [--cwd <dir>] [--host <local|auto|host_id>] [--timeout <sec>] [--json] -c "<shell command>"',
       '  opl-host-exec --ping',
       '  opl-host-exec --rpc \'<daemon-rpc-json>\'',
+      '  opl-host-exec --gemini-event <taskId> --kind <progress|question|completed|failed> [--turn <N>] [--message <text>] [--summary-file <path>] [--wait-reply] [--timeout <sec>]',
     ].join('\n') + '\n',
   );
 }
@@ -166,6 +167,12 @@ async function main(argv) {
   let rawRpc;
   let pingOnly = false;
   let jsonOutput = false;
+  let geminiEventTaskId;
+  let geminiEventKind;
+  let geminiEventTurn;
+  let geminiEventMessage;
+  let geminiEventSummaryFile;
+  let geminiEventWaitReply = false;
   let cmdArgv = [];
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -207,6 +214,30 @@ async function main(argv) {
       rawRpc = argv[++i];
       continue;
     }
+    if (arg === '--gemini-event' && i + 1 < argv.length) {
+      geminiEventTaskId = argv[++i];
+      continue;
+    }
+    if (arg === '--kind' && i + 1 < argv.length) {
+      geminiEventKind = argv[++i];
+      continue;
+    }
+    if (arg === '--turn' && i + 1 < argv.length) {
+      geminiEventTurn = Number.parseInt(argv[++i], 10);
+      continue;
+    }
+    if (arg === '--message' && i + 1 < argv.length) {
+      geminiEventMessage = argv[++i];
+      continue;
+    }
+    if (arg === '--summary-file' && i + 1 < argv.length) {
+      geminiEventSummaryFile = argv[++i];
+      continue;
+    }
+    if (arg === '--wait-reply') {
+      geminiEventWaitReply = true;
+      continue;
+    }
     // Convenience: treat first non-flag argument and everything after it as argv command
     if (!arg.startsWith('-')) {
       cmdArgv = argv.slice(i);
@@ -229,6 +260,47 @@ async function main(argv) {
     const resp = await sendFileIpc(payload, { stateRoot, timeoutMs });
     process.stdout.write(`${JSON.stringify(resp, null, 2)}\n`);
     process.exit(resp?.ok ? 0 : 1);
+  }
+
+  if (geminiEventTaskId) {
+    const kind = geminiEventKind || 'progress';
+    const effectiveTimeoutSec = Number.isInteger(timeoutSec) && timeoutSec > 0
+      ? timeoutSec
+      : geminiEventWaitReply
+        ? 3600
+        : 60;
+    const ipcTimeoutMs = Math.max(15_000, effectiveTimeoutSec * 1000 + 15_000);
+    const resp = await sendFileIpc(
+      {
+        action: 'gemini_supervisor_callback',
+        args: {
+          task_id: geminiEventTaskId,
+          ...(Number.isInteger(geminiEventTurn) && geminiEventTurn > 0 ? { turn_seq: geminiEventTurn } : {}),
+          kind,
+          ...(geminiEventMessage !== undefined ? { message: geminiEventMessage } : {}),
+          ...(geminiEventSummaryFile ? { summary_file: geminiEventSummaryFile } : {}),
+          wait_reply: geminiEventWaitReply,
+          timeout_sec: effectiveTimeoutSec,
+        },
+      },
+      { stateRoot, timeoutMs: ipcTimeoutMs },
+    );
+    if (!resp?.ok) {
+      if (jsonOutput) {
+        process.stdout.write(`${JSON.stringify(resp, null, 2)}\n`);
+      } else {
+        process.stderr.write(`[opl-host-exec] ${resp?.error || 'Gemini supervisor callback failed.'}\n`);
+      }
+      process.exit(1);
+    }
+    if (jsonOutput) {
+      process.stdout.write(`${JSON.stringify(resp.result || {}, null, 2)}\n`);
+    } else if (geminiEventWaitReply && typeof resp.result?.answer === 'string') {
+      process.stdout.write(`${resp.result.answer}\n`);
+    } else {
+      process.stdout.write(`${JSON.stringify(resp.result || { ok: true })}\n`);
+    }
+    process.exit(0);
   }
 
   if (shellCommand === undefined && cmdArgv.length === 0) {

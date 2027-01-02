@@ -227,7 +227,7 @@ cp macos/Resources/Info.plist "$contents/Info.plist"
 /usr/bin/plutil -replace CFBundleVersion -string "$build" "$contents/Info.plist"
 cp macos/Resources/AppIcon.icns "$resources/AppIcon.icns"
 install -m 755 scripts/install-from-opl-app.sh "$resources/install-from-opl-app.sh"
-cp -R modules/fleet-host/{src,bin,profiles,package.json} "$resources/companion/"
+cp -R modules/fleet-host/{src,bin,profiles,plugins,package.json} "$resources/companion/"
 cp -R modules/pulse-fuel/plugins "$resources/"
 
 fetch_file() {

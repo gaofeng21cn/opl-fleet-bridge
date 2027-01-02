@@ -31,6 +31,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
     @Published var notificationsEnabled = FleetBridgeNotificationRouter.shared.notificationsEnabled
 
     private let autoApprover = GeminiAutoApprover()
+    private let geminiDispatcher = GeminiTaskDispatcher()
     private let powerManager = FleetBridgePowerManager()
     private var autoApproverRunning = false
     private let popover = NSPopover()
@@ -281,8 +282,10 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         if shouldOwnApprover && !autoApproverRunning {
             autoApproverRunning = true
             autoApprover.start(autoPromptOnFirstLaunch: false)
+            geminiDispatcher.start()
             syncAutoApproverPublishedState()
         } else if !shouldOwnApprover && autoApproverRunning {
+            geminiDispatcher.stop()
             autoApprover.stop()
             autoApproverRunning = false
         }
@@ -590,6 +593,8 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
             let connectors_enabled: Bool
             let skill_installed: Bool
             let sandbox_host_exec_ready: Bool
+            let gemini_supervisor_plugin_installed: Bool?
+            let gemini_ax_dispatcher_ready: Bool?
         }
         let gemini_readiness: GeminiReadiness?
     }
@@ -818,6 +823,8 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
                     hostPayload.geminiConnectorsEnabled = readiness.connectors_enabled
                     hostPayload.geminiSkillInstalled = readiness.skill_installed
                     hostPayload.geminiSandboxExecReady = readiness.sandbox_host_exec_ready
+                    hostPayload.geminiSupervisorPluginInstalled = readiness.gemini_supervisor_plugin_installed ?? false
+                    hostPayload.geminiAxDispatcherReady = (readiness.gemini_ax_dispatcher_ready ?? false) || (geminiDispatcher.isRunning && axTrusted)
                 } else {
                     let fm = FileManager.default
                     let home = NSHomeDirectory()
@@ -826,6 +833,8 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
                     hostPayload.geminiConnectorsEnabled = hostPayload.geminiMcpConfigured
                     hostPayload.geminiSkillInstalled = fm.fileExists(atPath: "\(home)/.gemini/config/skills/zero-popup-exec/SKILL.md")
                     hostPayload.geminiSandboxExecReady = fm.fileExists(atPath: "\(stateDir)/bin/opl-host-exec")
+                    hostPayload.geminiSupervisorPluginInstalled = fm.fileExists(atPath: "\(home)/.gemini/config/plugins/gemini-supervisor/plugin.json")
+                    hostPayload.geminiAxDispatcherReady = geminiDispatcher.isRunning && axTrusted
                 }
             } else {
                 hostPayload.geminiInstalled = false
@@ -833,6 +842,8 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
                 hostPayload.geminiConnectorsEnabled = false
                 hostPayload.geminiSkillInstalled = false
                 hostPayload.geminiSandboxExecReady = false
+                hostPayload.geminiSupervisorPluginInstalled = false
+                hostPayload.geminiAxDispatcherReady = false
             }
             if hostPayload.lastError?.contains("完全磁盘访问") == true {
                 hostPayload.lastError = nil
@@ -1918,6 +1929,7 @@ final class BridgeApp: NSObject, NSApplicationDelegate, NSPopoverDelegate, Obser
         isQuitting = true
         powerManager.stop()
         if autoApproverRunning {
+            geminiDispatcher.stop()
             autoApprover.stop()
             autoApproverRunning = false
         }
