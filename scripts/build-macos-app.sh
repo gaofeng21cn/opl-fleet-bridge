@@ -613,6 +613,22 @@ staple_with_retry() {
     done
     return 1
 }
+spctl_with_retry() {
+    local attempt output target="${!#}"
+    for attempt in 1 2 3 4 5; do
+        if output="$(/usr/sbin/spctl --ignore-cache --no-cache "$@" 2>&1)"; then
+            printf '%s\n' "$output"
+            return 0
+        fi
+        echo "spctl attempt $attempt/5 failed ($*): $output" >&2
+        if [[ "$attempt" -lt 5 ]]; then
+            sleep $((attempt * 3))
+        fi
+    done
+    /usr/bin/codesign --verify --deep --strict --verbose=2 "$target" >&2 || true
+    xcrun stapler validate -v "$target" >&2 || true
+    return 1
+}
 pack_embedded_archive() {
     COPYFILE_DISABLE=1 tar -cf - -C "$embedded_dir" "OPL Fleet Bridge.app" | zstd -q -T0 --ultra -22 -o "$staging/$embedded_archive"
     node --input-type=module - "$staging/$embedded_archive" "$embedded_archive" "$version" "$build" "$embedded_arch" > "$staging/$embedded_manifest" <<'JS'
@@ -644,7 +660,7 @@ if [[ ${#notary_args[@]} -gt 0 ]]; then
         /usr/bin/ditto -c -k --keepParent "$embedded_app" "$staging/embedded.zip"
         submit_notary "$staging/embedded.zip"
         staple_with_retry "$embedded_app"
-        /usr/sbin/spctl -a -vvv --type execute "$embedded_app"
+        spctl_with_retry -a -vvv --type execute "$embedded_app"
         pack_embedded_archive
     ) >"$notary_embedded_log" 2>&1 &
     notary_embedded_pid="$!"
@@ -654,11 +670,11 @@ if [[ ${#notary_args[@]} -gt 0 ]]; then
         /usr/bin/ditto -c -k --keepParent "$app" "$staging/bridge-app-notary.zip"
         submit_notary "$staging/bridge-app-notary.zip"
         staple_with_retry "$app"
-        /usr/sbin/spctl -a -vvv --type execute "$app"
+        spctl_with_retry -a -vvv --type execute "$app"
         build_and_sign_dmg
         submit_notary "$staging/OPL-Fleet-Bridge.dmg"
         staple_with_retry "$staging/OPL-Fleet-Bridge.dmg"
-        /usr/sbin/spctl -a -vvv --type open --context context:primary-signature "$staging/OPL-Fleet-Bridge.dmg"
+        spctl_with_retry -a -vvv --type open --context context:primary-signature "$staging/OPL-Fleet-Bridge.dmg"
     ) >"$notary_dmg_log" 2>&1 &
     notary_dmg_pid="$!"
     bg_pids+=("$notary_dmg_pid")
