@@ -23,13 +23,9 @@
     "daemon:install": "sh bin/install-launchagent.sh install",
     "daemon:status": "sh bin/install-launchagent.sh status",
     "daemon:uninstall": "sh bin/install-launchagent.sh uninstall",
-    "build:menubar": "sh bin/build-menubar.sh",
-    "build:app": "zsh scripts/build-app.sh --configuration release",
-    "build:dmg": "zsh scripts/build-dmg.sh",
     "sync:codex": "node bin/codex-thread-sync.ts",
     "test": "node --test test/*.test.ts",
-    "test:swift": "swift test",
-    "verify:sparkle": "zsh scripts/verify-sparkle-contract.sh"
+    "test:swift": "swift test"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
