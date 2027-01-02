@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 public actor SessionScanner {
   private static let timestampPrefix = Data("{\"timestamp\":\"".utf8)
@@ -29,18 +34,27 @@ public actor SessionScanner {
   private var seenDeduplicationKeys: [String: Date] = [:]
   private var events: [UsageEvent] = []
   private var malformedRelevantLines = 0
+  private var cachedFiles: [URL: SessionFile] = [:]
+  private var knownDirMtimes: [String: Date] = [:]
+  private var eventWatcher: DirectoryEventWatcher?
+  private var lastFullScanAt: Date = .distantPast
+  private let safetyRescanInterval: TimeInterval = 60.0
+  private let activeStatWindow: TimeInterval = 5 * 60
+  private let useFSEvents: Bool
 
   public init(
     codexHome: URL = SessionScanner.defaultCodexHome(),
     calendar: Calendar = .current,
     activeFileHorizon: TimeInterval = 65 * 60,
-    fileManager: FileManager = .default
+    fileManager: FileManager = .default,
+    useFSEvents: Bool = true
   ) {
     self.codexHome = codexHome
     sessionsRoot = codexHome.appendingPathComponent("sessions", isDirectory: true)
     self.calendar = calendar
     self.activeFileHorizon = activeFileHorizon
     self.fileManager = fileManager
+    self.useFSEvents = useFSEvents
   }
 
   public static func defaultCodexHome(
@@ -76,7 +90,7 @@ public actor SessionScanner {
 
     do {
       let retentionStart = now.addingTimeInterval(-65 * 60)
-      let files = try discoverSessionFiles(now: now)
+      let files = try discoverSessionFilesFast(now: now)
       for file in files {
         try readAppendedContent(from: file, retentionStart: retentionStart)
       }
@@ -84,7 +98,7 @@ public actor SessionScanner {
       events.removeAll { $0.timestamp < retentionStart }
       seenDeduplicationKeys = seenDeduplicationKeys.filter { $0.value >= retentionStart }
       let activeStart = now.addingTimeInterval(-2 * 60)
-      let activeSessions = Set(files.filter { $0.modifiedAt >= activeStart }.map(\.url)).count
+      let activeSessions = Set(cachedFiles.values.filter { $0.modifiedAt >= activeStart }.map(\.url)).count
 
       let snapshot = UsageMetricsCalculator.snapshot(
         events: events,
@@ -118,6 +132,122 @@ public actor SessionScanner {
         snapshot: snapshot
       )
     }
+  }
+
+  private func posixStat(_ path: String) -> (size: UInt64, modifiedAt: Date)? {
+    #if os(macOS)
+    var st = Darwin.stat()
+    #else
+    var st = Glibc.stat()
+    #endif
+    guard stat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+    #if os(macOS)
+    let secs = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+    #else
+    let secs = TimeInterval(st.st_mtim.tv_sec) + TimeInterval(st.st_mtim.tv_nsec) / 1_000_000_000.0
+    #endif
+    return (UInt64(max(st.st_size, 0)), Date(timeIntervalSince1970: secs))
+  }
+
+  private func directoryMtime(_ path: String) -> Date? {
+    #if os(macOS)
+    var st = Darwin.stat()
+    #else
+    var st = Glibc.stat()
+    #endif
+    guard stat(path, &st) == 0 else { return nil }
+    #if os(macOS)
+    let secs = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+    #else
+    let secs = TimeInterval(st.st_mtim.tv_sec) + TimeInterval(st.st_mtim.tv_nsec) / 1_000_000_000.0
+    #endif
+    return Date(timeIntervalSince1970: secs)
+  }
+
+  private func snapshotDirectoryMtimes(for files: [SessionFile]) -> [String: Date] {
+    var map: [String: Date] = [:]
+    var dirs: Set<String> = [sessionsRoot.standardizedFileURL.path]
+    for f in files {
+      var cur = f.url.deletingLastPathComponent().standardizedFileURL
+      while cur.path.hasPrefix(sessionsRoot.standardizedFileURL.path) {
+        dirs.insert(cur.path)
+        if cur.path == sessionsRoot.standardizedFileURL.path { break }
+        cur = cur.deletingLastPathComponent()
+      }
+    }
+    for dir in dirs {
+      if let mt = directoryMtime(dir) {
+        map[dir] = mt
+      }
+    }
+    return map
+  }
+
+  private func discoverSessionFilesFast(now: Date) throws -> [SessionFile] {
+    guard useFSEvents else {
+      let full = try discoverSessionFiles(now: now)
+      cachedFiles = Dictionary(uniqueKeysWithValues: full.map { ($0.url, $0) })
+      return full
+    }
+    if eventWatcher == nil {
+      let watcher = DirectoryEventWatcher(roots: [sessionsRoot])
+      watcher.start()
+      eventWatcher = watcher
+    }
+    let drain = eventWatcher!.drain()
+    let needsSafetySweep = now.timeIntervalSince(lastFullScanAt) >= safetyRescanInterval
+    var dirChanged = false
+    // On small trees (<=16 dirs), verify directory mtimes synchronously for 0ms test visibility;
+    // on large trees (>16 dirs), trust FSEventStream + 60s safety sweep for O(1) idle ticks.
+    if !knownDirMtimes.isEmpty && knownDirMtimes.count <= 16 && !drain.needsFullRescan && !needsSafetySweep {
+      for (dir, prevMtime) in knownDirMtimes {
+        if directoryMtime(dir) != prevMtime {
+          dirChanged = true
+          break
+        }
+      }
+    }
+    if knownDirMtimes.isEmpty || !drain.healthy || drain.needsFullRescan || needsSafetySweep || dirChanged {
+      let full = try discoverSessionFiles(now: now)
+      cachedFiles = Dictionary(uniqueKeysWithValues: full.map { ($0.url, $0) })
+      knownDirMtimes = snapshotDirectoryMtimes(for: full)
+      lastFullScanAt = now
+      return full
+    }
+
+    // Hybrid steady-state fast path: stat only FSEvents dirty paths + recently active files (O(active)).
+    let cutoff = now.addingTimeInterval(-activeFileHorizon)
+    let activeStatCutoff = now.addingTimeInterval(-activeStatWindow)
+    var candidatePaths: Set<URL> = []
+    for rawPath in drain.dirtyPaths where rawPath.hasSuffix(".jsonl") {
+      candidatePaths.insert(URL(fileURLWithPath: rawPath).standardizedFileURL)
+    }
+    for (url, sf) in cachedFiles {
+      if sf.modifiedAt < cutoff && cursors[url] == nil {
+        cachedFiles.removeValue(forKey: url)
+        continue
+      }
+      if sf.modifiedAt >= activeStatCutoff {
+        candidatePaths.insert(url)
+      }
+    }
+    if candidatePaths.isEmpty {
+      return []
+    }
+    var changed: [SessionFile] = []
+    for url in candidatePaths {
+      guard let info = posixStat(url.path) else {
+        cachedFiles.removeValue(forKey: url)
+        continue
+      }
+      if let prev = cachedFiles[url], prev.size == info.size, prev.modifiedAt == info.modifiedAt {
+        continue
+      }
+      let sf = SessionFile(url: url, size: info.size, modifiedAt: info.modifiedAt)
+      cachedFiles[url] = sf
+      changed.append(sf)
+    }
+    return changed.sorted { $0.url.path < $1.url.path }
   }
 
   private func discoverSessionFiles(now: Date) throws -> [SessionFile] {

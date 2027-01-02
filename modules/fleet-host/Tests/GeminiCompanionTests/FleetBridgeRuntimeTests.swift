@@ -173,10 +173,6 @@ final class FleetBridgeRuntimeTests: XCTestCase {
             .deletingLastPathComponent()
         let relativePaths = [
             "macos/Resources/Info.plist",
-            "macos/Resources/GatewayInfo.plist",
-            "macos/Resources/HostHelperInfo.plist",
-            "macos/Resources/FleetLinkHelperInfo.plist",
-            "macos/Resources/PulseFuelHelperInfo.plist",
             "modules/fleet-host/Resources/Info.plist",
             "modules/pulse-fuel/Resources/Info.plist",
             "modules/fleet-link/Resources/OPLFleetLinkMenuBar/Info.plist",

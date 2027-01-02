@@ -213,6 +213,12 @@ final class GatewayCompanionStore: ObservableObject {
         store.publishFleetGatewaySlot()
     }
 
+    func runBridgeHeartbeatTick() async {
+        drainBridgeActionsIfNeeded()
+        reloadLocalSnapshots(includePlanDiffs: false)
+        publishFleetGatewaySlot()
+    }
+
     static func runEmbeddedBridgeWorker() async {
         KeychainSecretStore.disableUserInteractionForCurrentProcess()
         let store = GatewayCompanionStore(

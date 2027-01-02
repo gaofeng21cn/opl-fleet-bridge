@@ -22,9 +22,7 @@ public struct FuelQuotaPluginSnapshot: Codable, Equatable, Sendable {
   public let accountHint: String?
   public let isStale: Bool
 
-  public var hasWindows: Bool {
-    primaryWindow != nil || secondaryWindow != nil
-  }
+  public var hasWindows: Bool { primaryWindow != nil || secondaryWindow != nil }
 
   public init(
     pluginID: String,
@@ -43,12 +41,7 @@ public struct FuelQuotaPluginSnapshot: Codable, Equatable, Sendable {
   }
 
   private enum CodingKeys: String, CodingKey {
-    case pluginID
-    case primaryWindow
-    case secondaryWindow
-    case observedAt
-    case accountHint
-    case isStale
+    case pluginID, primaryWindow, secondaryWindow, observedAt, accountHint, isStale
   }
 
   public init(from decoder: Decoder) throws {
@@ -68,56 +61,27 @@ public struct FuelQuotaPluginSnapshot: Codable, Equatable, Sendable {
     try c.encodeIfPresent(secondaryWindow, forKey: .secondaryWindow)
     try c.encodeIfPresent(observedAt, forKey: .observedAt)
     try c.encodeIfPresent(accountHint, forKey: .accountHint)
-    if isStale {
-      try c.encode(isStale, forKey: .isStale)
-    }
+    if isStale { try c.encode(isStale, forKey: .isStale) }
   }
 
-  /// Returns `true` when at least one rate window carries a concrete `resetsAt` timestamp
-  /// and every concrete `resetsAt` across present windows is already at or before `now`.
   public func hasAllWindowsExpired(at now: Date) -> Bool {
-    let windows = [primaryWindow, secondaryWindow].compactMap { $0 }
-    guard !windows.isEmpty else { return false }
-    let resetDates = windows.compactMap(\.resetsAt)
-    guard !resetDates.isEmpty else { return false }
-    return resetDates.allSatisfy { $0 <= now }
+    let resetDates = [primaryWindow, secondaryWindow].compactMap { $0?.resetsAt }
+    return !resetDates.isEmpty && resetDates.allSatisfy { $0 <= now }
   }
 
   public func withStaleState(isStale: Bool, now: Date) -> FuelQuotaPluginSnapshot {
-    func refreshWindow(_ win: SubscriptionRateWindow?) -> SubscriptionRateWindow? {
-      guard let win else { return nil }
-      guard let resetsAt = win.resetsAt else { return win }
-      if resetsAt <= now {
-        return SubscriptionRateWindow(
-          label: win.label,
-          usedPercent: 0,
-          resetsAt: resetsAt,
-          resetHint: "已重置"
-        )
-      }
-      return SubscriptionRateWindow(
-        label: win.label,
-        usedPercent: win.usedPercent,
-        resetsAt: resetsAt,
-        resetHint: DualTrackFuelCollector.formatCountdown(to: resetsAt, from: now)
-      )
+    func refresh(_ win: SubscriptionRateWindow?) -> SubscriptionRateWindow? {
+      guard let win, let resetsAt = win.resetsAt else { return win }
+      return resetsAt <= now
+        ? SubscriptionRateWindow(label: win.label, usedPercent: 0, resetsAt: resetsAt, resetHint: "已重置")
+        : SubscriptionRateWindow(label: win.label, usedPercent: win.usedPercent, resetsAt: resetsAt, resetHint: DualTrackFuelCollector.formatCountdown(to: resetsAt, from: now))
     }
-    return FuelQuotaPluginSnapshot(
-      pluginID: pluginID,
-      primaryWindow: refreshWindow(primaryWindow),
-      secondaryWindow: refreshWindow(secondaryWindow),
-      observedAt: observedAt,
-      accountHint: accountHint,
-      isStale: isStale
-    )
+    return FuelQuotaPluginSnapshot(pluginID: pluginID, primaryWindow: refresh(primaryWindow), secondaryWindow: refresh(secondaryWindow), observedAt: observedAt, accountHint: accountHint, isStale: isStale)
   }
 }
 
 private let maxStaleSnapshotAgeSeconds: TimeInterval = 7 * 24 * 3600
 
-/// Pluggable, strictly fail-open quota source contract (modeled after OPL App / Cloud plugins).
-/// Implementations MUST swallow all I/O, process, timeout, or schema errors and return `nil`
-/// whenever the backing tool (such as CodexBar or a local language server) is not running or unavailable.
 public protocol FuelQuotaPlugin: Sendable {
   var pluginID: String { get }
   var supportedProviderIDs: Set<String> { get }
@@ -127,14 +91,157 @@ public protocol FuelQuotaPlugin: Sendable {
 }
 
 public extension FuelQuotaPlugin {
-  func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
-    nil
-  }
-
+  func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? { nil }
   func invalidateCache() {}
 }
 
-// MARK: - 1. Native Codex Session JSONL Plugin (Zero External Dependencies)
+// MARK: - Shared Primitive Helpers (replaces 4 duplicate caches, 2 result boxes & duplicated process/IO code)
+
+private final class LockedBox<T>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: T?
+  func store(_ next: T) { lock.lock(); value = next; lock.unlock() }
+  func load() -> T? { lock.lock(); defer { lock.unlock() }; return value }
+}
+
+private final class QuotaMemoCache<Value>: @unchecked Sendable {
+  private struct Entry { let value: Value; let signedOut: Bool; let expiresAt: Date }
+  private let lock = NSLock()
+  private var entries: [String: Entry] = [:]
+  private var lastGood: [String: (snapshot: FuelQuotaPluginSnapshot, observedAt: Date)] = [:]
+
+  func lookup(key: String, now: Date) -> (value: Value, signedOut: Bool)? {
+    lock.lock(); defer { lock.unlock() }
+    guard let entry = entries[key], now < entry.expiresAt else { return nil }
+    return (entry.value, entry.signedOut)
+  }
+
+  func store(key: String, value: Value, ttl: TimeInterval, now: Date, signedOut: Bool = false, homeKey: String? = nil, goodSnapshot: FuelQuotaPluginSnapshot? = nil) {
+    lock.lock()
+    entries[key] = Entry(value: value, signedOut: signedOut, expiresAt: now.addingTimeInterval(ttl))
+    if let homeKey {
+      if signedOut { lastGood.removeValue(forKey: homeKey) }
+      else if let goodSnapshot, goodSnapshot.hasWindows { lastGood[homeKey] = (goodSnapshot, now) }
+    }
+    lock.unlock()
+  }
+
+  func lookupLastGood(homeKey: String, now: Date, maxAge: TimeInterval = maxStaleSnapshotAgeSeconds) -> FuelQuotaPluginSnapshot? {
+    lock.lock(); defer { lock.unlock() }
+    guard let entry = lastGood[homeKey], now.timeIntervalSince(entry.observedAt) <= maxAge, !entry.snapshot.hasAllWindowsExpired(at: now) else { return nil }
+    return entry.snapshot.withStaleState(isStale: true, now: now)
+  }
+
+  func invalidate(key: String? = nil, homePrefix: String? = nil) {
+    lock.lock()
+    if let key { entries.removeValue(forKey: key) }
+    if let homePrefix {
+      let prefix = homePrefix + "#"
+      entries = entries.filter { !$0.key.hasPrefix(prefix) && $0.key != homePrefix }
+    }
+    lock.unlock()
+  }
+}
+
+private final class LoopbackTLSDelegate: NSObject, URLSessionDelegate, Sendable {
+  func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+    let host = challenge.protectionSpace.host
+    if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+       host == "127.0.0.1" || host == "localhost", let trust = challenge.protectionSpace.serverTrust {
+      return completionHandler(.useCredential, URLCredential(trust: trust))
+    }
+    completionHandler(.performDefaultHandling, nil)
+  }
+}
+
+private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+  func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+    completionHandler(nil)
+  }
+}
+
+private func writeAtomicFile0600(_ data: Data, to targetURL: URL) {
+  let fm = FileManager.default
+  let dir = targetURL.deletingLastPathComponent()
+  try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+  try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+  let tmp = dir.appendingPathComponent(".\(targetURL.lastPathComponent).\(UUID().uuidString).tmp")
+  guard (try? data.write(to: tmp, options: [.atomic])) != nil else { return }
+  try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+  if fm.fileExists(atPath: targetURL.path) { _ = try? fm.replaceItemAt(targetURL, withItemAt: tmp) }
+  else { try? fm.moveItem(at: tmp, to: targetURL) }
+}
+
+#if os(macOS)
+private func runBoundedProcess(executable: String, arguments: [String], homeDirectory: URL? = nil, timeout: TimeInterval, requireZeroExit: Bool = false, maxBytes: Int = 1_048_576) -> Data? {
+  guard FileManager.default.isExecutableFile(atPath: executable) else { return nil }
+  let proc = Process()
+  proc.executableURL = URL(fileURLWithPath: executable)
+  proc.arguments = arguments
+  if let homeDirectory {
+    var env = ProcessInfo.processInfo.environment
+    env["HOME"] = homeDirectory.path
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    let existing = env["PATH"] ?? "/usr/bin:/bin"
+    if !existing.contains("/opt/homebrew/bin") { env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(existing)" }
+    proc.environment = env
+  }
+  let outPipe = Pipe()
+  proc.standardOutput = outPipe
+  proc.standardError = FileHandle.nullDevice
+  let box = LockedBox<Data>()
+  let readGroup = DispatchGroup()
+  readGroup.enter()
+  DispatchQueue.global(qos: .utility).async {
+    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+    if !data.isEmpty, data.count <= maxBytes { box.store(data) }
+    readGroup.leave()
+  }
+  let sema = DispatchSemaphore(value: 0)
+  proc.terminationHandler = { _ in sema.signal() }
+  do { try proc.run() } catch { try? outPipe.fileHandleForReading.close(); return nil }
+  if sema.wait(timeout: .now() + timeout) == .timedOut {
+    proc.terminate()
+    _ = readGroup.wait(timeout: .now() + 0.5)
+    return nil
+  }
+  _ = readGroup.wait(timeout: .now() + 1.0)
+  return (!requireZeroExit || proc.terminationStatus == 0) ? box.load() : nil
+}
+
+private func syncHTTPFetch(request: URLRequest, timeout: TimeInterval, delegate: URLSessionDelegate? = nil, maxBytes: Int = 1_048_576) -> (statusCode: Int, location: String?, body: Data)? {
+  let config = URLSessionConfiguration.ephemeral
+  config.timeoutIntervalForRequest = timeout
+  config.timeoutIntervalForResource = timeout + 1.0
+  config.waitsForConnectivity = false
+  let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+  defer { session.finishTasksAndInvalidate() }
+  let box = LockedBox<(Int, String?, Data)>()
+  let sema = DispatchSemaphore(value: 0)
+  let task = session.dataTask(with: request) { data, response, error in
+    if error == nil, let http = response as? HTTPURLResponse {
+      let payload = data ?? Data()
+      if payload.count <= maxBytes { box.store((http.statusCode, http.value(forHTTPHeaderField: "Location"), payload)) }
+    }
+    sema.signal()
+  }
+  task.resume()
+  if sema.wait(timeout: .now() + timeout + 1.0) == .timedOut { task.cancel(); return nil }
+  return box.load()
+}
+#endif
+
+private func makeRateWindow(label: String, usedPercent: Double, resetsAt: Date?, now: Date) -> SubscriptionRateWindow {
+  if let resetsAt, resetsAt.timeIntervalSince1970 <= 86_400 {
+    return SubscriptionRateWindow(label: label, usedPercent: usedPercent, resetsAt: nil, resetHint: usedPercent <= 0.001 ? "未消耗 · 按需起算" : nil)
+  }
+  if let resetsAt, resetsAt <= now {
+    return SubscriptionRateWindow(label: label, usedPercent: 0, resetsAt: resetsAt, resetHint: "已重置")
+  }
+  return SubscriptionRateWindow(label: label, usedPercent: usedPercent, resetsAt: resetsAt, resetHint: resetsAt.map { DualTrackFuelCollector.formatCountdown(to: $0, from: now) })
+}
+
+// MARK: - 1. Native Codex Session JSONL Plugin
 
 public struct CodexSessionQuotaPlugin: FuelQuotaPlugin {
   public let pluginID = "codex-session-jsonl"
@@ -148,102 +255,40 @@ public struct CodexSessionQuotaPlugin: FuelQuotaPlugin {
   }
 
   public func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
-    guard providerID == FuelProviderID.codex else { return nil }
-    let sessionsRoot = codexHome.appendingPathComponent("sessions", isDirectory: true)
-    guard
-      let enumerator = FileManager.default.enumerator(
-        at: sessionsRoot,
-        includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
-        options: [.skipsHiddenFiles]
-      )
-    else {
-      return nil
+    guard providerID == FuelProviderID.codex,
+          let enumerator = FileManager.default.enumerator(at: codexHome.appendingPathComponent("sessions", isDirectory: true), includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey], options: [.skipsHiddenFiles]) else { return nil }
+    var recent: [(url: URL, mtime: Date)] = []
+    for case let url as URL in enumerator where url.pathExtension == "jsonl" {
+      guard let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
+            vals.isRegularFile == true, let mtime = vals.contentModificationDate,
+            now.timeIntervalSince(mtime) <= snapshotTTL else { continue }
+      recent.append((url, mtime))
     }
-
-    var recentFiles: [(url: URL, mtime: Date)] = []
-    for case let fileURL as URL in enumerator where fileURL.pathExtension == "jsonl" {
-      guard
-        let vals = try? fileURL.resourceValues(forKeys: [
-          .contentModificationDateKey, .isRegularFileKey,
-        ]),
-        vals.isRegularFile == true,
-        let mtime = vals.contentModificationDate,
-        now.timeIntervalSince(mtime) <= snapshotTTL
-      else {
-        continue
-      }
-      recentFiles.append((fileURL, mtime))
-    }
-
-    recentFiles.sort { $0.mtime > $1.mtime }
-    for candidate in recentFiles.prefix(12) {
-      if let snap = readRateLimits(from: candidate.url, mtime: candidate.mtime, now: now) {
-        return snap
-      }
+    for item in recent.sorted(by: { $0.mtime > $1.mtime }).prefix(12) {
+      if let snap = readRateLimits(from: item.url, mtime: item.mtime, now: now) { return snap }
     }
     return nil
   }
 
-  private func readRateLimits(
-    from fileURL: URL,
-    mtime: Date,
-    now: Date
-  ) -> FuelQuotaPluginSnapshot? {
-    guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
-      return nil
-    }
+  private func readRateLimits(from fileURL: URL, mtime: Date, now: Date) -> FuelQuotaPluginSnapshot? {
+    guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
     defer { try? handle.close() }
-
-    let fileSize = (try? handle.seekToEnd()) ?? 0
-    let tailBytes: UInt64 = min(fileSize, 98_304)
-    if fileSize > tailBytes {
-      try? handle.seek(toOffset: fileSize - tailBytes)
-    } else {
-      try? handle.seek(toOffset: 0)
-    }
-    guard let chunk = try? handle.readToEnd(),
-      let text = String(data: chunk, encoding: .utf8)
-    else {
-      return nil
-    }
-
-    for line in text.split(whereSeparator: \.isNewline).reversed() {
-      guard line.contains("\"rate_limits\""),
-        let lineData = String(line).data(using: .utf8),
-        let obj = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any],
-        let payload = obj["payload"] as? [String: Any]
-      else {
-        continue
-      }
-      let rateLimits =
-        (payload["rate_limits"] as? [String: Any])
-        ?? ((payload["info"] as? [String: Any])?["rate_limits"] as? [String: Any])
-      guard let rateLimits else { continue }
-
-      let primary = DualTrackFuelCollector.parseRateWindow(
-        rateLimits["primary"] as? [String: Any],
-        defaultLabel: "5h 会话窗口",
-        now: now
-      )
-      let secondary = DualTrackFuelCollector.parseRateWindow(
-        rateLimits["secondary"] as? [String: Any],
-        defaultLabel: "7d 周限额",
-        now: now
-      )
-      if primary != nil || secondary != nil {
-        return FuelQuotaPluginSnapshot(
-          pluginID: pluginID,
-          primaryWindow: primary,
-          secondaryWindow: secondary,
-          observedAt: mtime
-        )
-      }
+    let size = (try? handle.seekToEnd()) ?? 0
+    try? handle.seek(toOffset: size > 98_304 ? size - 98_304 : 0)
+    guard let chunk = try? handle.readToEnd(), let text = String(data: chunk, encoding: .utf8) else { return nil }
+    for line in text.split(whereSeparator: \.isNewline).reversed() where line.contains("\"rate_limits\"") {
+      guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+            let payload = obj["payload"] as? [String: Any],
+            let rl = (payload["rate_limits"] as? [String: Any]) ?? ((payload["info"] as? [String: Any])?["rate_limits"] as? [String: Any]) else { continue }
+      let p = DualTrackFuelCollector.parseRateWindow(rl["primary"] as? [String: Any], defaultLabel: "5h 会话窗口", now: now)
+      let s = DualTrackFuelCollector.parseRateWindow(rl["secondary"] as? [String: Any], defaultLabel: "7d 周限额", now: now)
+      if p != nil || s != nil { return FuelQuotaPluginSnapshot(pluginID: pluginID, primaryWindow: p, secondaryWindow: s, observedAt: mtime) }
     }
     return nil
   }
 }
 
-// MARK: - 2. Native Antigravity Local Language-Server Loopback Plugin (Fail-Open)
+// MARK: - 2. Native Antigravity Local Language-Server Loopback Plugin
 
 public struct AntigravityLocalServerCandidate: Equatable, Sendable {
   public let pid: Int32
@@ -252,30 +297,20 @@ public struct AntigravityLocalServerCandidate: Equatable, Sendable {
   public let extensionServerPort: Int?
   public let extensionCsrfToken: String?
 
-  public init(
-    pid: Int32,
-    ports: [Int],
-    csrfToken: String? = nil,
-    extensionServerPort: Int? = nil,
-    extensionCsrfToken: String? = nil
-  ) {
-    self.pid = pid
-    self.ports = ports
-    self.csrfToken = csrfToken
-    self.extensionServerPort = extensionServerPort
-    self.extensionCsrfToken = extensionCsrfToken
+  public init(pid: Int32, ports: [Int], csrfToken: String? = nil, extensionServerPort: Int? = nil, extensionCsrfToken: String? = nil) {
+    self.pid = pid; self.ports = ports; self.csrfToken = csrfToken
+    self.extensionServerPort = extensionServerPort; self.extensionCsrfToken = extensionCsrfToken
   }
 }
 
 public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
   public let pluginID = "antigravity-local-server"
   public let supportedProviderIDs: Set<String> = [FuelProviderID.antigravity]
-
   public let homeDirectory: URL
   private let customProbe: (@Sendable (Date) -> FuelQuotaPluginSnapshot?)?
   private let customAgyCLIRunner: (@Sendable () -> Data?)?
   private let enableLiveProcessProbe: Bool
-  private let cache = ProbeMemoCache()
+  private let cache = QuotaMemoCache<FuelQuotaPluginSnapshot?>()
 
   public init(
     homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -291,251 +326,93 @@ public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
 
   public func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
     guard providerID == FuelProviderID.antigravity else { return nil }
-    if let customProbe {
-      return customProbe(now)
-    }
+    if let customProbe { return customProbe(now) }
     if let customAgyCLIRunner {
-      guard let data = customAgyCLIRunner() else { return nil }
-      return Self.parseQuotaResponseData(data, pluginID: "agy-cli", now: now)
+      return customAgyCLIRunner().flatMap { Self.parseQuotaResponseData($0, pluginID: "agy-cli", now: now) }
     }
     guard enableLiveProcessProbe else { return nil }
-    if let cached = cache.lookup(now: now) {
-      return cached.snapshot
-    }
+    if let cached = cache.lookup(key: "local", now: now) { return cached.value }
     let probed = Self.probeRunningLocalServers(homeDirectory: homeDirectory, now: now)
-    cache.store(snapshot: probed, now: now)
+    cache.store(key: "local", value: probed, ttl: probed == nil ? 30 : 45, now: now, homeKey: "local", goodSnapshot: probed)
     return probed
   }
 
-  public func invalidateCache() {
-    cache.invalidate()
-  }
-
+  public func invalidateCache() { cache.invalidate(key: "local") }
   public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
-    guard providerID == FuelProviderID.antigravity else { return nil }
-    return cache.lookupStale(now: now)
+    providerID == FuelProviderID.antigravity ? cache.lookupLastGood(homeKey: "local", now: now) : nil
   }
 
-  // MARK: Pure Parsers (RetrieveUserQuotaSummary & GetUserStatus)
-
-  public static func parseQuotaResponseData(
-    _ data: Data,
-    pluginID: String = "antigravity-local-server",
-    now: Date = Date()
-  ) -> FuelQuotaPluginSnapshot? {
-    guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-      return nil
-    }
-    if let summary = parseRetrieveUserQuotaSummary(root, pluginID: pluginID, now: now) {
-      return summary
-    }
-    return parseGetUserStatusFallback(root, pluginID: pluginID, now: now)
+  public static func parseQuotaResponseData(_ data: Data, pluginID: String = "antigravity-local-server", now: Date = Date()) -> FuelQuotaPluginSnapshot? {
+    guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+    return parseRetrieveUserQuotaSummary(root, pluginID: pluginID, now: now)
+      ?? parseGetUserStatusFallback(root, pluginID: pluginID, now: now)
   }
 
-  static func parseRetrieveUserQuotaSummary(
-    _ root: [String: Any],
-    pluginID: String,
-    now: Date
-  ) -> FuelQuotaPluginSnapshot? {
-    let container =
-      (root["response"] as? [String: Any])
-      ?? ((root["command"] as? [String: Any])?["data"] as? [String: Any])
-      ?? root
-    guard let groups = container["groups"] as? [[String: Any]], !groups.isEmpty else {
-      return nil
-    }
-
-    struct ParsedBucket {
-      let groupName: String
-      let bucketID: String
-      let displayName: String
-      let cadence: String
-      let usedPercent: Double
-      let resetsAt: Date?
-    }
-
-    var buckets: [ParsedBucket] = []
+  static func parseRetrieveUserQuotaSummary(_ root: [String: Any], pluginID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    let container = (root["response"] as? [String: Any]) ?? ((root["command"] as? [String: Any])?["data"] as? [String: Any]) ?? root
+    guard let groups = container["groups"] as? [[String: Any]], !groups.isEmpty else { return nil }
+    var buckets: [(group: String, id: String, cadence: String, used: Double, resetsAt: Date?)] = []
     for group in groups {
-      let groupName = (group["displayName"] as? String) ?? (group["name"] as? String) ?? ""
-      guard let rawBuckets = group["buckets"] as? [[String: Any]] else { continue }
-      for b in rawBuckets {
-        let fraction =
-          (b["remainingFraction"] as? NSNumber)?.doubleValue
+      let gName = (group["displayName"] as? String) ?? (group["name"] as? String) ?? ""
+      for b in (group["buckets"] as? [[String: Any]]) ?? [] {
+        let rem = (b["remainingFraction"] as? NSNumber)?.doubleValue
           ?? (b["remaining_fraction"] as? NSNumber)?.doubleValue
           ?? ((b["remaining"] as? [String: Any])?["remainingFraction"] as? NSNumber)?.doubleValue
           ?? ((b["remaining"] as? [String: Any])?["remaining_fraction"] as? NSNumber)?.doubleValue
-        guard let fraction, fraction.isFinite else { continue }
-        let clampedRemaining = min(1.0, max(0.0, fraction))
-        let usedPercent = min(100.0, max(0.0, (1.0 - clampedRemaining) * 100.0))
-
-        let bucketID = ((b["bucketId"] as? String) ?? (b["id"] as? String) ?? "").lowercased()
-        let display = (b["displayName"] as? String) ?? (b["name"] as? String) ?? ""
-        let rawWindow = ((b["window"] as? String) ?? "").lowercased()
-        let resetsAt = parseTimestamp(
-          b["resetTime"] ?? b["reset_time"] ?? b["resetsAt"] ?? b["resets_at"])
-
-        let cadence: String
-        if rawWindow == "5h" || rawWindow == "five_hour" || bucketID.contains("5h")
-          || display.localizedCaseInsensitiveContains("five hour")
-          || display.localizedCaseInsensitiveContains("5 hour")
-          || display.localizedCaseInsensitiveContains("session")
-        {
-          cadence = "5h"
-        } else if rawWindow == "weekly" || rawWindow == "7d" || bucketID.contains("weekly")
-          || display.localizedCaseInsensitiveContains("weekly")
-        {
-          cadence = "weekly"
-        } else {
-          cadence = rawWindow
-        }
-
-        buckets.append(
-          ParsedBucket(
-            groupName: groupName,
-            bucketID: bucketID,
-            displayName: display,
-            cadence: cadence,
-            usedPercent: usedPercent,
-            resetsAt: resetsAt
-          )
-        )
+        guard let rem, rem.isFinite else { continue }
+        let bid = ((b["bucketId"] as? String) ?? (b["id"] as? String) ?? "").lowercased()
+        let disp = ((b["displayName"] as? String) ?? (b["name"] as? String) ?? "").lowercased()
+        let rawWin = ((b["window"] as? String) ?? "").lowercased()
+        let cadence = (rawWin == "5h" || rawWin == "five_hour" || bid.contains("5h") || disp.contains("five hour") || disp.contains("5 hour") || disp.contains("session")) ? "5h"
+          : (rawWin == "weekly" || rawWin == "7d" || bid.contains("weekly") || disp.contains("weekly")) ? "weekly" : rawWin
+        buckets.append((gName, bid, cadence, min(100, max(0, (1 - min(1, max(0, rem))) * 100)), parseTimestamp(b["resetTime"] ?? b["reset_time"] ?? b["resetsAt"] ?? b["resets_at"])))
       }
     }
-
-    guard !buckets.isEmpty else { return nil }
-
-    func selectRepresentative(cadence: String, preferredID: String) -> ParsedBucket? {
-      let matching = buckets.filter { $0.cadence == cadence }
-      guard !matching.isEmpty else { return nil }
-      if let exact = matching.first(where: { $0.bucketID == preferredID }) {
-        return exact
-      }
-      let geminiFamily = matching.filter {
-        $0.groupName.localizedCaseInsensitiveContains("gemini")
-          || $0.bucketID.contains("gemini")
-      }
-      if let mostConstrainedGemini = geminiFamily.max(by: { $0.usedPercent < $1.usedPercent }) {
-        return mostConstrainedGemini
-      }
-      return matching.max(by: { $0.usedPercent < $1.usedPercent })
+    func pick(_ cadence: String, _ pref: String, _ label: String) -> SubscriptionRateWindow? {
+      let m = buckets.filter { $0.cadence == cadence }
+      guard !m.isEmpty else { return nil }
+      let gem = m.filter { $0.group.localizedCaseInsensitiveContains("gemini") || $0.id.contains("gemini") }
+      guard let best = m.first(where: { $0.id == pref }) ?? gem.max(by: { $0.used < $1.used }) ?? m.max(by: { $0.used < $1.used }) else { return nil }
+      return makeRateWindow(label: label, usedPercent: best.used, resetsAt: best.resetsAt, now: now)
     }
-
-    let fiveHour = selectRepresentative(cadence: "5h", preferredID: "gemini-5h")
-    let weekly = selectRepresentative(cadence: "weekly", preferredID: "gemini-weekly")
-
-    let primary = fiveHour.map { b in
-      makeWindow(label: "5h 会话窗口", usedPercent: b.usedPercent, resetsAt: b.resetsAt, now: now)
-    }
-    let secondary = weekly.map { b in
-      makeWindow(label: "7d 周限额", usedPercent: b.usedPercent, resetsAt: b.resetsAt, now: now)
-    }
-    guard primary != nil || secondary != nil else { return nil }
-
-    return FuelQuotaPluginSnapshot(
-      pluginID: pluginID,
-      primaryWindow: primary,
-      secondaryWindow: secondary,
-      observedAt: now
-    )
+    let p = pick("5h", "gemini-5h", "5h 会话窗口"), s = pick("weekly", "gemini-weekly", "7d 周限额")
+    return (p != nil || s != nil) ? FuelQuotaPluginSnapshot(pluginID: pluginID, primaryWindow: p, secondaryWindow: s, observedAt: now) : nil
   }
 
-  static func parseGetUserStatusFallback(
-    _ root: [String: Any],
-    pluginID: String,
-    now: Date
-  ) -> FuelQuotaPluginSnapshot? {
-    let userStatus = (root["userStatus"] as? [String: Any]) ?? root
-    guard
-      let cascade = userStatus["cascadeModelConfigData"] as? [String: Any],
-      let configs = cascade["clientModelConfigs"] as? [[String: Any]],
-      !configs.isEmpty
-    else {
-      return nil
-    }
-
-    var worstUsed: Double?
-    var worstReset: Date?
+  static func parseGetUserStatusFallback(_ root: [String: Any], pluginID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    let us = (root["userStatus"] as? [String: Any]) ?? root
+    guard let configs = (us["cascadeModelConfigData"] as? [String: Any])?["clientModelConfigs"] as? [[String: Any]] else { return nil }
+    var worst: (used: Double, reset: Date?)?
     for cfg in configs {
       let label = ((cfg["label"] as? String) ?? "").lowercased()
-      if label.contains("lite") || label.contains("autocomplete") {
-        continue
-      }
-      guard let quotaInfo = cfg["quotaInfo"] as? [String: Any],
-        let rem = (quotaInfo["remainingFraction"] as? NSNumber)?.doubleValue,
-        rem.isFinite
-      else {
-        continue
-      }
-      let used = min(100.0, max(0.0, (1.0 - min(1.0, max(0.0, rem))) * 100.0))
-      if worstUsed == nil || used > worstUsed! {
-        worstUsed = used
-        worstReset = parseTimestamp(quotaInfo["resetTime"] ?? quotaInfo["resetsAt"])
-      }
+      if label.contains("lite") || label.contains("autocomplete") { continue }
+      guard let qi = cfg["quotaInfo"] as? [String: Any], let rem = (qi["remainingFraction"] as? NSNumber)?.doubleValue, rem.isFinite else { continue }
+      let used = min(100, max(0, (1 - min(1, max(0, rem))) * 100))
+      if worst == nil || used > worst!.used { worst = (used, parseTimestamp(qi["resetTime"] ?? qi["resetsAt"])) }
     }
-
-    guard let worstUsed else { return nil }
-    let primary = makeWindow(
-      label: "模型配额窗口",
-      usedPercent: worstUsed,
-      resetsAt: worstReset,
-      now: now
-    )
-    return FuelQuotaPluginSnapshot(
-      pluginID: pluginID,
-      primaryWindow: primary,
-      secondaryWindow: nil,
-      observedAt: now
-    )
+    guard let worst else { return nil }
+    return FuelQuotaPluginSnapshot(pluginID: pluginID, primaryWindow: makeRateWindow(label: "模型配额窗口", usedPercent: worst.used, resetsAt: worst.reset, now: now), observedAt: now)
   }
 
   static func parseProcessList(_ psOutput: String) -> [AntigravityLocalServerCandidate] {
-    var candidates: [AntigravityLocalServerCandidate] = []
-    for rawLine in psOutput.split(whereSeparator: \.isNewline) {
-      let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-      guard !trimmed.isEmpty else { continue }
-      let parts = trimmed.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-      guard parts.count == 2, let pid = Int32(parts[0]) else { continue }
-      let command = String(parts[1])
-      let lower = command.lowercased()
-
-      let isLanguageServer =
-        (lower.contains("language_server") || lower.contains("language-server"))
-        && lower.contains("antigravity")
-      let isAgyCLI =
-        command == "agy" || command.hasSuffix("/agy") || command.contains("/agy ")
-        || lower.contains("antigravity-cli") || lower.contains("antigravity_cli")
-      guard isLanguageServer || isAgyCLI else { continue }
-
-      let csrf = extractFlag("--csrf_token", from: command)
-      let extPort = extractFlag("--extension_server_port", from: command).flatMap(Int.init)
-      let extCsrf = extractFlag("--extension_server_csrf_token", from: command)
-      if isLanguageServer && !isAgyCLI && csrf == nil && extCsrf == nil {
-        continue
-      }
-      candidates.append(
-        AntigravityLocalServerCandidate(
-          pid: pid,
-          ports: [],
-          csrfToken: csrf,
-          extensionServerPort: extPort,
-          extensionCsrfToken: extCsrf
-        )
-      )
+    psOutput.split(whereSeparator: \.isNewline).compactMap { raw in
+      let parts = raw.trimmingCharacters(in: .whitespaces).split(maxSplits: 1, whereSeparator: \.isWhitespace)
+      guard parts.count == 2, let pid = Int32(parts[0]) else { return nil }
+      let cmd = String(parts[1]), lower = cmd.lowercased()
+      let isLS = (lower.contains("language_server") || lower.contains("language-server")) && lower.contains("antigravity")
+      let isCLI = cmd == "agy" || cmd.hasSuffix("/agy") || cmd.contains("/agy ") || lower.contains("antigravity-cli") || lower.contains("antigravity_cli")
+      guard isLS || isCLI else { return nil }
+      let csrf = extractFlag("--csrf_token", from: cmd), extCsrf = extractFlag("--extension_server_csrf_token", from: cmd)
+      if isLS && !isCLI && csrf == nil && extCsrf == nil { return nil }
+      return AntigravityLocalServerCandidate(pid: pid, ports: [], csrfToken: csrf, extensionServerPort: extractFlag("--extension_server_port", from: cmd).flatMap(Int.init), extensionCsrfToken: extCsrf)
     }
-    return candidates
   }
 
   static func parseListeningLoopbackPorts(_ lsofOutput: String) -> [Int] {
-    var ports: [Int] = []
-    var seen: Set<Int> = []
-    for rawLine in lsofOutput.split(whereSeparator: \.isNewline) {
-      let line = String(rawLine)
-      guard line.contains("LISTEN") else { continue }
+    var ports: [Int] = [], seen: Set<Int> = []
+    for line in lsofOutput.split(whereSeparator: \.isNewline) where line.contains("LISTEN") {
       for marker in ["127.0.0.1:", "[::1]:", "localhost:"] {
-        guard let range = line.range(of: marker) else { continue }
-        let suffix = line[range.upperBound...]
-        let digits = suffix.prefix(while: \.isNumber)
-        if let port = Int(digits), port > 0, port <= 65_535, seen.insert(port).inserted {
+        if let range = line.range(of: marker), let port = Int(line[range.upperBound...].prefix(while: \.isNumber)), (1...65_535).contains(port), seen.insert(port).inserted {
           ports.append(port)
         }
       }
@@ -543,471 +420,100 @@ public struct AntigravityLocalServerQuotaPlugin: FuelQuotaPlugin {
     return ports
   }
 
-  // MARK: Daemon Hub Discovery & Private Best-Effort Local Probe
+  public static func isProcessAlive(_ pid: Int32) -> Bool { pid > 0 && (kill(pid, 0) == 0 || errno == EPERM) }
 
-  public static func isProcessAlive(_ pid: Int32) -> Bool {
-    guard pid > 0 else { return false }
-    if kill(pid, 0) == 0 { return true }
-    return errno == EPERM
-  }
-
-  public static func discoverDaemonHubCandidates(
-    homeDirectory: URL,
-    pidChecker: (Int32) -> Bool = Self.isProcessAlive
-  ) -> [AntigravityLocalServerCandidate] {
-    let dirs = [
-      homeDirectory.appendingPathComponent(".gemini/antigravity/daemon", isDirectory: true),
-      homeDirectory.appendingPathComponent(".gemini/antigravity-ide/daemon", isDirectory: true),
-    ]
+  public static func discoverDaemonHubCandidates(homeDirectory: URL, pidChecker: (Int32) -> Bool = Self.isProcessAlive) -> [AntigravityLocalServerCandidate] {
+    let fm = FileManager.default
     var hubFiles: [(url: URL, mtime: Date)] = []
-    for dir in dirs {
-      guard
-        let entries = try? FileManager.default.contentsOfDirectory(
-          at: dir,
-          includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
-          options: [.skipsHiddenFiles]
-        )
-      else {
-        continue
-      }
-      for fileURL in entries {
-        let name = fileURL.lastPathComponent
-        guard name.hasPrefix("hub_"), name.hasSuffix(".json"),
-          let vals = try? fileURL.resourceValues(forKeys: [
-            .isRegularFileKey, .contentModificationDateKey, .fileSizeKey,
-          ]),
-          vals.isRegularFile == true,
-          (vals.fileSize ?? 0) <= 65_536
-        else {
-          continue
-        }
-        hubFiles.append((fileURL, vals.contentModificationDate ?? .distantPast))
+    for rel in [".gemini/antigravity/daemon", ".gemini/antigravity-ide/daemon"] {
+      for url in (try? fm.contentsOfDirectory(at: homeDirectory.appendingPathComponent(rel), includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey], options: [.skipsHiddenFiles])) ?? [] {
+        guard url.lastPathComponent.hasPrefix("hub_"), url.lastPathComponent.hasSuffix(".json"),
+              let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]),
+              vals.isRegularFile == true, (vals.fileSize ?? 0) <= 65_536 else { continue }
+        hubFiles.append((url, vals.contentModificationDate ?? .distantPast))
       }
     }
-
-    hubFiles.sort { $0.mtime > $1.mtime }
-    var candidates: [AntigravityLocalServerCandidate] = []
-    for entry in hubFiles {
-      guard let data = try? Data(contentsOf: entry.url, options: [.mappedIfSafe]),
-        data.count <= 65_536,
-        let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-        let pidVal = (dict["pid"] as? NSNumber)?.int32Value,
-        pidVal > 0,
-        pidChecker(pidVal)
-      else {
-        continue
-      }
-
-      let httpsPort = (dict["httpsPort"] as? NSNumber)?.intValue
-      let httpPort = (dict["httpPort"] as? NSNumber)?.intValue
-      var ports: [Int] = []
-      if let httpsPort, (1...65_535).contains(httpsPort) {
-        ports.append(httpsPort)
-      }
-      if let httpPort, (1...65_535).contains(httpPort), !ports.contains(httpPort) {
-        ports.append(httpPort)
-      }
-      guard !ports.isEmpty else { continue }
-
+    return hubFiles.sorted { $0.mtime > $1.mtime }.compactMap { entry -> AntigravityLocalServerCandidate? in
+      guard let data = try? Data(contentsOf: entry.url, options: [.mappedIfSafe]), data.count <= 65_536,
+            let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+            let pid = (dict["pid"] as? NSNumber)?.int32Value, pid > 0, pidChecker(pid) else { return nil }
+      let ports = [(dict["httpsPort"] as? NSNumber)?.intValue, (dict["httpPort"] as? NSNumber)?.intValue]
+        .compactMap { $0 }.filter { (1...65_535).contains($0) }.reduce(into: [Int]()) { if !$0.contains($1) { $0.append($1) } }
+      guard !ports.isEmpty else { return nil }
       let rawCsrf = (dict["csrfToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
       let csrf = (rawCsrf?.isEmpty == false) ? rawCsrf : nil
-      let extPort = (httpPort.flatMap { (1...65_535).contains($0) ? $0 : nil })
-      candidates.append(
-        AntigravityLocalServerCandidate(
-          pid: pidVal,
-          ports: ports,
-          csrfToken: csrf,
-          extensionServerPort: extPort,
-          extensionCsrfToken: csrf
-        )
-      )
+      let httpPort = (dict["httpPort"] as? NSNumber).flatMap { (1...65_535).contains($0.intValue) ? $0.intValue : nil }
+      return AntigravityLocalServerCandidate(pid: pid, ports: ports, csrfToken: csrf, extensionServerPort: httpPort, extensionCsrfToken: csrf)
     }
-    return candidates
   }
 
-  private static func probeCandidatePorts(
-    _ candidates: [AntigravityLocalServerCandidate],
-    session: URLSession,
-    useLsofFallback: Bool,
-    now: Date
-  ) -> FuelQuotaPluginSnapshot? {
+  private static func probeRunningLocalServers(homeDirectory: URL, now: Date) -> FuelQuotaPluginSnapshot? {
     #if os(macOS)
-      for candidate in candidates.prefix(4) {
-        var ports = candidate.ports
-        if ports.isEmpty && useLsofFallback {
-          if let lsofOut = runBoundedCommand(
-            "/usr/sbin/lsof",
-            arguments: ["-Pan", "-p", "\(candidate.pid)", "-iTCP", "-sTCP:LISTEN"]
-          ) {
-            ports.append(contentsOf: parseListeningLoopbackPorts(lsofOut))
-          }
-          if let extPort = candidate.extensionServerPort, !ports.contains(extPort) {
-            ports.append(extPort)
-          }
+    func probe(_ candidates: [AntigravityLocalServerCandidate], useLsof: Bool) -> FuelQuotaPluginSnapshot? {
+      for c in candidates.prefix(4) {
+        var ports = c.ports
+        if ports.isEmpty && useLsof, let raw = runBoundedProcess(executable: "/usr/sbin/lsof", arguments: ["-Pan", "-p", "\(c.pid)", "-iTCP", "-sTCP:LISTEN"], timeout: 1.2) {
+          ports += parseListeningLoopbackPorts(String(decoding: raw, as: UTF8.self))
+          if let ext = c.extensionServerPort, !ports.contains(ext) { ports.append(ext) }
         }
         for port in ports.prefix(4) {
-          let schemes = (port == candidate.extensionServerPort) ? ["http", "https"] : ["https", "http"]
-          for scheme in schemes {
-            let token =
-              (scheme == "http" ? (candidate.extensionCsrfToken ?? candidate.csrfToken) : candidate.csrfToken)
-            if let snap = queryLoopbackEndpoint(
-              session: session,
-              scheme: scheme,
-              port: port,
-              methodPath: "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
-              csrfToken: token,
-              now: now
-            ) {
-              return snap
-            }
-            if let fallbackSnap = queryLoopbackEndpoint(
-              session: session,
-              scheme: scheme,
-              port: port,
-              methodPath: "/exa.language_server_pb.LanguageServerService/GetUserStatus",
-              csrfToken: token,
-              now: now
-            ) {
-              return fallbackSnap
+          for scheme in (port == c.extensionServerPort ? ["http", "https"] : ["https", "http"]) {
+            let token = scheme == "http" ? (c.extensionCsrfToken ?? c.csrfToken) : c.csrfToken
+            for method in ["RetrieveUserQuotaSummary", "GetUserStatus"] {
+              guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)/exa.language_server_pb.LanguageServerService/\(method)") else { continue }
+              var req = URLRequest(url: url, timeoutInterval: 1.2)
+              req.httpMethod = "POST"
+              req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+              req.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+              if let token, !token.isEmpty { req.setValue(token, forHTTPHeaderField: "X-Codeium-Csrf-Token") }
+              req.httpBody = Data(#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}"#.utf8)
+              if let res = syncHTTPFetch(request: req, timeout: 1.2, delegate: LoopbackTLSDelegate()),
+                 (200...299).contains(res.statusCode),
+                 let snap = parseQuotaResponseData(res.body, now: now) { return snap }
             }
           }
         }
       }
       return nil
-    #else
-      return nil
-    #endif
-  }
-
-  private static func invokeAgyCLI(homeDirectory: URL) -> Data? {
-    #if os(macOS)
-      let appRoot = "/" + "Applications"
-      let candidates = [
-        homeDirectory.appendingPathComponent(".local/bin/agy").path,
-        "/opt/homebrew/bin/agy",
-        "/usr/local/bin/agy",
-        "\(appRoot)/Antigravity.app/Contents/Resources/app/bin/agy",
-      ]
-      guard let executable = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
-        return nil
-      }
-
-      let proc = Process()
-      proc.executableURL = URL(fileURLWithPath: executable)
-      proc.arguments = ["usage", "--json"]
-      var env = ProcessInfo.processInfo.environment
-      env["HOME"] = homeDirectory.path
-      env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-      let existingPath = env["PATH"] ?? "/usr/bin:/bin"
-      if !existingPath.contains("/opt/homebrew/bin") {
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(existingPath)"
-      }
-      proc.environment = env
-
-      let outPipe = Pipe()
-      proc.standardOutput = outPipe
-      proc.standardError = FileHandle.nullDevice
-
-      let outBox = DataResultBox()
-      let readGroup = DispatchGroup()
-      readGroup.enter()
-      DispatchQueue.global(qos: .utility).async {
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        if !data.isEmpty, data.count <= 1_048_576 {
-          outBox.store(data)
-        }
-        readGroup.leave()
-      }
-
-      let termSema = DispatchSemaphore(value: 0)
-      proc.terminationHandler = { _ in termSema.signal() }
-      do {
-        try proc.run()
-      } catch {
-        try? outPipe.fileHandleForReading.close()
-        return nil
-      }
-
-      if termSema.wait(timeout: .now() + 6.0) == .timedOut {
-        proc.terminate()
-        _ = readGroup.wait(timeout: .now() + 0.5)
-        return nil
-      }
-      _ = readGroup.wait(timeout: .now() + 1.0)
-      guard proc.terminationStatus == 0 else { return nil }
-      return outBox.load()
-    #else
-      return nil
-    #endif
-  }
-
-  private static func probeRunningLocalServers(
-    homeDirectory: URL,
-    now: Date
-  ) -> FuelQuotaPluginSnapshot? {
-    #if os(macOS)
-      let session = makeLoopbackSession()
-      defer { session.finishTasksAndInvalidate() }
-
-      // 1. Antigravity 2.38+ daemon hub metadata (`~/.gemini/antigravity*/daemon/hub_*.json`)
-      let hubCandidates = discoverDaemonHubCandidates(homeDirectory: homeDirectory)
-      if !hubCandidates.isEmpty,
-        let hubSnap = probeCandidatePorts(hubCandidates, session: session, useLsofFallback: false, now: now)
-      {
-        return hubSnap
-      }
-
-      // 2. Legacy language_server `--csrf_token` + `lsof` fallback
-      if let psOut = runBoundedCommand("/bin/ps", arguments: ["-ax", "-o", "pid=,command="]) {
-        let initial = parseProcessList(psOut)
-        if !initial.isEmpty,
-          let psSnap = probeCandidatePorts(initial, session: session, useLsofFallback: true, now: now)
-        {
-          return psSnap
-        }
-      }
-
-      // 3. Official `agy usage --json` CLI fallback
-      if let agyData = invokeAgyCLI(homeDirectory: homeDirectory),
-        let cliSnap = parseQuotaResponseData(agyData, pluginID: "agy-cli", now: now)
-      {
-        return cliSnap
-      }
-
-      return nil
-    #else
-      return nil
-    #endif
-  }
-
-  #if os(macOS)
-    private static func queryLoopbackEndpoint(
-      session: URLSession,
-      scheme: String,
-      port: Int,
-      methodPath: String,
-      csrfToken: String?,
-      now: Date
-    ) -> FuelQuotaPluginSnapshot? {
-      guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)\(methodPath)") else {
-        return nil
-      }
-      var request = URLRequest(url: url, timeoutInterval: 1.2)
-      request.httpMethod = "POST"
-      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-      request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
-      if let csrfToken, !csrfToken.isEmpty {
-        request.setValue(csrfToken, forHTTPHeaderField: "X-Codeium-Csrf-Token")
-      }
-      request.httpBody = Data(
-        #"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}"#
-          .utf8
-      )
-
-      let box = DataResultBox()
-      let sema = DispatchSemaphore(value: 0)
-      let task = session.dataTask(with: request) { data, response, _ in
-        if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-          let data
-        {
-          box.store(data)
-        }
-        sema.signal()
-      }
-      task.resume()
-      if sema.wait(timeout: .now() + 1.3) == .timedOut {
-        task.cancel()
-        return nil
-      }
-      guard let data = box.load() else { return nil }
-      return parseQuotaResponseData(data, now: now)
     }
-
-    private static func makeLoopbackSession() -> URLSession {
-      let config = URLSessionConfiguration.ephemeral
-      config.timeoutIntervalForRequest = 1.2
-      config.timeoutIntervalForResource = 1.3
-      config.waitsForConnectivity = false
-      return URLSession(configuration: config, delegate: LoopbackTLSDelegate(), delegateQueue: nil)
+    if let snap = probe(discoverDaemonHubCandidates(homeDirectory: homeDirectory), useLsof: false) { return snap }
+    if let ps = runBoundedProcess(executable: "/bin/ps", arguments: ["-ax", "-o", "pid=,command="], timeout: 1.2),
+       let snap = probe(parseProcessList(String(decoding: ps, as: UTF8.self)), useLsof: true) { return snap }
+    let agyBins = [homeDirectory.appendingPathComponent(".local/bin/agy").path, "/opt/homebrew/bin/agy", "/usr/local/bin/agy", "/Applications/Antigravity.app/Contents/Resources/app/bin/agy"]
+    if let bin = agyBins.first(where: { FileManager.default.isExecutableFile(atPath: $0) }),
+       let data = runBoundedProcess(executable: bin, arguments: ["usage", "--json"], homeDirectory: homeDirectory, timeout: 6.0, requireZeroExit: true) {
+      return parseQuotaResponseData(data, pluginID: "agy-cli", now: now)
     }
-
-    private static func runBoundedCommand(_ launchPath: String, arguments: [String]) -> String? {
-      guard FileManager.default.isExecutableFile(atPath: launchPath) else { return nil }
-      let proc = Process()
-      proc.executableURL = URL(fileURLWithPath: launchPath)
-      proc.arguments = arguments
-      let outPipe = Pipe()
-      proc.standardOutput = outPipe
-      proc.standardError = FileHandle.nullDevice
-      do {
-        try proc.run()
-      } catch {
-        return nil
-      }
-      let sema = DispatchSemaphore(value: 0)
-      proc.terminationHandler = { _ in sema.signal() }
-      if sema.wait(timeout: .now() + 1.2) == .timedOut {
-        proc.terminate()
-        return nil
-      }
-      guard proc.terminationStatus == 0 else { return nil }
-      let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-      return String(data: data, encoding: .utf8)
-    }
-  #endif
+    #endif
+    return nil
+  }
 
   private static func extractFlag(_ flag: String, from command: String) -> String? {
     let tokens = command.split(whereSeparator: \.isWhitespace).map(String.init)
     for (idx, tok) in tokens.enumerated() {
-      if tok == flag, idx + 1 < tokens.count {
-        return tokens[idx + 1]
-      }
-      if tok.hasPrefix("\(flag)=") {
-        return String(tok.dropFirst(flag.count + 1))
-      }
+      if tok == flag, idx + 1 < tokens.count { return tokens[idx + 1] }
+      if tok.hasPrefix("\(flag)=") { return String(tok.dropFirst(flag.count + 1)) }
     }
     return nil
-  }
-
-  private static func makeWindow(
-    label: String,
-    usedPercent: Double,
-    resetsAt: Date?,
-    now: Date
-  ) -> SubscriptionRateWindow {
-    if let resetsAt, resetsAt.timeIntervalSince1970 <= 86_400 {
-      return SubscriptionRateWindow(
-        label: label,
-        usedPercent: usedPercent,
-        resetsAt: nil,
-        resetHint: usedPercent <= 0.001 ? "未消耗 · 按需起算" : nil
-      )
-    }
-    if let resetsAt, resetsAt <= now {
-      return SubscriptionRateWindow(
-        label: label, usedPercent: 0, resetsAt: resetsAt, resetHint: "已重置")
-    }
-    let hint = resetsAt.map { DualTrackFuelCollector.formatCountdown(to: $0, from: now) }
-    return SubscriptionRateWindow(
-      label: label,
-      usedPercent: usedPercent,
-      resetsAt: resetsAt,
-      resetHint: hint
-    )
   }
 
   fileprivate static func parseTimestamp(_ raw: Any?) -> Date? {
     if let num = (raw as? NSNumber)?.doubleValue, num > 0 {
       return Date(timeIntervalSince1970: num > 10_000_000_000 ? num / 1000.0 : num)
     }
-    if let str = raw as? String, !str.isEmpty {
-      let frac = ISO8601DateFormatter()
-      frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-      if let d = frac.date(from: str) { return d }
-      return ISO8601DateFormatter().date(from: str)
-    }
-    return nil
+    guard let str = raw as? String, !str.isEmpty else { return nil }
+    let frac = ISO8601DateFormatter()
+    frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return frac.date(from: str) ?? ISO8601DateFormatter().date(from: str)
   }
 }
 
-private final class DataResultBox: @unchecked Sendable {
-  private let lock = NSLock()
-  private var data: Data?
+// MARK: - 3. CodexBar CLI & Non-TCC Snapshot Plugin
 
-  func store(_ value: Data) {
-    lock.lock()
-    data = value
-    lock.unlock()
-  }
-
-  func load() -> Data? {
-    lock.lock()
-    defer { lock.unlock() }
-    return data
-  }
-}
-
-private final class LoopbackTLSDelegate: NSObject, URLSessionDelegate, Sendable {
-  func urlSession(
-    _ session: URLSession,
-    didReceive challenge: URLAuthenticationChallenge,
-    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-  ) {
-    let host = challenge.protectionSpace.host
-    if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-      host == "127.0.0.1" || host == "localhost",
-      let trust = challenge.protectionSpace.serverTrust
-    {
-      completionHandler(.useCredential, URLCredential(trust: trust))
-      return
-    }
-    completionHandler(.performDefaultHandling, nil)
-  }
-}
-
-private final class ProbeMemoCache: @unchecked Sendable {
-  struct Entry {
-    let snapshot: FuelQuotaPluginSnapshot?
-    let expiresAt: Date
-  }
-
-  private let lock = NSLock()
-  private var entry: Entry?
-  private var lastGood: (snapshot: FuelQuotaPluginSnapshot, observedAt: Date)?
-
-  func lookup(now: Date) -> Entry? {
-    lock.lock()
-    defer { lock.unlock() }
-    guard let entry, now < entry.expiresAt else { return nil }
-    return entry
-  }
-
-  func store(snapshot: FuelQuotaPluginSnapshot?, now: Date) {
-    let ttl: TimeInterval = snapshot == nil ? 30 : 45
-    lock.lock()
-    entry = Entry(snapshot: snapshot, expiresAt: now.addingTimeInterval(ttl))
-    if let snapshot, snapshot.hasWindows {
-      lastGood = (snapshot, now)
-    }
-    lock.unlock()
-  }
-
-  func lookupStale(now: Date, maxAge: TimeInterval = maxStaleSnapshotAgeSeconds) -> FuelQuotaPluginSnapshot? {
-    lock.lock()
-    defer { lock.unlock() }
-    guard let lastGood else { return nil }
-    guard now.timeIntervalSince(lastGood.observedAt) <= maxAge else { return nil }
-    guard !lastGood.snapshot.hasAllWindowsExpired(at: now) else { return nil }
-    return lastGood.snapshot.withStaleState(isStale: true, now: now)
-  }
-
-  func invalidate() {
-    lock.lock()
-    entry = nil
-    lock.unlock()
-  }
-}
-
-// MARK: - 3. CodexBar CLI & Non-TCC Snapshot Plugin (Optional, Strictly Separated, Fail-Open)
-
-/// Queries CodexBar quota snapshots in a strictly fail-open, zero-TCC manner:
-/// 1. Never touches `~/Library/Group Containers` or `~/Library/Application Support/CodexBar`
-///    (avoiding macOS `kTCCServiceAppData` cross-app privacy prompts).
-/// 2. Reads user-owned state files (`explicitCacheURL`, `~/.local/state/codexbar/quota.json`,
-///    or `~/.local/state/opl-fleet/fuel-plugins/.codexbar-cli-cache.json`).
-/// 3. Falls back to running `codexbar usage --format json` (with `AGY_CLI_DISABLE_AUTO_UPDATE=true`,
-///    bounded timeout, and 180s shared memo/disk cache) when installed.
-/// 4. Strictly separates `antigravity` from `gemini_app`, normalizes `5h` vs `7d` window ordering,
-///    and rejects deprecated `gemini-cli` entries.
 public struct CodexBarQuotaPlugin: FuelQuotaPlugin {
+  private static let memo = QuotaMemoCache<[String: FuelQuotaPluginSnapshot]>()
   public let pluginID = "codexbar"
-  public let supportedProviderIDs: Set<String> = [
-    FuelProviderID.codex,
-    FuelProviderID.antigravity,
-    FuelProviderID.geminiApp,
-    FuelProviderID.claude,
-  ]
-
+  public let supportedProviderIDs: Set<String> = [FuelProviderID.codex, FuelProviderID.antigravity, FuelProviderID.geminiApp, FuelProviderID.claude]
   public let homeDirectory: URL
   public let explicitCacheURL: URL?
   public let snapshotTTL: TimeInterval
@@ -1027,1854 +533,547 @@ public struct CodexBarQuotaPlugin: FuelQuotaPlugin {
     self.explicitCacheURL = explicitCacheURL
     self.snapshotTTL = max(60, snapshotTTL)
     self.cliRefreshInterval = max(30, cliRefreshInterval)
-    let isDefaultUserHome =
-      homeDirectory.standardizedFileURL
-      == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
-    self.enableLiveCLIProbe =
-      enableLiveCLIProbe ?? (explicitCacheURL == nil && isDefaultUserHome)
+    self.enableLiveCLIProbe = enableLiveCLIProbe ?? (explicitCacheURL == nil && homeDirectory.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL)
     self.customCLIRunner = customCLIRunner
   }
 
   public func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
     guard supportedProviderIDs.contains(providerID) else { return nil }
-
-    // 1. Check explicit or external non-TCC state files first.
-    var sawFreshValidCache = false
+    var sawFresh = false
     for (url, isExplicit, maxAge) in candidateURLs() {
       guard FileManager.default.fileExists(atPath: url.path),
-        let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
-        data.count <= 2_097_152
-      else {
-        continue
-      }
-      if !isExplicit {
-        if let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
-          let mtime = vals.contentModificationDate,
-          now.timeIntervalSince(mtime) > maxAge
-        {
-          continue
-        }
-      }
-      let parsed = Self.parseSnapshotData(
-        data,
-        snapshotTTL: snapshotTTL,
-        now: now
-      )
-      if !parsed.isEmpty {
-        sawFreshValidCache = true
-      }
-      if let matched = parsed[providerID], matched.hasWindows {
-        return matched
-      }
-    }
-
-    // 2. Fail-open CLI probe (`codexbar usage --format json`) with shared 180s memo + disk cache.
-    if let customCLIRunner {
-      if sawFreshValidCache {
-        return nil
-      }
-      guard let data = customCLIRunner() else { return nil }
+            let data = try? Data(contentsOf: url, options: [.mappedIfSafe]), data.count <= 2_097_152 else { continue }
+      if !isExplicit, let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+         now.timeIntervalSince(mtime) > maxAge { continue }
       let parsed = Self.parseSnapshotData(data, snapshotTTL: snapshotTTL, now: now)
-      return parsed[providerID]?.hasWindows == true ? parsed[providerID] : nil
+      if !parsed.isEmpty { sawFresh = true }
+      if let matched = parsed[providerID], matched.hasWindows { return matched }
     }
-
-    // Never overwrite a fresh Host-written cache (which includes `gemini_app`) just because an
-    // unrelated provider like `claude` is absent, and only probe providers supported by CLI fallback.
-    if sawFreshValidCache {
-      return nil
+    if sawFresh { return nil }
+    if let customCLIRunner {
+      return customCLIRunner().flatMap { Self.parseSnapshotData($0, snapshotTTL: snapshotTTL, now: now)[providerID] }.flatMap { $0.hasWindows ? $0 : nil }
     }
-    guard providerID == FuelProviderID.codex || providerID == FuelProviderID.antigravity else {
-      return nil
-    }
-
-    guard enableLiveCLIProbe else { return nil }
-    let cacheKey = homeDirectory.standardizedFileURL.path
-    if let memoHit = CodexBarCLIMemoCache.shared.lookup(key: cacheKey, now: now) {
-      return memoHit[providerID]
-    }
-
+    guard enableLiveCLIProbe, providerID == FuelProviderID.codex || providerID == FuelProviderID.antigravity else { return nil }
+    let key = homeDirectory.standardizedFileURL.path
+    if let hit = Self.memo.lookup(key: key, now: now) { return hit.value[providerID] }
     let cliData = Self.invokeCodexBarCLI(homeDirectory: homeDirectory)
-    let parsedMap =
-      cliData.map { Self.parseSnapshotData($0, snapshotTTL: snapshotTTL, now: now) } ?? [:]
-    CodexBarCLIMemoCache.shared.store(
-      key: cacheKey,
-      snapshots: parsedMap,
-      ttl: parsedMap.isEmpty ? 60 : cliRefreshInterval,
-      now: now
-    )
-    if let cliData, !parsedMap.isEmpty {
-      Self.persistCLICacheAtomically(cliData, to: cliCacheFileURL())
-    }
-    return parsedMap[providerID]?.hasWindows == true ? parsedMap[providerID] : nil
+    let map = cliData.map { Self.parseSnapshotData($0, snapshotTTL: snapshotTTL, now: now) } ?? [:]
+    Self.memo.store(key: key, value: map, ttl: map.isEmpty ? 60 : cliRefreshInterval, now: now)
+    if let cliData, !map.isEmpty { writeAtomicFile0600(cliData, to: cliCacheFileURL()) }
+    return map[providerID]?.hasWindows == true ? map[providerID] : nil
   }
 
-  public func invalidateCache() {
-    CodexBarCLIMemoCache.shared.invalidate(key: homeDirectory.standardizedFileURL.path)
-  }
+  public func invalidateCache() { Self.memo.invalidate(key: homeDirectory.standardizedFileURL.path) }
 
   public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
     guard supportedProviderIDs.contains(providerID) else { return nil }
     for (url, isExplicit, _) in candidateURLs() where !isExplicit {
       guard FileManager.default.fileExists(atPath: url.path),
-        let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
-        let mtime = vals.contentModificationDate,
-        now.timeIntervalSince(mtime) <= maxStaleSnapshotAgeSeconds,
-        let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
-        data.count <= 2_097_152
-      else {
-        continue
-      }
-      let parsed = Self.parseSnapshotData(
-        data,
-        snapshotTTL: maxStaleSnapshotAgeSeconds,
-        now: now
-      )
-      if let matched = parsed[providerID], matched.hasWindows,
-        !matched.hasAllWindowsExpired(at: now)
-      {
-        return matched.withStaleState(isStale: true, now: now)
-      }
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+            now.timeIntervalSince(mtime) <= maxStaleSnapshotAgeSeconds,
+            let data = try? Data(contentsOf: url, options: [.mappedIfSafe]), data.count <= 2_097_152,
+            let matched = Self.parseSnapshotData(data, snapshotTTL: maxStaleSnapshotAgeSeconds, now: now)[providerID],
+            matched.hasWindows, !matched.hasAllWindowsExpired(at: now) else { continue }
+      return matched.withStaleState(isStale: true, now: now)
     }
     return nil
   }
 
-  public static func parseSnapshotData(
-    _ data: Data,
-    pluginID: String = "codexbar",
-    snapshotTTL: TimeInterval = 45 * 60,
-    now: Date = Date()
-  ) -> [String: FuelQuotaPluginSnapshot] {
-    guard let json = try? JSONSerialization.jsonObject(with: data) else {
-      return [:]
-    }
-
-    // Top-level array (`codexbar usage --format json` output)
-    if let array = json as? [[String: Any]] {
-      return parseEntriesArray(
-        array,
-        enabledSet: nil,
-        outerDate: nil,
-        pluginID: pluginID,
-        snapshotTTL: snapshotTTL,
-        now: now
-      )
-    }
-
-    guard let root = json as? [String: Any] else {
-      return [:]
-    }
-
-    let outerDate = AntigravityLocalServerQuotaPlugin.parseTimestamp(
-      root["generatedAt"] ?? root["updatedAt"]
-    )
-    if let outerDate, now.timeIntervalSince(outerDate) > snapshotTTL {
-      return [:]
-    }
-
-    // Schema A: `entries: [...]`
+  public static func parseSnapshotData(_ data: Data, pluginID: String = "codexbar", snapshotTTL: TimeInterval = 45 * 60, now: Date = Date()) -> [String: FuelQuotaPluginSnapshot] {
+    guard let json = try? JSONSerialization.jsonObject(with: data) else { return [:] }
+    if let arr = json as? [[String: Any]] { return parseEntries(arr, enabled: nil, outer: nil, pluginID: pluginID, ttl: snapshotTTL, now: now) }
+    guard let root = json as? [String: Any] else { return [:] }
+    let outer = AntigravityLocalServerQuotaPlugin.parseTimestamp(root["generatedAt"] ?? root["updatedAt"])
+    if let outer, now.timeIntervalSince(outer) > snapshotTTL { return [:] }
     if let entries = root["entries"] as? [[String: Any]] {
-      let enabledProviders = (root["enabledProviders"] as? [String]).map { list in
-        Set(list.map { $0.lowercased() })
-      }
-      return parseEntriesArray(
-        entries,
-        enabledSet: enabledProviders,
-        outerDate: outerDate,
-        pluginID: pluginID,
-        snapshotTTL: snapshotTTL,
-        now: now
-      )
+      return parseEntries(entries, enabled: (root["enabledProviders"] as? [String]).map { Set($0.map { $0.lowercased() }) }, outer: outer, pluginID: pluginID, ttl: snapshotTTL, now: now)
     }
-
-    // Schema B: Keyed `providers: { "<id>": { "primary": ..., "secondary": ... } }`
-    if let providers = root["providers"] as? [String: Any] {
-      var result: [String: FuelQuotaPluginSnapshot] = [:]
-      for (rawKey, rawVal) in providers {
-        guard let dict = rawVal as? [String: Any],
-          hasNoProviderError(dict),
-          let canonical = canonicalProviderID(
-            rawProvider: rawKey, rawSource: dict["source"] as? String)
-        else {
-          continue
-        }
-        let itemDate =
-          AntigravityLocalServerQuotaPlugin.parseTimestamp(
-            dict["updatedAt"] ?? dict["generatedAt"])
-          ?? outerDate
-        if let itemDate, now.timeIntervalSince(itemDate) > snapshotTTL {
-          continue
-        }
-        if let snap = parseWindowPair(dict, pluginID: pluginID, observedAt: itemDate, now: now) {
-          result[canonical] = snap
-        }
-      }
-      return result
+    guard let providers = root["providers"] as? [String: Any] else { return [:] }
+    var out: [String: FuelQuotaPluginSnapshot] = [:]
+    for (k, v) in providers {
+      guard let dict = v as? [String: Any], hasNoProviderError(dict), let canon = canonicalProviderID(rawProvider: k, rawSource: dict["source"] as? String) else { continue }
+      let ts = AntigravityLocalServerQuotaPlugin.parseTimestamp(dict["updatedAt"] ?? dict["generatedAt"]) ?? outer
+      if let ts, now.timeIntervalSince(ts) > snapshotTTL { continue }
+      if let snap = parseWindowPair(dict, pluginID: pluginID, observedAt: ts, now: now) { out[canon] = snap }
     }
-
-    return [:]
+    return out
   }
 
   fileprivate static func hasNoProviderError(_ dict: [String: Any]) -> Bool {
-    guard let err = dict["error"] else { return true }
-    if err is NSNull { return true }
-    if let str = err as? String, str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      return true
-    }
-    return false
+    guard let err = dict["error"], !(err is NSNull) else { return true }
+    return (err as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
   }
 
-  private static func parseEntriesArray(
-    _ entries: [[String: Any]],
-    enabledSet: Set<String>?,
-    outerDate: Date?,
-    pluginID: String,
-    snapshotTTL: TimeInterval,
-    now: Date
-  ) -> [String: FuelQuotaPluginSnapshot] {
-    var result: [String: FuelQuotaPluginSnapshot] = [:]
-    for entry in entries {
-      guard hasNoProviderError(entry) else { continue }
-      let rawProvider =
-        (entry["provider"] as? String)
-        ?? (entry["providerID"] as? String)
-        ?? (entry["id"] as? String)
-      guard let rawProvider else { continue }
-      if let enabledSet, !enabledSet.contains(rawProvider.lowercased()) {
-        continue
-      }
-      let rawSource = entry["source"] as? String
-      guard let canonical = canonicalProviderID(rawProvider: rawProvider, rawSource: rawSource)
-      else {
-        continue
-      }
-      let container = (entry["usage"] as? [String: Any]) ?? entry
-      let entryDate =
-        AntigravityLocalServerQuotaPlugin.parseTimestamp(
-          entry["updatedAt"] ?? entry["generatedAt"]
-            ?? container["updatedAt"] ?? container["generatedAt"])
-        ?? outerDate
-      if let entryDate, now.timeIntervalSince(entryDate) > snapshotTTL {
-        continue
-      }
-      if let snap = parseWindowPair(container, pluginID: pluginID, observedAt: entryDate, now: now)
-      {
-        result[canonical] = snap
-      }
+  private static func parseEntries(_ entries: [[String: Any]], enabled: Set<String>?, outer: Date?, pluginID: String, ttl: TimeInterval, now: Date) -> [String: FuelQuotaPluginSnapshot] {
+    var out: [String: FuelQuotaPluginSnapshot] = [:]
+    for e in entries where hasNoProviderError(e) {
+      guard let raw = (e["provider"] as? String) ?? (e["providerID"] as? String) ?? (e["id"] as? String),
+            enabled == nil || enabled!.contains(raw.lowercased()),
+            let canon = canonicalProviderID(rawProvider: raw, rawSource: e["source"] as? String) else { continue }
+      let c = (e["usage"] as? [String: Any]) ?? e
+      let ts = AntigravityLocalServerQuotaPlugin.parseTimestamp(e["updatedAt"] ?? e["generatedAt"] ?? c["updatedAt"] ?? c["generatedAt"]) ?? outer
+      if let ts, now.timeIntervalSince(ts) > ttl { continue }
+      if let snap = parseWindowPair(c, pluginID: pluginID, observedAt: ts, now: now) { out[canon] = snap }
     }
-    return result
+    return out
   }
 
-  /// Maps external provider keys strictly to `codex`, `antigravity`, `gemini_app`, or `claude`.
-  /// Never merges `gemini` with `antigravity`, and explicitly drops deprecated `gemini-cli` sources.
   static func canonicalProviderID(rawProvider: String, rawSource: String?) -> String? {
     let key = rawProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let source = rawSource?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-
+    let src = rawSource?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     switch key {
-    case "codex", "openai-codex":
-      return FuelProviderID.codex
-    case "antigravity", "agy":
-      return FuelProviderID.antigravity
-    case "gemini_app", "gemini-app", "geminiapp":
-      return FuelProviderID.geminiApp
-    case "gemini":
-      if let source,
-        source == "cli" || source == "gemini-cli" || source == "oauth" || source == "api"
-      {
-        return nil
-      }
-      return FuelProviderID.geminiApp
-    case "claude", "claude-code":
-      return FuelProviderID.claude
-    default:
-      return nil
+    case "codex", "openai-codex": return FuelProviderID.codex
+    case "antigravity", "agy": return FuelProviderID.antigravity
+    case "gemini_app", "gemini-app", "geminiapp": return FuelProviderID.geminiApp
+    case "gemini": return ["cli", "gemini-cli", "oauth", "api"].contains(src ?? "") ? nil : FuelProviderID.geminiApp
+    case "claude", "claude-code": return FuelProviderID.claude
+    default: return nil
     }
   }
 
-  fileprivate static func parseWindowPair(
-    _ dict: [String: Any],
-    pluginID: String,
-    observedAt: Date?,
-    now: Date
-  ) -> FuelQuotaPluginSnapshot? {
-    let rawPrimary = dict["primary"] as? [String: Any]
-    let rawSecondary = dict["secondary"] as? [String: Any]
+  fileprivate static func parseWindowPair(_ dict: [String: Any], pluginID: String, observedAt: Date?, now: Date) -> FuelQuotaPluginSnapshot? {
+    let rawP = dict["primary"] as? [String: Any], rawS = dict["secondary"] as? [String: Any]
+    let pMins = (rawP?["windowMinutes"] as? NSNumber)?.intValue ?? (rawP?["window_minutes"] as? NSNumber)?.intValue
+    let sMins = (rawS?["windowMinutes"] as? NSNumber)?.intValue ?? (rawS?["window_minutes"] as? NSNumber)?.intValue
+    var ordP = rawP, ordS = rawS
+    if let pMins, pMins >= 1_440, let sMins, sMins <= 720 { ordP = rawS; ordS = rawP }
+    else if rawS == nil, let pMins, pMins >= 1_440 { ordP = nil; ordS = rawP }
 
-    let pMins =
-      (rawPrimary?["windowMinutes"] as? NSNumber)?.intValue
-      ?? (rawPrimary?["window_minutes"] as? NSNumber)?.intValue
-    let sMins =
-      (rawSecondary?["windowMinutes"] as? NSNumber)?.intValue
-      ?? (rawSecondary?["window_minutes"] as? NSNumber)?.intValue
-
-    // Normalize window order when a provider (such as Antigravity CLI) reports 7d (10080m) in `primary`
-    // and 5h (300m) in `secondary`, so `primaryWindow` is consistently the 5h session window.
-    var orderedPrimary: [String: Any]?
-    var orderedSecondary: [String: Any]?
-    if let pMins, pMins >= 1_440, let sMins, sMins <= 720 {
-      orderedPrimary = rawSecondary
-      orderedSecondary = rawPrimary
-    } else if rawSecondary == nil, let pMins, pMins >= 1_440 {
-      orderedPrimary = nil
-      orderedSecondary = rawPrimary
-    } else {
-      orderedPrimary = rawPrimary
-      orderedSecondary = rawSecondary
-    }
-
-    // Prefer concrete Gemini/primary model buckets in `extraRateWindows` (used by CodexBar 0.17+ for Antigravity)
-    // so an unused 3rd-party `Claude/GPT` secondary bucket does not mask an active `Gemini 5-hour` window.
     if let extras = dict["extraRateWindows"] as? [[String: Any]], !extras.isEmpty {
-      struct ExtraCandidate {
-        let isGemini: Bool
-        let minutes: Int
-        let used: Double
-        let dict: [String: Any]
+      let cands = extras.compactMap { item -> (isGem: Bool, mins: Int, used: Double, dict: [String: Any])? in
+        guard let win = item["window"] as? [String: Any] else { return nil }
+        let mins = (win["windowMinutes"] as? NSNumber)?.intValue ?? (win["window_minutes"] as? NSNumber)?.intValue ?? 0
+        let used = (win["usedPercent"] as? NSNumber)?.doubleValue ?? (win["used_percent"] as? NSNumber)?.doubleValue ?? 0
+        return ("\((item["id"] as? String) ?? "") \((item["title"] as? String) ?? "")".lowercased().contains("gemini"), mins, used, win)
       }
-      var candidates: [ExtraCandidate] = []
-      for item in extras {
-        guard let win = item["window"] as? [String: Any] else { continue }
-        let mins =
-          (win["windowMinutes"] as? NSNumber)?.intValue
-          ?? (win["window_minutes"] as? NSNumber)?.intValue ?? 0
-        let used =
-          (win["usedPercent"] as? NSNumber)?.doubleValue
-          ?? (win["used_percent"] as? NSNumber)?.doubleValue ?? 0
-        let tag = "\((item["id"] as? String) ?? "") \((item["title"] as? String) ?? "")"
-          .lowercased()
-        candidates.append(
-          ExtraCandidate(
-            isGemini: tag.contains("gemini"),
-            minutes: mins,
-            used: used,
-            dict: win
-          )
-        )
+      func best(_ pool: [(isGem: Bool, mins: Int, used: Double, dict: [String: Any])]) -> [String: Any]? {
+        let g = pool.filter(\.isGem)
+        return (g.isEmpty ? pool : g).max(by: { $0.used < $1.used })?.dict
       }
-      func pickBest(_ pool: [ExtraCandidate]) -> [String: Any]? {
-        guard !pool.isEmpty else { return nil }
-        let geminiPool = pool.filter(\.isGemini)
-        let target = geminiPool.isEmpty ? pool : geminiPool
-        return target.max(by: { $0.used < $1.used })?.dict
-      }
-      if let best5h = pickBest(candidates.filter { $0.minutes > 0 && $0.minutes <= 720 }) {
-        orderedPrimary = best5h
-      }
-      if let best7d = pickBest(candidates.filter { $0.minutes >= 1_440 }) {
-        orderedSecondary = best7d
-      }
+      if let b5 = best(cands.filter { $0.mins > 0 && $0.mins <= 720 }) { ordP = b5 }
+      if let b7 = best(cands.filter { $0.mins >= 1_440 }) { ordS = b7 }
     }
-
-    let primary = DualTrackFuelCollector.parseRateWindow(
-      orderedPrimary,
-      defaultLabel: "5h 会话窗口",
-      now: now
-    )
-    let secondary = DualTrackFuelCollector.parseRateWindow(
-      orderedSecondary,
-      defaultLabel: "7d 周限额",
-      now: now
-    )
-    guard primary != nil || secondary != nil else { return nil }
-    return FuelQuotaPluginSnapshot(
-      pluginID: pluginID,
-      primaryWindow: primary,
-      secondaryWindow: secondary,
-      observedAt: observedAt
-    )
+    let p = DualTrackFuelCollector.parseRateWindow(ordP, defaultLabel: "5h 会话窗口", now: now)
+    let s = DualTrackFuelCollector.parseRateWindow(ordS, defaultLabel: "7d 周限额", now: now)
+    return (p != nil || s != nil) ? FuelQuotaPluginSnapshot(pluginID: pluginID, primaryWindow: p, secondaryWindow: s, observedAt: observedAt) : nil
   }
 
-  private func cliCacheFileURL() -> URL {
-    homeDirectory.appendingPathComponent(
-      ".local/state/opl-fleet/fuel-plugins/.codexbar-cli-cache.json")
-  }
-
-  /// Strictly limited to non-TCC user dotfiles (`~/.local/state/...`); NEVER touches `~/Library/Group Containers`
-  /// or `~/Library/Application Support/CodexBar`.
-  public func nonTCCSnapshotCandidatePaths() -> [String] {
-    candidateURLs().map { $0.0.path }
-  }
-
+  private func cliCacheFileURL() -> URL { homeDirectory.appendingPathComponent(".local/state/opl-fleet/fuel-plugins/.codexbar-cli-cache.json") }
+  public func nonTCCSnapshotCandidatePaths() -> [String] { candidateURLs().map(\.0.path) }
   private func candidateURLs() -> [(URL, Bool, TimeInterval)] {
-    var urls: [(URL, Bool, TimeInterval)] = []
-    if let explicitCacheURL {
-      urls.append((explicitCacheURL, true, snapshotTTL))
-    }
-    urls.append(
-      (
-        homeDirectory.appendingPathComponent(".local/state/codexbar/quota.json"),
-        false,
-        snapshotTTL
-      )
-    )
-    // Read `.codexbar-cli-cache.json` refreshed by privileged `OPL Fleet Host` (`com.opl.agent-daemon`)
-    // up to `snapshotTTL` (45m) so unprivileged `OPLFleetAgent.app` never triggers browser/container TCC prompts.
-    urls.append((cliCacheFileURL(), false, snapshotTTL))
-    return urls
-  }
-
-  private static func resolveCLIExecutable(homeDirectory: URL) -> String? {
-    let appRoot = "/" + "Applications"
-    let candidates = [
-      "/opt/homebrew/bin/codexbar",
-      "/usr/local/bin/codexbar",
-      homeDirectory.appendingPathComponent(".local/bin/codexbar").path,
-      "\(appRoot)/CodexBar.app/Contents/Helpers/CodexBarCLI",
+    (explicitCacheURL.map { [($0, true, snapshotTTL)] } ?? []) + [
+      (homeDirectory.appendingPathComponent(".local/state/codexbar/quota.json"), false, snapshotTTL),
+      (cliCacheFileURL(), false, snapshotTTL),
     ]
-    for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
-      return path
-    }
-    return nil
   }
 
-  /// Standalone fallback (only reached when `OPL Fleet Host` cache is absent): queries ONLY non-browser
-  /// CLI/OAuth providers (`codex`, `antigravity`) so unprivileged `OPLFleetAgent.app` NEVER triggers
-  /// macOS cross-app browser profile TCC prompts.
   private static func invokeCodexBarCLI(homeDirectory: URL) -> Data? {
     #if os(macOS)
-      guard let executable = resolveCLIExecutable(homeDirectory: homeDirectory) else {
-        return nil
-      }
-      var mergedEntries: [[String: Any]] = []
-      for safeProvider in ["codex", "antigravity"] {
-        guard
-          let data = runSingleSafeProviderCLI(
-            executable: executable,
-            provider: safeProvider,
-            homeDirectory: homeDirectory
-          ),
-          let parsed = try? JSONSerialization.jsonObject(with: data)
-        else {
-          continue
-        }
-        if let arr = parsed as? [[String: Any]] {
-          mergedEntries.append(contentsOf: arr)
-        } else if let obj = parsed as? [String: Any] {
-          mergedEntries.append(obj)
-        }
-      }
-      guard !mergedEntries.isEmpty else { return nil }
-      return try? JSONSerialization.data(withJSONObject: mergedEntries)
+    let bins = ["/opt/homebrew/bin/codexbar", "/usr/local/bin/codexbar", homeDirectory.appendingPathComponent(".local/bin/codexbar").path, "/Applications/CodexBar.app/Contents/Helpers/CodexBarCLI"]
+    guard let exe = bins.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return nil }
+    var merged: [[String: Any]] = []
+    for p in ["codex", "antigravity"] {
+      guard let data = runBoundedProcess(executable: exe, arguments: ["usage", "--format", "json", "--provider", p], homeDirectory: homeDirectory, timeout: 6.0),
+            let parsed = try? JSONSerialization.jsonObject(with: data) else { continue }
+      if let arr = parsed as? [[String: Any]] { merged += arr }
+      else if let obj = parsed as? [String: Any] { merged.append(obj) }
+    }
+    return merged.isEmpty ? nil : try? JSONSerialization.data(withJSONObject: merged)
     #else
-      return nil
+    return nil
     #endif
   }
-
-  #if os(macOS)
-    private static func runSingleSafeProviderCLI(
-      executable: String,
-      provider: String,
-      homeDirectory: URL
-    ) -> Data? {
-      let proc = Process()
-      proc.executableURL = URL(fileURLWithPath: executable)
-      proc.arguments = ["usage", "--format", "json", "--provider", provider]
-      var env = ProcessInfo.processInfo.environment
-      env["HOME"] = homeDirectory.path
-      env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-      let existingPath = env["PATH"] ?? "/usr/bin:/bin"
-      if !existingPath.contains("/opt/homebrew/bin") {
-        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(existingPath)"
-      }
-      proc.environment = env
-
-      let outPipe = Pipe()
-      proc.standardOutput = outPipe
-      proc.standardError = FileHandle.nullDevice
-
-      let outBox = DataResultBox()
-      let readGroup = DispatchGroup()
-      readGroup.enter()
-      DispatchQueue.global(qos: .utility).async {
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        if !data.isEmpty, data.count <= 1_048_576 {
-          outBox.store(data)
-        }
-        readGroup.leave()
-      }
-
-      let termSema = DispatchSemaphore(value: 0)
-      proc.terminationHandler = { _ in termSema.signal() }
-      do {
-        try proc.run()
-      } catch {
-        try? outPipe.fileHandleForReading.close()
-        return nil
-      }
-
-      if termSema.wait(timeout: .now() + 6.0) == .timedOut {
-        proc.terminate()
-        _ = readGroup.wait(timeout: .now() + 0.5)
-        return nil
-      }
-      _ = readGroup.wait(timeout: .now() + 1.0)
-      return outBox.load()
-    }
-  #endif
-
-  private static func persistCLICacheAtomically(_ data: Data, to targetURL: URL) {
-    let dir = targetURL.deletingLastPathComponent()
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    let tmp = dir.appendingPathComponent(".codexbar-cli-cache.\(UUID().uuidString).tmp")
-    guard (try? data.write(to: tmp, options: [.atomic])) != nil else { return }
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
-    if FileManager.default.fileExists(atPath: targetURL.path) {
-      _ = try? FileManager.default.replaceItemAt(targetURL, withItemAt: tmp)
-    } else {
-      try? FileManager.default.moveItem(at: tmp, to: targetURL)
-    }
-  }
 }
 
-private final class CodexBarCLIMemoCache: @unchecked Sendable {
-  static let shared = CodexBarCLIMemoCache()
-
-  private struct Entry {
-    let snapshots: [String: FuelQuotaPluginSnapshot]
-    let expiresAt: Date
-  }
-
-  private let lock = NSLock()
-  private var entries: [String: Entry] = [:]
-
-  func lookup(key: String, now: Date) -> [String: FuelQuotaPluginSnapshot]? {
-    lock.lock()
-    defer { lock.unlock() }
-    guard let entry = entries[key], now < entry.expiresAt else { return nil }
-    return entry.snapshots
-  }
-
-  func store(
-    key: String,
-    snapshots: [String: FuelQuotaPluginSnapshot],
-    ttl: TimeInterval,
-    now: Date
-  ) {
-    lock.lock()
-    entries[key] = Entry(snapshots: snapshots, expiresAt: now.addingTimeInterval(ttl))
-    lock.unlock()
-  }
-
-  func invalidate(key: String) {
-    lock.lock()
-    entries.removeValue(forKey: key)
-    lock.unlock()
-  }
-}
-
-// MARK: - 3B. Native Codex OAuth Usage Plugin (Read-Only auth.json -> wham/usage, Fail-Open)
+// MARK: - 3B. Native Codex OAuth Usage Plugin
 
 public struct CodexOAuthQuotaPlugin: FuelQuotaPlugin {
+  private static let memo = QuotaMemoCache<FuelQuotaPluginSnapshot?>()
   public let pluginID = "codex-oauth"
   public let supportedProviderIDs: Set<String> = [FuelProviderID.codex]
-
   public let codexHome: URL
   public let refreshInterval: TimeInterval
   public let enableLiveNetworkProbe: Bool
   private let customFetcher: (@Sendable (_ accessToken: String, _ accountID: String?) -> Data?)?
 
-  public init(
-    codexHome: URL,
-    refreshInterval: TimeInterval = 180,
-    enableLiveNetworkProbe: Bool? = nil,
-    customFetcher: (@Sendable (_ accessToken: String, _ accountID: String?) -> Data?)? = nil
-  ) {
+  public init(codexHome: URL, refreshInterval: TimeInterval = 180, enableLiveNetworkProbe: Bool? = nil, customFetcher: (@Sendable (_ accessToken: String, _ accountID: String?) -> Data?)? = nil) {
     self.codexHome = codexHome
     self.refreshInterval = max(30, refreshInterval)
-    let defaultCodexHome = FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent(".codex", isDirectory: true)
-      .standardizedFileURL
-    self.enableLiveNetworkProbe =
-      enableLiveNetworkProbe ?? (codexHome.standardizedFileURL == defaultCodexHome)
+    self.enableLiveNetworkProbe = enableLiveNetworkProbe ?? (codexHome.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true).standardizedFileURL)
     self.customFetcher = customFetcher
   }
 
-  public func invalidateCache() {
-    CodexOAuthMemoCache.shared.invalidate(homeKey: codexHome.standardizedFileURL.path)
+  public func invalidateCache() { Self.memo.invalidate(homePrefix: codexHome.standardizedFileURL.path) }
+  public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    providerID == FuelProviderID.codex ? Self.memo.lookupLastGood(homeKey: codexHome.standardizedFileURL.path, now: now) : nil
   }
 
   public func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
-    guard providerID == FuelProviderID.codex else { return nil }
-    guard customFetcher != nil || enableLiveNetworkProbe else { return nil }
-
-    let authURL = codexHome.appendingPathComponent("auth.json", isDirectory: false)
-    guard FileManager.default.fileExists(atPath: authURL.path),
-      let authData = try? Data(contentsOf: authURL, options: [.mappedIfSafe]),
-      authData.count <= 262_144,
-      let authDict = (try? JSONSerialization.jsonObject(with: authData)) as? [String: Any],
-      let tokens = authDict["tokens"] as? [String: Any],
-      let rawAccess = (tokens["access_token"] as? String)?
-        .trimmingCharacters(in: .whitespacesAndNewlines),
-      !rawAccess.isEmpty
-    else {
-      return nil
-    }
-
-    let rawAccountID = (tokens["account_id"] as? String)?
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    let accountID = (rawAccountID?.isEmpty == false) ? rawAccountID : nil
-
-    let mtimeEpoch =
-      (try? authURL.resourceValues(forKeys: [.contentModificationDateKey]))?
-      .contentModificationDate?.timeIntervalSince1970 ?? 0
-    let cacheKey = "\(codexHome.standardizedFileURL.path)#\(mtimeEpoch)"
-
-    if let cached = CodexOAuthMemoCache.shared.lookup(key: cacheKey, now: now) {
-      return cached.snapshot
-    }
-
-    let responseData: Data?
-    if let customFetcher {
-      responseData = customFetcher(rawAccess, accountID)
-    } else {
-      responseData = Self.fetchWhamUsage(accessToken: rawAccess, accountID: accountID)
-    }
-
-    let snapshot = responseData.flatMap {
-      Self.parseUsageResponseData($0, pluginID: pluginID, now: now)
-    }
+    guard providerID == FuelProviderID.codex, customFetcher != nil || enableLiveNetworkProbe else { return nil }
+    let authURL = codexHome.appendingPathComponent("auth.json")
+    guard let data = try? Data(contentsOf: authURL, options: [.mappedIfSafe]), data.count <= 262_144,
+          let tokens = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["tokens"] as? [String: Any],
+          let access = (tokens["access_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !access.isEmpty else { return nil }
+    let rawAccount = (tokens["account_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let accountID = (rawAccount?.isEmpty == false) ? rawAccount : nil
+    let mtime = (try? authURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970 ?? 0
     let homeKey = codexHome.standardizedFileURL.path
-    CodexOAuthMemoCache.shared.store(
-      key: cacheKey,
-      homeKey: homeKey,
-      snapshot: snapshot,
-      ttl: (snapshot?.hasWindows == true) ? refreshInterval : 60,
-      now: now
-    )
-    return snapshot
-  }
-
-  public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
-    guard providerID == FuelProviderID.codex else { return nil }
-    let homeKey = codexHome.standardizedFileURL.path
-    return CodexOAuthMemoCache.shared.lookupLastGood(homeKey: homeKey, now: now)
-  }
-
-  public static func parseUsageResponseData(
-    _ data: Data,
-    pluginID: String = "codex-oauth",
-    now: Date = Date()
-  ) -> FuelQuotaPluginSnapshot? {
-    guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-      CodexBarQuotaPlugin.hasNoProviderError(root)
-    else {
+    let key = "\(homeKey)#\(mtime)"
+    if let hit = Self.memo.lookup(key: key, now: now) { return hit.value }
+    let respData: Data? = {
+      if let customFetcher { return customFetcher(access, accountID) }
+      #if os(macOS)
+      guard let url = URL(string: "https://chatgpt.com/backend-api/wham/usage") else { return nil }
+      var req = URLRequest(url: url, timeoutInterval: 4.0)
+      req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
+      req.setValue("application/json", forHTTPHeaderField: "Accept")
+      req.setValue("codex-cli", forHTTPHeaderField: "User-Agent")
+      if let accountID { req.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id") }
+      guard let res = syncHTTPFetch(request: req, timeout: 4.0), (200...299).contains(res.statusCode), !res.body.isEmpty else { return nil }
+      return res.body
+      #else
       return nil
-    }
-
-    let rateLimit =
-      (root["rate_limit"] as? [String: Any])
-      ?? (root["rateLimit"] as? [String: Any])
-      ?? root
-
-    let rawPrimary =
-      (rateLimit["primary_window"] as? [String: Any])
-      ?? (rateLimit["primaryWindow"] as? [String: Any])
-      ?? (rateLimit["primary"] as? [String: Any])
-    let rawSecondary =
-      (rateLimit["secondary_window"] as? [String: Any])
-      ?? (rateLimit["secondaryWindow"] as? [String: Any])
-      ?? (rateLimit["secondary"] as? [String: Any])
-
-    let primary = DualTrackFuelCollector.parseRateWindow(
-      rawPrimary,
-      defaultLabel: "5h 会话窗口",
-      now: now
-    )
-    let secondary = DualTrackFuelCollector.parseRateWindow(
-      rawSecondary,
-      defaultLabel: "7d 周限额",
-      now: now
-    )
-    guard primary != nil || secondary != nil else { return nil }
-
-    return FuelQuotaPluginSnapshot(
-      pluginID: pluginID,
-      primaryWindow: primary,
-      secondaryWindow: secondary,
-      observedAt: now,
-      accountHint: (root["plan_type"] as? String) ?? (root["planType"] as? String)
-    )
+      #endif
+    }()
+    let snap = respData.flatMap { Self.parseUsageResponseData($0, pluginID: pluginID, now: now) }
+    Self.memo.store(key: key, value: snap, ttl: snap?.hasWindows == true ? refreshInterval : 60, now: now, homeKey: homeKey, goodSnapshot: snap)
+    return snap
   }
 
-  private static func fetchWhamUsage(accessToken: String, accountID: String?) -> Data? {
-    #if os(macOS)
-      guard let url = URL(string: "https://chatgpt.com/backend-api/wham/usage") else {
-        return nil
-      }
-      var request = URLRequest(url: url, timeoutInterval: 4.0)
-      request.httpMethod = "GET"
-      request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-      request.setValue("application/json", forHTTPHeaderField: "Accept")
-      request.setValue("codex-cli", forHTTPHeaderField: "User-Agent")
-      if let accountID, !accountID.isEmpty {
-        request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id")
-      }
-
-      let config = URLSessionConfiguration.ephemeral
-      config.timeoutIntervalForRequest = 4.0
-      config.timeoutIntervalForResource = 4.5
-      config.waitsForConnectivity = false
-      let session = URLSession(configuration: config)
-      defer { session.finishTasksAndInvalidate() }
-
-      let box = DataResultBox()
-      let sema = DispatchSemaphore(value: 0)
-      let task = session.dataTask(with: request) { data, response, _ in
-        if let http = response as? HTTPURLResponse,
-          (200...299).contains(http.statusCode),
-          let data,
-          !data.isEmpty,
-          data.count <= 1_048_576
-        {
-          box.store(data)
-        }
-        sema.signal()
-      }
-      task.resume()
-      if sema.wait(timeout: .now() + 4.5) == .timedOut {
-        task.cancel()
-        return nil
-      }
-      return box.load()
-    #else
-      return nil
-    #endif
+  public static func parseUsageResponseData(_ data: Data, pluginID: String = "codex-oauth", now: Date = Date()) -> FuelQuotaPluginSnapshot? {
+    guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], CodexBarQuotaPlugin.hasNoProviderError(root) else { return nil }
+    let rl = (root["rate_limit"] as? [String: Any]) ?? (root["rateLimit"] as? [String: Any]) ?? root
+    let p = DualTrackFuelCollector.parseRateWindow((rl["primary_window"] as? [String: Any]) ?? (rl["primaryWindow"] as? [String: Any]) ?? (rl["primary"] as? [String: Any]), defaultLabel: "5h 会话窗口", now: now)
+    let s = DualTrackFuelCollector.parseRateWindow((rl["secondary_window"] as? [String: Any]) ?? (rl["secondaryWindow"] as? [String: Any]) ?? (rl["secondary"] as? [String: Any]), defaultLabel: "7d 周限额", now: now)
+    return (p != nil || s != nil) ? FuelQuotaPluginSnapshot(pluginID: pluginID, primaryWindow: p, secondaryWindow: s, observedAt: now, accountHint: (root["plan_type"] as? String) ?? (root["planType"] as? String)) : nil
   }
 }
 
-private final class CodexOAuthMemoCache: @unchecked Sendable {
-  static let shared = CodexOAuthMemoCache()
-
-  private struct Entry {
-    let snapshot: FuelQuotaPluginSnapshot?
-    let expiresAt: Date
-  }
-
-  private let lock = NSLock()
-  private var entries: [String: Entry] = [:]
-  private var lastGoodByHome: [String: (snapshot: FuelQuotaPluginSnapshot, observedAt: Date)] = [:]
-
-  func lookup(key: String, now: Date) -> (snapshot: FuelQuotaPluginSnapshot?, hit: Bool)? {
-    lock.lock()
-    defer { lock.unlock() }
-    guard let entry = entries[key], now < entry.expiresAt else { return nil }
-    return (entry.snapshot, true)
-  }
-
-  func store(
-    key: String,
-    homeKey: String,
-    snapshot: FuelQuotaPluginSnapshot?,
-    ttl: TimeInterval,
-    now: Date
-  ) {
-    lock.lock()
-    entries[key] = Entry(snapshot: snapshot, expiresAt: now.addingTimeInterval(ttl))
-    if let snapshot, snapshot.hasWindows {
-      lastGoodByHome[homeKey] = (snapshot, now)
-    }
-    lock.unlock()
-  }
-
-  func lookupLastGood(
-    homeKey: String,
-    now: Date,
-    maxAge: TimeInterval = maxStaleSnapshotAgeSeconds
-  ) -> FuelQuotaPluginSnapshot? {
-    lock.lock()
-    defer { lock.unlock() }
-    guard let entry = lastGoodByHome[homeKey] else { return nil }
-    guard now.timeIntervalSince(entry.observedAt) <= maxAge else { return nil }
-    guard !entry.snapshot.hasAllWindowsExpired(at: now) else { return nil }
-    return entry.snapshot.withStaleState(isStale: true, now: now)
-  }
-
-  func invalidate(homeKey: String) {
-    let prefix = homeKey + "#"
-    lock.lock()
-    entries = entries.filter { !$0.key.hasPrefix(prefix) && $0.key != homeKey }
-    lock.unlock()
-  }
-}
-
-// MARK: - 3C. Native Gemini App Web Quota Plugin (Safari / Optional Header -> GEMINI_WEB_GRAPHQL)
+// MARK: - 3C. Native Gemini App Web Quota Plugin
 
 public struct GeminiWebQuotaPlugin: FuelQuotaPlugin {
+  private static let memo = QuotaMemoCache<FuelQuotaPluginSnapshot?>()
   public static let querySignature = "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg="
-  public static let queryVariablesJSON =
-    #"{"includeUsageLimits":true,"g1Request":{"entrypoints":["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER"]},"workspaceRequest":{"recommendationsForSurfaceRequests":[]}}"#
+  public static let queryVariablesJSON = #"{"includeUsageLimits":true,"g1Request":{"entrypoints":["GEMINI_USAGE_SETTINGS_UPGRADE_BANNER"]},"workspaceRequest":{"recommendationsForSurfaceRequests":[]}}"#
 
   public enum GraphQLParseOutcome: Equatable, Sendable {
-    case ok(FuelQuotaPluginSnapshot)
-    case retryNextAccount
-    case signedOut
-    case invalid
+    case ok(FuelQuotaPluginSnapshot), retryNextAccount, signedOut, invalid
   }
 
   public let pluginID = "gemini-web"
   public let supportedProviderIDs: Set<String> = [FuelProviderID.geminiApp]
-
   public let homeDirectory: URL
   public let refreshInterval: TimeInterval
   public let enableLiveNetworkProbe: Bool
-  private let customFetcher:
-    (@Sendable (_ prefix: String, _ cookieHeader: String) -> (
-      statusCode: Int, location: String?, body: Data
-    )?)?
+  private let customFetcher: (@Sendable (_ prefix: String, _ cookieHeader: String) -> (statusCode: Int, location: String?, body: Data)?)?
 
   public init(
     homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
     refreshInterval: TimeInterval = 180,
     enableLiveNetworkProbe: Bool? = nil,
-    customFetcher: (
-      @Sendable (_ prefix: String, _ cookieHeader: String) -> (
-        statusCode: Int, location: String?, body: Data
-      )?
-    )? = nil
+    customFetcher: (@Sendable (_ prefix: String, _ cookieHeader: String) -> (statusCode: Int, location: String?, body: Data)?)? = nil
   ) {
     self.homeDirectory = homeDirectory
     self.refreshInterval = max(30, refreshInterval)
-    let isDefaultHome =
-      homeDirectory.standardizedFileURL
-      == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
-    self.enableLiveNetworkProbe = enableLiveNetworkProbe ?? isDefaultHome
+    self.enableLiveNetworkProbe = enableLiveNetworkProbe ?? (homeDirectory.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL)
     self.customFetcher = customFetcher
   }
 
-  public func invalidateCache() {
-    GeminiWebMemoCache.shared.invalidate(homeKey: homeDirectory.standardizedFileURL.path)
+  public func invalidateCache() { Self.memo.invalidate(homePrefix: homeDirectory.standardizedFileURL.path) }
+  public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
+    providerID == FuelProviderID.geminiApp ? Self.memo.lookupLastGood(homeKey: homeDirectory.standardizedFileURL.path, now: now) : nil
   }
 
   public func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
-    guard providerID == FuelProviderID.geminiApp else { return nil }
-    guard customFetcher != nil || enableLiveNetworkProbe else { return nil }
-
+    guard providerID == FuelProviderID.geminiApp, customFetcher != nil || enableLiveNetworkProbe else { return nil }
     let homeKey = homeDirectory.standardizedFileURL.path
-    let cookieFingerprint = resolveCookieSourceFingerprint()
-    let cacheKey = "\(homeKey)#\(cookieFingerprint)"
-    if let cached = GeminiWebMemoCache.shared.lookup(key: cacheKey, now: now) {
-      if let snap = cached.snapshot, snap.hasWindows {
-        return snap.withStaleState(isStale: snap.isStale, now: now)
-      }
-      if !cached.signedOut,
-        let stale = GeminiWebMemoCache.shared.lookupLastGood(homeKey: homeKey, now: now)
-      {
-        return stale
-      }
-      return nil
+    let key = "\(homeKey)#\(cookieFingerprint())"
+    if let cached = Self.memo.lookup(key: key, now: now) {
+      if let snap = cached.value, snap.hasWindows { return snap.withStaleState(isStale: snap.isStale, now: now) }
+      return cached.signedOut ? nil : Self.memo.lookupLastGood(homeKey: homeKey, now: now)
     }
+    guard let cookieHeader = resolveCookieHeader() else { return nil }
 
-    guard let cookieHeader = resolveCookieHeader() else {
-      return nil
-    }
-
-    var resolved: FuelQuotaPluginSnapshot?
-    var explicitSignedOut = false
-    var backoffSeconds: TimeInterval = 5 * 60
-
+    var resolved: FuelQuotaPluginSnapshot?, signedOut = false, backoff: TimeInterval = 300
     for prefix in ["", "/u/1", "/u/2", "/u/3"] {
-      let response: (statusCode: Int, location: String?, body: Data)?
-      if let customFetcher {
-        response = customFetcher(prefix, cookieHeader)
-      } else {
-        response = Self.fetchUsageGraphQL(prefix: prefix, cookieHeader: cookieHeader)
-      }
-      guard let response else { break }
-
-      if (300...399).contains(response.statusCode) {
-        let loc = (response.location ?? "").lowercased()
-        if loc.contains("google.com/sorry") {
-          backoffSeconds = 15 * 60
-          NSLog("[fuel-sync] gemini_app: %@", "verification_required")
-        } else if loc.contains("accounts.google.com") {
-          explicitSignedOut = true
-          NSLog("[fuel-sync] gemini_app: %@", "signed_out_redirect")
-        } else {
-          NSLog("[fuel-sync] gemini_app: http_%ld", response.statusCode)
-        }
+      guard let res = customFetcher?(prefix, cookieHeader) ?? Self.fetchUsageGraphQL(prefix: prefix, cookieHeader: cookieHeader) else { break }
+      if (300...399).contains(res.statusCode) {
+        let loc = (res.location ?? "").lowercased()
+        if loc.contains("google.com/sorry") { backoff = 900 }
+        else if loc.contains("accounts.google.com") { signedOut = true }
         break
       }
-
-      if response.statusCode == 429 {
-        backoffSeconds = 15 * 60
-        NSLog("[fuel-sync] gemini_app: http_%ld", response.statusCode)
-        break
-      }
-
-      guard response.statusCode == 200 else {
-        NSLog("[fuel-sync] gemini_app: http_%ld", response.statusCode)
-        break
-      }
-
-      if let text = String(data: response.body, encoding: .utf8),
-        text.drop(while: \.isWhitespace).first == "<"
-      {
-        NSLog("[fuel-sync] gemini_app: %@", "html_login_page")
-        break
-      }
-
-      switch Self.parseGraphQLResponseData(response.body, pluginID: pluginID, now: now) {
-      case .ok(let snap):
-        resolved = snap
-      case .retryNextAccount:
-        continue
-      case .signedOut:
-        explicitSignedOut = true
-        NSLog("[fuel-sync] gemini_app: %@", "viewer_null")
-      case .invalid:
-        NSLog("[fuel-sync] gemini_app: %@", "no_pools")
+      if res.statusCode == 429 { backoff = 900; break }
+      guard res.statusCode == 200, String(data: res.body, encoding: .utf8)?.drop(while: \.isWhitespace).first != "<" else { break }
+      switch Self.parseGraphQLResponseData(res.body, pluginID: pluginID, now: now) {
+      case .ok(let snap): resolved = snap
+      case .retryNextAccount: continue
+      case .signedOut: signedOut = true
+      case .invalid: break
       }
       break
     }
 
     if let resolved, resolved.hasWindows {
-      GeminiWebMemoCache.shared.storeSuccess(
-        key: cacheKey,
-        homeKey: homeKey,
-        snapshot: resolved,
-        ttl: refreshInterval,
-        now: now
-      )
-      if customFetcher == nil {
-        Self.persistSidecarAtomically(snapshot: resolved, homeDirectory: homeDirectory, now: now)
-      }
+      Self.memo.store(key: key, value: resolved, ttl: refreshInterval, now: now, homeKey: homeKey, goodSnapshot: resolved)
+      if customFetcher == nil { persistSidecar(resolved, now: now) }
       return resolved
     }
-
-    if explicitSignedOut {
-      GeminiWebMemoCache.shared.clearLastGood(
-        key: cacheKey,
-        homeKey: homeKey,
-        ttl: backoffSeconds,
-        now: now
-      )
-      return nil
-    }
-
-    GeminiWebMemoCache.shared.storeFailureBackoff(key: cacheKey, ttl: backoffSeconds, now: now)
-    return GeminiWebMemoCache.shared.lookupLastGood(homeKey: homeKey, now: now)
+    Self.memo.store(key: key, value: nil, ttl: backoff, now: now, signedOut: signedOut, homeKey: homeKey)
+    return signedOut ? nil : Self.memo.lookupLastGood(homeKey: homeKey, now: now)
   }
 
-  public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
-    guard providerID == FuelProviderID.geminiApp else { return nil }
-    let homeKey = homeDirectory.standardizedFileURL.path
-    return GeminiWebMemoCache.shared.lookupLastGood(homeKey: homeKey, now: now)
-  }
-
-  private static func persistSidecarAtomically(
-    snapshot: FuelQuotaPluginSnapshot,
-    homeDirectory: URL,
-    now: Date
-  ) {
-    let dir = SidecarDirectoryQuotaPlugin.defaultDirectoryURL(homeDirectory: homeDirectory)
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-
+  private func persistSidecar(_ snap: FuelQuotaPluginSnapshot, now: Date) {
     let iso = ISO8601DateFormatter()
-    func encodeWindow(_ win: SubscriptionRateWindow?, defaultMinutes: Int) -> [String: Any]? {
-      guard let win else { return nil }
-      var obj: [String: Any] = [
-        "windowMinutes": defaultMinutes,
-        "usedPercent": win.usedPercent,
-      ]
-      if let resetsAt = win.resetsAt {
-        obj["resetsAt"] = iso.string(from: resetsAt)
-      }
-      return obj
+    func enc(_ w: SubscriptionRateWindow?, _ mins: Int) -> [String: Any]? {
+      guard let w else { return nil }
+      var o: [String: Any] = ["windowMinutes": mins, "usedPercent": w.usedPercent]
+      if let r = w.resetsAt { o["resetsAt"] = iso.string(from: r) }
+      return o
     }
-
-    var payload: [String: Any] = [
-      "schema": "opl.fleet.fuel.sidecar.v1",
-      "provider": FuelProviderID.geminiApp,
-      "updatedAt": iso.string(from: snapshot.observedAt ?? now),
-    ]
-    if let p = encodeWindow(snapshot.primaryWindow, defaultMinutes: 300) {
-      payload["primary"] = p
-    }
-    if let s = encodeWindow(snapshot.secondaryWindow, defaultMinutes: 10_080) {
-      payload["secondary"] = s
-    }
-
-    guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-    let targetURL = dir.appendingPathComponent("gemini_app.json")
-    let tmpURL = dir.appendingPathComponent(".gemini_app.\(UUID().uuidString).tmp")
-    guard (try? data.write(to: tmpURL, options: [.atomic])) != nil else { return }
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmpURL.path)
-    if FileManager.default.fileExists(atPath: targetURL.path) {
-      _ = try? FileManager.default.replaceItemAt(targetURL, withItemAt: tmpURL)
-    } else {
-      try? FileManager.default.moveItem(at: tmpURL, to: targetURL)
+    var payload: [String: Any] = ["schema": "opl.fleet.fuel.sidecar.v1", "provider": FuelProviderID.geminiApp, "updatedAt": iso.string(from: snap.observedAt ?? now)]
+    if let p = enc(snap.primaryWindow, 300) { payload["primary"] = p }
+    if let s = enc(snap.secondaryWindow, 10_080) { payload["secondary"] = s }
+    if let data = try? JSONSerialization.data(withJSONObject: payload) {
+      writeAtomicFile0600(data, to: SidecarDirectoryQuotaPlugin.defaultDirectoryURL(homeDirectory: homeDirectory).appendingPathComponent("gemini_app.json"))
     }
   }
 
-  private func resolvedHeaderFileURL() -> URL {
-    let envHeader = ProcessInfo.processInfo.environment["OPL_GEMINI_APP_HEADER_FILE"]?
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    if let envHeader, !envHeader.isEmpty {
-      return URL(fileURLWithPath: NSString(string: envHeader).expandingTildeInPath)
+  private func headerURL() -> URL {
+    if let env = ProcessInfo.processInfo.environment["OPL_GEMINI_APP_HEADER_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !env.isEmpty {
+      return URL(fileURLWithPath: NSString(string: env).expandingTildeInPath)
     }
     return homeDirectory.appendingPathComponent(".config/opl-fleet/gemini-app-header.txt")
   }
 
-  private func resolveCookieSourceFingerprint() -> String {
-    let headerURL = resolvedHeaderFileURL()
-    if FileManager.default.fileExists(atPath: headerURL.path),
-      let vals = try? headerURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
-      let size = vals.fileSize,
-      size > 0
-    {
-      let mtime = vals.contentModificationDate?.timeIntervalSince1970 ?? 0
-      return "header:\(mtime):\(size)"
-    }
+  private func safariCookiesURL() -> URL {
+    homeDirectory.appendingPathComponent("Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies")
+  }
 
-    if Self.hasSilentFullDiskAccess(homeDirectory: homeDirectory) {
-      let safariCookiesURL = homeDirectory.appendingPathComponent(
-        "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"
-      )
-      if FileManager.default.fileExists(atPath: safariCookiesURL.path),
-        let vals = try? safariCookiesURL.resourceValues(
-          forKeys: [.contentModificationDateKey, .fileSizeKey]
-        ),
-        let size = vals.fileSize,
-        size > 0,
-        size <= 16 * 1024 * 1024
-      {
-        let mtime = vals.contentModificationDate?.timeIntervalSince1970 ?? 0
-        return "safari:\(mtime):\(size)"
-      }
+  private func cookieFingerprint() -> String {
+    let h = headerURL()
+    if let v = try? h.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]), (v.fileSize ?? 0) > 0 {
+      return "header:\(v.contentModificationDate?.timeIntervalSince1970 ?? 0):\(v.fileSize!)"
+    }
+    if Self.hasSilentFullDiskAccess(homeDirectory: homeDirectory),
+       let v = try? safariCookiesURL().resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+       let sz = v.fileSize, sz > 0, sz <= 16 * 1024 * 1024 {
+      return "safari:\(v.contentModificationDate?.timeIntervalSince1970 ?? 0):\(sz)"
     }
     return "none"
   }
 
   private func resolveCookieHeader() -> String? {
-    let headerURL = resolvedHeaderFileURL()
-    if FileManager.default.fileExists(atPath: headerURL.path),
-      let text = (try? String(contentsOf: headerURL, encoding: .utf8))?
-        .trimmingCharacters(in: .whitespacesAndNewlines),
-      !text.isEmpty
-    {
-      return text
-    }
-
-    guard Self.hasSilentFullDiskAccess(homeDirectory: homeDirectory) else {
-      return nil
-    }
-    let safariCookiesURL = homeDirectory.appendingPathComponent(
-      "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"
-    )
-    guard FileManager.default.fileExists(atPath: safariCookiesURL.path),
-      let vals = try? safariCookiesURL.resourceValues(forKeys: [.fileSizeKey]),
-      (vals.fileSize ?? 0) <= 16 * 1024 * 1024,
-      let cookieData = try? Data(contentsOf: safariCookiesURL, options: [.mappedIfSafe])
-    else {
-      return nil
-    }
-    let extracted = Self.parseSafariBinaryCookies(cookieData)
-    if extracted == nil {
-      NSLog("[fuel-sync] gemini_app: %@", "no_safari_google_session")
-    }
-    return extracted
+    if let text = (try? String(contentsOf: headerURL(), encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { return text }
+    guard Self.hasSilentFullDiskAccess(homeDirectory: homeDirectory),
+          let v = try? safariCookiesURL().resourceValues(forKeys: [.fileSizeKey]), (v.fileSize ?? 0) <= 16 * 1024 * 1024,
+          let data = try? Data(contentsOf: safariCookiesURL(), options: [.mappedIfSafe]) else { return nil }
+    return Self.parseSafariBinaryCookies(data)
   }
 
-  public static func hasSilentFullDiskAccess(
-    homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-  ) -> Bool {
+  public static func hasSilentFullDiskAccess(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
     #if os(macOS)
-      let candidates = [
-        "/Library/Application Support/com.apple.TCC/TCC.db",
-        homeDirectory.appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db")
-          .path,
-      ]
-      for path in candidates {
-        let fd = open(path, O_RDONLY)
-        if fd >= 0 {
-          close(fd)
-          return true
-        }
-      }
-      return false
-    #else
-      return false
+    for path in ["/Library/Application Support/com.apple.TCC/TCC.db", homeDirectory.appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db").path] {
+      let fd = open(path, O_RDONLY)
+      if fd >= 0 { close(fd); return true }
+    }
     #endif
+    return false
   }
 
-  public static func parseSafariBinaryCookies(
-    _ data: Data,
-    domainSuffixes: [String] = ["google.com", "gemini.google.com"],
-    now: Date = Date()
-  ) -> String? {
+  public static func parseSafariBinaryCookies(_ data: Data, domainSuffixes: [String] = ["google.com", "gemini.google.com"], now: Date = Date()) -> String? {
     let bytes = [UInt8](data)
-    guard bytes.count >= 8,
-      bytes[0] == 0x63, bytes[1] == 0x6F, bytes[2] == 0x6F, bytes[3] == 0x6B  // "cook"
-    else {
-      return nil
-    }
-
-    @inline(__always)
-    func u32BE(_ off: Int) -> Int? {
-      guard off >= 0, off + 4 <= bytes.count else { return nil }
-      let v =
-        (UInt32(bytes[off]) << 24)
-        | (UInt32(bytes[off + 1]) << 16)
-        | (UInt32(bytes[off + 2]) << 8)
-        | UInt32(bytes[off + 3])
-      return Int(exactly: v)
-    }
-
-    @inline(__always)
-    func u32LE(_ off: Int) -> Int? {
-      guard off >= 0, off + 4 <= bytes.count else { return nil }
-      let v =
-        UInt32(bytes[off])
-        | (UInt32(bytes[off + 1]) << 8)
-        | (UInt32(bytes[off + 2]) << 16)
-        | (UInt32(bytes[off + 3]) << 24)
-      return Int(exactly: v)
-    }
-
-    @inline(__always)
-    func f64LE(_ off: Int) -> Double? {
-      guard off >= 0, off + 8 <= bytes.count else { return nil }
-      var raw: UInt64 = 0
-      for i in 0..<8 {
-        raw |= UInt64(bytes[off + i]) << (8 * i)
-      }
+    guard bytes.count >= 8, bytes[0] == 0x63, bytes[1] == 0x6F, bytes[2] == 0x6F, bytes[3] == 0x6B else { return nil }
+    func u32BE(_ o: Int) -> Int? { guard o >= 0, o + 4 <= bytes.count else { return nil }; return Int((UInt32(bytes[o]) << 24) | (UInt32(bytes[o+1]) << 16) | (UInt32(bytes[o+2]) << 8) | UInt32(bytes[o+3])) }
+    func u32LE(_ o: Int) -> Int? { guard o >= 0, o + 4 <= bytes.count else { return nil }; return Int(UInt32(bytes[o]) | (UInt32(bytes[o+1]) << 8) | (UInt32(bytes[o+2]) << 16) | (UInt32(bytes[o+3]) << 24)) }
+    func f64LE(_ o: Int) -> Double? {
+      guard o >= 0, o + 8 <= bytes.count else { return nil }
+      var raw: UInt64 = 0; for i in 0..<8 { raw |= UInt64(bytes[o+i]) << (8 * i) }
       return Double(bitPattern: raw)
     }
-
-    @inline(__always)
-    func cString(_ start: Int, limit: Int) -> String? {
-      guard start >= 0, start < limit, limit <= bytes.count else { return nil }
-      var end = start
-      while end < limit && bytes[end] != 0 {
-        end += 1
-      }
-      return String(bytes: bytes[start..<end], encoding: .utf8)
+    func cStr(_ s: Int, _ lim: Int) -> String? {
+      guard s >= 0, s < lim, lim <= bytes.count else { return nil }
+      var e = s; while e < lim && bytes[e] != 0 { e += 1 }
+      return String(bytes: bytes[s..<e], encoding: .utf8)
     }
-
-    guard let numPages = u32BE(4),
-      numPages > 0, numPages <= 4096,
-      8 + numPages * 4 <= bytes.count
-    else {
-      return nil
-    }
-
-    let suffixes: [String] = domainSuffixes.compactMap { raw in
-      var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-      while trimmed.hasPrefix(".") { trimmed.removeFirst() }
-      return trimmed.isEmpty ? nil : trimmed
-    }
-    guard !suffixes.isEmpty else { return nil }
-
-    let allowedDomains = Set(suffixes)
-    func domainMatchScore(_ rawDomain: String) -> Int? {
-      var norm = rawDomain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-      while norm.hasPrefix(".") { norm.removeFirst() }
-      guard !norm.isEmpty, allowedDomains.contains(norm) else { return nil }
-      return norm.count
-    }
-
-    let macEpochOffsetSec = 978_307_200.0
-    let nowUnix = now.timeIntervalSince1970
-    var order: [String] = []
-    var selected: [String: (score: Int, createdMac: Double, value: String)] = [:]
-    var cursor = 8 + numPages * 4
-
+    guard let numPages = u32BE(4), numPages > 0, numPages <= 4096, 8 + numPages * 4 <= bytes.count else { return nil }
+    let allowed = Set(domainSuffixes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) }.filter { !$0.isEmpty })
+    guard !allowed.isEmpty else { return nil }
+    let macEpoch = 978_307_200.0, nowUnix = now.timeIntervalSince1970
+    var order: [String] = [], selected: [String: (score: Int, created: Double, val: String)] = [:], cursor = 8 + numPages * 4
     for p in 0..<numPages {
       guard let pageSize = u32BE(8 + p * 4) else { return nil }
-      let pageStart = cursor
-      let pageEnd = pageStart + pageSize
-      cursor = pageEnd
-      guard pageSize >= 8, pageEnd <= bytes.count else { return nil }
-      guard let numCookies = u32LE(pageStart + 4),
-        numCookies <= 8192,
-        8 + numCookies * 4 <= pageSize
-      else {
-        continue
-      }
-
-      for c in 0..<numCookies {
-        guard let relOffset = u32LE(pageStart + 8 + c * 4) else { continue }
-        let co = pageStart + relOffset
-        guard co >= pageStart, co + 56 <= pageEnd else { continue }
-
-        let cookieSize = u32LE(co) ?? 0
-        let cookieEnd = (cookieSize >= 56 && co + cookieSize <= pageEnd) ? co + cookieSize : pageEnd
-
-        if let expMac = f64LE(co + 40),
-          expMac.isFinite, expMac > 0, expMac + macEpochOffsetSec < nowUnix
-        {
-          continue
-        }
-        let createdMac: Double
-        if let rawCre = f64LE(co + 48), rawCre.isFinite, rawCre > 0 {
-          createdMac = rawCre
-        } else {
-          createdMac = 0
-        }
-
-        guard let relURL = u32LE(co + 16),
-          let relName = u32LE(co + 20),
-          let relPath = u32LE(co + 24),
-          let relVal = u32LE(co + 28),
-          let domain = cString(co + relURL, limit: cookieEnd),
-          let score = domainMatchScore(domain)
-        else {
-          continue
-        }
-
-        let cookiePath: String
-        if relPath >= 56, co + relPath < cookieEnd {
-          cookiePath = (cString(co + relPath, limit: cookieEnd) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        } else {
-          cookiePath = ""
-        }
-        if !cookiePath.isEmpty,
-          cookiePath != "/",
-          !cookiePath.hasPrefix("/_"),
-          !cookiePath.hasPrefix("/usage")
-        {
-          continue
-        }
-
-        guard let rawName = cString(co + relName, limit: cookieEnd),
-          let value = cString(co + relVal, limit: cookieEnd)
-        else {
-          continue
-        }
-        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty,
-          !name.contains(where: { $0 == "\r" || $0 == "\n" || $0 == ";" || $0 == "=" }),
-          !value.contains(where: { $0 == "\r" || $0 == "\n" || $0 == ";" })
-        else {
-          continue
-        }
-
-        if let prev = selected[name] {
-          if score > prev.score || (score == prev.score && createdMac >= prev.createdMac) {
-            selected[name] = (score, createdMac, value)
-          }
-        } else {
-          order.append(name)
-          selected[name] = (score, createdMac, value)
-        }
+      let ps = cursor, pe = ps + pageSize; cursor = pe
+      guard pageSize >= 8, pe <= bytes.count, let count = u32LE(ps + 4), count <= 8192, 8 + count * 4 <= pageSize else { continue }
+      for c in 0..<count {
+        guard let rel = u32LE(ps + 8 + c * 4) else { continue }
+        let co = ps + rel; guard co >= ps, co + 56 <= pe else { continue }
+        let ce = ((u32LE(co) ?? 0) >= 56 && co + (u32LE(co) ?? 0) <= pe) ? co + (u32LE(co) ?? 0) : pe
+        if let exp = f64LE(co + 40), exp.isFinite, exp > 0, exp + macEpoch < nowUnix { continue }
+        let cre = f64LE(co + 48).flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 0
+        guard let ru = u32LE(co+16), let rn = u32LE(co+20), let rp = u32LE(co+24), let rv = u32LE(co+28),
+              let dom = cStr(co+ru, ce)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              allowed.contains(dom) else { continue }
+        let cpath = (rp >= 56 && co + rp < ce) ? (cStr(co+rp, ce) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        if !cpath.isEmpty && cpath != "/" && !cpath.hasPrefix("/_") && !cpath.hasPrefix("/usage") { continue }
+        guard let name = cStr(co+rn, ce)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+              let val = cStr(co+rv, ce), !name.contains(where: { "\r\n;=".contains($0) }), !val.contains(where: { "\r\n;".contains($0) }) else { continue }
+        if let prev = selected[name] { if dom.count > prev.score || (dom.count == prev.score && cre >= prev.created) { selected[name] = (dom.count, cre, val) } }
+        else { order.append(name); selected[name] = (dom.count, cre, val) }
       }
     }
-
-    guard selected["__Secure-1PSID"] != nil || selected["SID"] != nil else {
-      return nil
-    }
-    return order.compactMap { name in
-      selected[name].map { "\(name)=\($0.value)" }
-    }.joined(separator: "; ")
+    guard selected["__Secure-1PSID"] != nil || selected["SID"] != nil else { return nil }
+    return order.compactMap { n in selected[n].map { "\(n)=\($0.val)" } }.joined(separator: "; ")
   }
 
-  fileprivate static func extractBalancedJSONObjects(from raw: String) -> [Any] {
-    let chars = Array(raw)
-    let count = chars.count
-    var results: [Any] = []
-    var i = 0
-    while i < count {
-      let ch = chars[i]
-      guard ch == "{" || ch == "[" else {
-        i += 1
-        continue
-      }
-      var depth = 0
-      var inString = false
-      var escaped = false
-      var endIdx: Int?
-      for j in i..<count {
-        let c = chars[j]
-        if inString {
-          if escaped {
-            escaped = false
-          } else if c == "\\" {
-            escaped = true
-          } else if c == "\"" {
-            inString = false
-          }
-          continue
-        }
-        if c == "\"" {
-          inString = true
-        } else if c == "{" || c == "[" {
-          depth += 1
-        } else if c == "}" || c == "]" {
-          depth -= 1
-          if depth == 0 {
-            endIdx = j + 1
-            break
-          }
-        }
-      }
-      guard let endIdx else { break }
-      let slice = String(chars[i..<endIdx])
-      if let parsed = try? JSONSerialization.jsonObject(with: Data(slice.utf8)) {
-        results.append(parsed)
-        i = endIdx
-      } else {
-        i += 1
-      }
-    }
-    return results
-  }
-
-  fileprivate static func extractGraphQLChunks(from text: String) -> [[String: Any]] {
+  private static func extractGraphQLChunks(from text: String) -> [[String: Any]] {
     var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    if cleaned.hasPrefix(")]}'") {
-      cleaned = String(cleaned.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    if cleaned.hasPrefix(")]}'") { cleaned = String(cleaned.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines) }
     guard !cleaned.isEmpty else { return [] }
-
-    var topValues: [Any] = []
-    if let single = try? JSONSerialization.jsonObject(with: Data(cleaned.utf8)) {
-      topValues.append(single)
-    } else {
-      let strippedLines = cleaned
-        .components(separatedBy: .newlines)
-        .map { line -> String in
-          let trimmed = line.trimmingCharacters(in: .whitespaces)
-          if trimmed.hasPrefix(")]}'") {
-            return String(trimmed.dropFirst(4))
-          }
-          return line
+    var values: [Any] = []
+    if let single = try? JSONSerialization.jsonObject(with: Data(cleaned.utf8)) { values.append(single) }
+    else {
+      let chars = Array(cleaned.components(separatedBy: .newlines).map { let t = $0.trimmingCharacters(in: .whitespaces); return t.hasPrefix(")]}'") ? String(t.dropFirst(4)) : $0 }.joined(separator: "\n"))
+      var i = 0
+      while i < chars.count {
+        guard chars[i] == "{" || chars[i] == "[" else { i += 1; continue }
+        var depth = 0, inStr = false, esc = false, endIdx: Int?
+        for j in i..<chars.count {
+          let c = chars[j]
+          if inStr { if esc { esc = false } else if c == "\\" { esc = true } else if c == "\"" { inStr = false }; continue }
+          if c == "\"" { inStr = true } else if c == "{" || c == "[" { depth += 1 } else if c == "}" || c == "]" { depth -= 1; if depth == 0 { endIdx = j + 1; break } }
         }
-        .joined(separator: "\n")
-      topValues.append(contentsOf: extractBalancedJSONObjects(from: strippedLines))
+        guard let endIdx else { break }
+        if let parsed = try? JSONSerialization.jsonObject(with: Data(String(chars[i..<endIdx]).utf8)) { values.append(parsed); i = endIdx } else { i += 1 }
+      }
     }
-
     var chunks: [[String: Any]] = []
-    func appendChunk(_ raw: Any) {
-      guard let dict = raw as? [String: Any] else { return }
-      chunks.append(dict)
-      if let incremental = dict["incremental"] as? [[String: Any]] {
-        chunks.append(contentsOf: incremental)
-      }
+    func push(_ raw: Any) {
+      guard let d = raw as? [String: Any] else { return }
+      chunks.append(d); if let inc = d["incremental"] as? [[String: Any]] { chunks += inc }
     }
-    for value in topValues {
-      if let arr = value as? [Any] {
-        for item in arr { appendChunk(item) }
-      } else {
-        appendChunk(value)
-      }
-    }
+    for v in values { if let arr = v as? [Any] { arr.forEach(push) } else { push(v) } }
     return chunks
   }
 
-  public static func parseGraphQLResponseData(
-    _ data: Data,
-    pluginID: String = "gemini-web",
-    now: Date = Date()
-  ) -> GraphQLParseOutcome {
-    guard let text = String(data: data, encoding: .utf8) else {
-      return .invalid
-    }
+  public static func parseGraphQLResponseData(_ data: Data, pluginID: String = "gemini-web", now: Date = Date()) -> GraphQLParseOutcome {
+    guard let text = String(data: data, encoding: .utf8) else { return .invalid }
     let chunks = extractGraphQLChunks(from: text)
-    guard !chunks.isEmpty else {
-      return .invalid
-    }
-
-    let viewerChunks = chunks.filter {
-      ($0["data"] as? [String: Any])?.keys.contains("viewer") == true
-    }
-    let hasDeferredViewerPath = chunks.contains { chunk in
-      guard let path = chunk["path"] as? [Any], let first = path.first as? String else {
-        return false
-      }
-      return first == "viewer"
-    }
-    guard !viewerChunks.isEmpty || hasDeferredViewerPath else {
-      return .invalid
-    }
-
+    let viewerChunks = chunks.filter { ($0["data"] as? [String: Any])?.keys.contains("viewer") == true }
+    let hasDeferred = chunks.contains { ($0["path"] as? [Any])?.first as? String == "viewer" }
+    guard !chunks.isEmpty, !viewerChunks.isEmpty || hasDeferred else { return .invalid }
     var viewers: [[String: Any]] = []
     for vc in viewerChunks {
-      guard let dataObj = vc["data"] as? [String: Any] else { continue }
-      if dataObj["viewer"] is NSNull {
-        return .signedOut
-      }
-      guard let viewer = dataObj["viewer"] as? [String: Any] else {
-        return .invalid
-      }
-      viewers.append(viewer)
+      guard let d = vc["data"] as? [String: Any] else { continue }
+      if d["viewer"] is NSNull { return .signedOut }
+      guard let v = d["viewer"] as? [String: Any] else { return .invalid }
+      viewers.append(v)
     }
-
-    var rawPools: [[String: Any]] = []
+    var pools: [[String: Any]] = []
     for chunk in chunks {
-      if let dataObj = chunk["data"] as? [String: Any] {
-        SidecarDirectoryQuotaPlugin.collectGeminiUsagePools(from: dataObj, into: &rawPools)
-        if let path = chunk["path"] as? [Any],
-          path.contains(where: { ($0 as? String) == "getUsageInfo" }),
-          let directPools = dataObj["pools"] as? [[String: Any]]
-        {
-          rawPools.append(contentsOf: directPools)
-        }
+      if let d = chunk["data"] as? [String: Any] {
+        SidecarDirectoryQuotaPlugin.collectGeminiUsagePools(from: d, into: &pools)
+        if let path = chunk["path"] as? [Any], path.contains(where: { ($0 as? String) == "getUsageInfo" }), let direct = d["pools"] as? [[String: Any]] { pools += direct }
       }
     }
-
-    if !rawPools.isEmpty,
-      let snap = SidecarDirectoryQuotaPlugin.parseGeminiAppPoolArray(
-        rawPools,
-        pluginID: pluginID,
-        observedAt: now,
-        now: now
-      )
-    {
-      return .ok(snap)
-    }
-
-    var usageErrors: [[String: Any]] = []
-    for chunk in chunks {
-      guard let errors = chunk["errors"] as? [[String: Any]] else { continue }
-      for err in errors {
-        if let path = err["path"] as? [Any],
-          path.contains(where: { ($0 as? String) == "getUsageInfo" })
-        {
-          usageErrors.append(err)
-        }
-      }
-    }
-    if !usageErrors.isEmpty,
-      usageErrors.allSatisfy({ err in
-        let code =
-          ((err["extensions"] as? [String: Any])?["status"] as? [String: Any])?["code"]
-          as? NSNumber
-        return code?.intValue == 7 || code?.intValue == 16
-      })
-    {
-      return .retryNextAccount
-    }
-
-    if !viewers.isEmpty,
-      viewers.allSatisfy({ v in
-        v.keys.contains("if_can_see_usage_limits")
-          && (v["if_can_see_usage_limits"] is NSNull)
-          && v["rpcs"] == nil
-      })
-    {
-      return .retryNextAccount
-    }
-
+    if let snap = SidecarDirectoryQuotaPlugin.parseGeminiAppPoolArray(pools, pluginID: pluginID, observedAt: now, now: now) { return .ok(snap) }
+    let usageErrors = chunks.flatMap { ($0["errors"] as? [[String: Any]]) ?? [] }.filter { ($0["path"] as? [Any])?.contains(where: { ($0 as? String) == "getUsageInfo" }) == true }
+    if !usageErrors.isEmpty && usageErrors.allSatisfy({ let code = (($0["extensions"] as? [String: Any])?["status"] as? [String: Any])?["code"] as? NSNumber; return code?.intValue == 7 || code?.intValue == 16 }) { return .retryNextAccount }
+    if !viewers.isEmpty && viewers.allSatisfy({ $0.keys.contains("if_can_see_usage_limits") && $0["if_can_see_usage_limits"] is NSNull && $0["rpcs"] == nil }) { return .retryNextAccount }
     return .invalid
   }
 
-  private static func fetchUsageGraphQL(
-    prefix: String,
-    cookieHeader: String
-  ) -> (statusCode: Int, location: String?, body: Data)? {
+  private static func fetchUsageGraphQL(prefix: String, cookieHeader: String) -> (statusCode: Int, location: String?, body: Data)? {
     #if os(macOS)
-      let signature = Self.querySignature
-      let variables = Self.queryVariablesJSON
-      var components = URLComponents()
-      components.scheme = "https"
-      components.host = "gemini.google.com"
-      components.path = "\(prefix)/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
-      components.queryItems = [
-        URLQueryItem(name: "query_signature", value: signature),
-        URLQueryItem(name: "variables", value: variables),
-      ]
-      guard let url = components.url else { return nil }
-
-      var request = URLRequest(url: url, timeoutInterval: 8.0)
-      request.httpMethod = "GET"
-      request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-      request.setValue("application/json", forHTTPHeaderField: "Accept")
-      request.setValue("https://gemini.google.com", forHTTPHeaderField: "Origin")
-      request.setValue("https://gemini.google.com/usage", forHTTPHeaderField: "Referer")
-      request.setValue(
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
-        forHTTPHeaderField: "User-Agent"
-      )
-
-      let config = URLSessionConfiguration.ephemeral
-      config.timeoutIntervalForRequest = 8.0
-      config.timeoutIntervalForResource = 9.0
-      config.waitsForConnectivity = false
-      let delegate = NoRedirectSessionDelegate()
-      let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-      defer { session.finishTasksAndInvalidate() }
-
-      let box = HTTPFetchResultBox()
-      let sema = DispatchSemaphore(value: 0)
-      let task = session.dataTask(with: request) { data, response, error in
-        if error == nil, let http = response as? HTTPURLResponse {
-          let payload = (data ?? Data())
-          if payload.count <= 2_097_152 {
-            box.store(
-              statusCode: http.statusCode,
-              location: http.value(forHTTPHeaderField: "Location"),
-              body: payload
-            )
-          }
-        }
-        sema.signal()
-      }
-      task.resume()
-      if sema.wait(timeout: .now() + 9.0) == .timedOut {
-        task.cancel()
-        return nil
-      }
-      return box.load()
+    var c = URLComponents()
+    c.scheme = "https"; c.host = "gemini.google.com"
+    c.path = "\(prefix)/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
+    c.queryItems = [URLQueryItem(name: "query_signature", value: querySignature), URLQueryItem(name: "variables", value: queryVariablesJSON)]
+    guard let url = c.url else { return nil }
+    var req = URLRequest(url: url, timeoutInterval: 8.0)
+    req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+    req.setValue("application/json", forHTTPHeaderField: "Accept")
+    req.setValue("https://gemini.google.com", forHTTPHeaderField: "Origin")
+    req.setValue("https://gemini.google.com/usage", forHTTPHeaderField: "Referer")
+    req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+    return syncHTTPFetch(request: req, timeout: 8.0, delegate: NoRedirectSessionDelegate(), maxBytes: 2_097_152)
     #else
-      return nil
+    return nil
     #endif
   }
 }
 
-private final class HTTPFetchResultBox: @unchecked Sendable {
-  private let lock = NSLock()
-  private var result: (statusCode: Int, location: String?, body: Data)?
+// MARK: - 4. OPL Sidecar Fuel Plugin Directory
 
-  func store(statusCode: Int, location: String?, body: Data) {
-    lock.lock()
-    result = (statusCode, location, body)
-    lock.unlock()
-  }
-
-  func load() -> (statusCode: Int, location: String?, body: Data)? {
-    lock.lock()
-    defer { lock.unlock() }
-    return result
-  }
-}
-
-private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-  func urlSession(
-    _ session: URLSession,
-    task: URLSessionTask,
-    willPerformHTTPRedirection response: HTTPURLResponse,
-    newRequest request: URLRequest,
-    completionHandler: @escaping (URLRequest?) -> Void
-  ) {
-    completionHandler(nil)
-  }
-}
-
-private final class GeminiWebMemoCache: @unchecked Sendable {
-  static let shared = GeminiWebMemoCache()
-
-  private struct Entry {
-    let snapshot: FuelQuotaPluginSnapshot?
-    let signedOut: Bool
-    let expiresAt: Date
-  }
-
-  private let lock = NSLock()
-  private var entries: [String: Entry] = [:]
-  private var lastGoodByHome: [String: (snapshot: FuelQuotaPluginSnapshot, observedAt: Date)] = [:]
-
-  func lookup(key: String, now: Date) -> (snapshot: FuelQuotaPluginSnapshot?, signedOut: Bool)? {
-    lock.lock()
-    defer { lock.unlock() }
-    guard let entry = entries[key], now < entry.expiresAt else { return nil }
-    return (entry.snapshot, entry.signedOut)
-  }
-
-  func storeSuccess(
-    key: String,
-    homeKey: String,
-    snapshot: FuelQuotaPluginSnapshot,
-    ttl: TimeInterval,
-    now: Date
-  ) {
-    lock.lock()
-    entries[key] = Entry(snapshot: snapshot, signedOut: false, expiresAt: now.addingTimeInterval(ttl))
-    lastGoodByHome[homeKey] = (snapshot, now)
-    lock.unlock()
-  }
-
-  func storeFailureBackoff(
-    key: String,
-    ttl: TimeInterval,
-    now: Date
-  ) {
-    lock.lock()
-    entries[key] = Entry(snapshot: nil, signedOut: false, expiresAt: now.addingTimeInterval(ttl))
-    lock.unlock()
-  }
-
-  func clearLastGood(
-    key: String,
-    homeKey: String,
-    ttl: TimeInterval,
-    now: Date
-  ) {
-    lock.lock()
-    lastGoodByHome.removeValue(forKey: homeKey)
-    entries[key] = Entry(snapshot: nil, signedOut: true, expiresAt: now.addingTimeInterval(ttl))
-    lock.unlock()
-  }
-
-  func lookupLastGood(
-    homeKey: String,
-    now: Date,
-    maxAge: TimeInterval = maxStaleSnapshotAgeSeconds
-  ) -> FuelQuotaPluginSnapshot? {
-    lock.lock()
-    defer { lock.unlock() }
-    guard let entry = lastGoodByHome[homeKey] else { return nil }
-    guard now.timeIntervalSince(entry.observedAt) <= maxAge else { return nil }
-    guard !entry.snapshot.hasAllWindowsExpired(at: now) else { return nil }
-    return entry.snapshot.withStaleState(isStale: true, now: now)
-  }
-
-  func invalidate(homeKey: String) {
-    let prefix = homeKey + "#"
-    lock.lock()
-    entries = entries.filter { !$0.key.hasPrefix(prefix) && $0.key != homeKey }
-    lock.unlock()
-  }
-}
-
-// MARK: - 4. OPL Sidecar Fuel Plugin Directory (`~/.local/state/opl-fleet/fuel-plugins/*.json`)
-
-/// Reads optional per-provider sidecar quota files (including raw Gemini App `GXU_FIVE_HOURLY` / `GXU_WEEKLY` pools).
-/// Fails open (`nil`) whenever files are absent, expired, or invalid.
 public struct SidecarDirectoryQuotaPlugin: FuelQuotaPlugin {
   public let pluginID = "opl-fuel-sidecar"
-  public let supportedProviderIDs: Set<String> = [
-    FuelProviderID.codex,
-    FuelProviderID.antigravity,
-    FuelProviderID.geminiApp,
-    FuelProviderID.claude,
-  ]
-
+  public let supportedProviderIDs: Set<String> = [FuelProviderID.codex, FuelProviderID.antigravity, FuelProviderID.geminiApp, FuelProviderID.claude]
   public let directoryURL: URL
   public let snapshotTTL: TimeInterval
 
-  public init(
-    directoryURL: URL,
-    snapshotTTL: TimeInterval = 45 * 60
-  ) {
-    self.directoryURL = directoryURL
-    self.snapshotTTL = max(60, snapshotTTL)
+  public init(directoryURL: URL, snapshotTTL: TimeInterval = 45 * 60) {
+    self.directoryURL = directoryURL; self.snapshotTTL = max(60, snapshotTTL)
   }
 
-  public static func defaultDirectoryURL(
-    homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
-    environment: [String: String] = ProcessInfo.processInfo.environment
-  ) -> URL {
-    if let raw = environment["OPL_FLEET_FUEL_PLUGIN_DIR"]?
-      .trimmingCharacters(in: .whitespacesAndNewlines),
-      !raw.isEmpty
-    {
+  public static func defaultDirectoryURL(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser, environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+    if let raw = environment["OPL_FLEET_FUEL_PLUGIN_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
       return URL(fileURLWithPath: NSString(string: raw).expandingTildeInPath, isDirectory: true)
     }
     return homeDirectory.appendingPathComponent(".local/state/opl-fleet/fuel-plugins", isDirectory: true)
   }
 
-  public func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
-    loadSidecar(for: providerID, maxAge: snapshotTTL, isStale: false, now: now)
-  }
+  public func fetchQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? { loadSidecar(providerID, maxAge: snapshotTTL, isStale: false, now: now) }
+  public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? { loadSidecar(providerID, maxAge: max(snapshotTTL, maxStaleSnapshotAgeSeconds), isStale: true, now: now) }
 
-  public func fetchStaleQuota(for providerID: String, now: Date) -> FuelQuotaPluginSnapshot? {
-    loadSidecar(
-      for: providerID,
-      maxAge: max(snapshotTTL, maxStaleSnapshotAgeSeconds),
-      isStale: true,
-      now: now
-    )
-  }
-
-  private func loadSidecar(
-    for providerID: String,
-    maxAge: TimeInterval,
-    isStale: Bool,
-    now: Date
-  ) -> FuelQuotaPluginSnapshot? {
+  private func loadSidecar(_ providerID: String, maxAge: TimeInterval, isStale: Bool, now: Date) -> FuelQuotaPluginSnapshot? {
     guard supportedProviderIDs.contains(providerID) else { return nil }
-    let filenames: [String]
-    if providerID == FuelProviderID.geminiApp {
-      filenames = ["gemini_app.json", "gemini-app.json"]
-    } else {
-      filenames = ["\(providerID).json"]
-    }
-
-    for name in filenames {
-      let fileURL = directoryURL.appendingPathComponent(name)
-      guard FileManager.default.fileExists(atPath: fileURL.path),
-        let data = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]),
-        data.count <= 524_288
-      else {
-        continue
-      }
-      if let snap = Self.parseSidecarData(
-        data,
-        for: providerID,
-        pluginID: pluginID,
-        snapshotTTL: maxAge,
-        now: now
-      ) {
-        if isStale {
-          if snap.hasAllWindowsExpired(at: now) {
-            continue
-          }
-          return snap.withStaleState(isStale: true, now: now)
-        }
-        return snap
-      }
+    for name in (providerID == FuelProviderID.geminiApp ? ["gemini_app.json", "gemini-app.json"] : ["\(providerID).json"]) {
+      let url = directoryURL.appendingPathComponent(name)
+      guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]), data.count <= 524_288,
+            let snap = Self.parseSidecarData(data, for: providerID, pluginID: pluginID, snapshotTTL: maxAge, now: now) else { continue }
+      if isStale { if snap.hasAllWindowsExpired(at: now) { continue }; return snap.withStaleState(isStale: true, now: now) }
+      return snap
     }
     return nil
   }
 
-  public static func parseSidecarData(
-    _ data: Data,
-    for providerID: String,
-    pluginID: String = "opl-fuel-sidecar",
-    snapshotTTL: TimeInterval = 45 * 60,
-    now: Date = Date()
-  ) -> FuelQuotaPluginSnapshot? {
-    guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-      CodexBarQuotaPlugin.hasNoProviderError(root)
-    else {
-      return nil
-    }
-    let observedAt = AntigravityLocalServerQuotaPlugin.parseTimestamp(
-      root["updatedAt"] ?? root["generatedAt"]
-    )
-    if let observedAt, now.timeIntervalSince(observedAt) > snapshotTTL {
-      return nil
-    }
-
-    if let direct = CodexBarQuotaPlugin.parseWindowPair(
-      root, pluginID: pluginID, observedAt: observedAt, now: now)
-    {
-      return direct
-    }
-
-    if providerID == FuelProviderID.geminiApp {
-      return parseGeminiAppPools(root, pluginID: pluginID, observedAt: observedAt, now: now)
-    }
-    if providerID == FuelProviderID.antigravity {
-      return AntigravityLocalServerQuotaPlugin.parseQuotaResponseData(
-        data, pluginID: pluginID, now: now)
-    }
-    if providerID == FuelProviderID.codex {
-      return CodexOAuthQuotaPlugin.parseUsageResponseData(
-        data, pluginID: pluginID, now: now)
-    }
+  public static func parseSidecarData(_ data: Data, for providerID: String, pluginID: String = "opl-fuel-sidecar", snapshotTTL: TimeInterval = 45 * 60, now: Date = Date()) -> FuelQuotaPluginSnapshot? {
+    guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], CodexBarQuotaPlugin.hasNoProviderError(root) else { return nil }
+    let ts = AntigravityLocalServerQuotaPlugin.parseTimestamp(root["updatedAt"] ?? root["generatedAt"])
+    if let ts, now.timeIntervalSince(ts) > snapshotTTL { return nil }
+    if let direct = CodexBarQuotaPlugin.parseWindowPair(root, pluginID: pluginID, observedAt: ts, now: now) { return direct }
+    if providerID == FuelProviderID.geminiApp { return parseGeminiAppPools(root, pluginID: pluginID, observedAt: ts, now: now) }
+    if providerID == FuelProviderID.antigravity { return AntigravityLocalServerQuotaPlugin.parseQuotaResponseData(data, pluginID: pluginID, now: now) }
+    if providerID == FuelProviderID.codex { return CodexOAuthQuotaPlugin.parseUsageResponseData(data, pluginID: pluginID, now: now) }
     return nil
   }
 
-  fileprivate static func collectGeminiUsagePools(
-    from node: [String: Any],
-    into sink: inout [[String: Any]],
-    depth: Int = 0
-  ) {
+  fileprivate static func collectGeminiUsagePools(from node: [String: Any], into sink: inout [[String: Any]], depth: Int = 0) {
     guard depth <= 8 else { return }
-    if let usageInfo = node["getUsageInfo"] as? [String: Any],
-      let pools = usageInfo["pools"] as? [[String: Any]]
-    {
-      sink.append(contentsOf: pools)
-    }
-    for (key, value) in node {
-      if key == "pools" || key == "errors" { continue }
-      if let child = value as? [String: Any] {
-        collectGeminiUsagePools(from: child, into: &sink, depth: depth + 1)
-      }
+    if let pools = (node["getUsageInfo"] as? [String: Any])?["pools"] as? [[String: Any]] { sink += pools }
+    for (k, v) in node where k != "pools" && k != "errors" {
+      if let child = v as? [String: Any] { collectGeminiUsagePools(from: child, into: &sink, depth: depth + 1) }
     }
   }
 
-  /// Parses Gemini App (`gemini.google.com/usage`) `GXU_FIVE_HOURLY` & `GXU_WEEKLY` budget pools.
-  public static func parseGeminiAppPools(
-    _ root: [String: Any],
-    pluginID: String = "opl-fuel-sidecar",
-    observedAt: Date? = nil,
-    now: Date = Date()
-  ) -> FuelQuotaPluginSnapshot? {
-    var collected: [[String: Any]] = []
-    if let directPools = root["pools"] as? [[String: Any]] {
-      collected.append(contentsOf: directPools)
-    }
+  public static func parseGeminiAppPools(_ root: [String: Any], pluginID: String = "opl-fuel-sidecar", observedAt: Date? = nil, now: Date = Date()) -> FuelQuotaPluginSnapshot? {
+    var collected = (root["pools"] as? [[String: Any]]) ?? []
     collectGeminiUsagePools(from: root, into: &collected)
-    if let chunks = root["incremental"] as? [[String: Any]] {
-      for chunk in chunks {
-        collectGeminiUsagePools(from: chunk, into: &collected)
-      }
-    }
-    guard !collected.isEmpty else { return nil }
-    return parseGeminiAppPoolArray(
-      collected,
-      pluginID: pluginID,
-      observedAt: observedAt,
-      now: now
-    )
+    for chunk in (root["incremental"] as? [[String: Any]]) ?? [] { collectGeminiUsagePools(from: chunk, into: &collected) }
+    return parseGeminiAppPoolArray(collected, pluginID: pluginID, observedAt: observedAt, now: now)
   }
 
-  fileprivate static func parseGeminiAppPoolArray(
-    _ pools: [[String: Any]],
-    pluginID: String,
-    observedAt: Date?,
-    now: Date
-  ) -> FuelQuotaPluginSnapshot? {
-    guard !pools.isEmpty else { return nil }
-
-    var primary: SubscriptionRateWindow?
-    var secondary: SubscriptionRateWindow?
-
+  fileprivate static func parseGeminiAppPoolArray(_ pools: [[String: Any]], pluginID: String, observedAt: Date?, now: Date) -> FuelQuotaPluginSnapshot? {
+    var p: SubscriptionRateWindow?, s: SubscriptionRateWindow?
     for pool in pools {
-      let poolType =
-        ((pool["poolType"] as? String)
-          ?? (pool["pool_type"] as? String)
-          ?? (pool["budgetPoolType"] as? String)
-          ?? (pool["budget_pool_type"] as? String)
-          ?? (pool["type"] as? String)
-          ?? "").uppercased()
-
-      let rawPct: Double?
-      if let directPct = (pool["usedPercent"] as? NSNumber)?.doubleValue
-        ?? (pool["used_percent"] as? NSNumber)?.doubleValue
-      {
-        rawPct = directPct
-      } else if let fracOrPct = (pool["percentageUsed"] as? NSNumber)?.doubleValue
-        ?? (pool["pct_used"] as? NSNumber)?.doubleValue
-      {
-        // `GEMINI_WEB_GRAPHQL` `percentageUsed` is a 0...1 fraction; values > 1 are already whole percents.
-        rawPct = (fracOrPct > 0 && fracOrPct <= 1.0) ? (fracOrPct * 100.0) : fracOrPct
-      } else {
-        rawPct = nil
-      }
-      guard let usedPercent = rawPct, usedPercent.isFinite else { continue }
-
+      let type = ((pool["poolType"] as? String) ?? (pool["pool_type"] as? String) ?? (pool["budgetPoolType"] as? String) ?? (pool["budget_pool_type"] as? String) ?? (pool["type"] as? String) ?? "").uppercased()
+      let rawPct: Double? = (pool["usedPercent"] as? NSNumber)?.doubleValue ?? (pool["used_percent"] as? NSNumber)?.doubleValue ?? ((pool["percentageUsed"] as? NSNumber)?.doubleValue ?? (pool["pct_used"] as? NSNumber)?.doubleValue).map { $0 > 0 && $0 <= 1 ? $0 * 100 : $0 }
+      guard let used = rawPct, used.isFinite else { continue }
       let gxu = pool["gxu"] as? [String: Any]
-      let resetsAt = AntigravityLocalServerQuotaPlugin.parseTimestamp(
-        gxu?["windowRefreshesAt"]
-          ?? gxu?["window_refreshes_at"]
-          ?? pool["windowRefreshesAt"]
-          ?? pool["window_refreshes_at"]
-          ?? pool["resetsAt"]
-          ?? pool["resets_at"]
-      )
-
-      let makeWin = { (label: String) -> SubscriptionRateWindow in
-        if let resetsAt, resetsAt <= now {
-          return SubscriptionRateWindow(
-            label: label, usedPercent: 0, resetsAt: resetsAt, resetHint: "已重置")
-        }
-        let hint = resetsAt.map { DualTrackFuelCollector.formatCountdown(to: $0, from: now) }
-        return SubscriptionRateWindow(
-          label: label,
-          usedPercent: usedPercent,
-          resetsAt: resetsAt,
-          resetHint: hint
-        )
-      }
-
-      if primary == nil && (poolType.contains("GXU_FIVE_HOURLY") || poolType.contains("5H")) {
-        primary = makeWin("5h 会话窗口")
-      } else if secondary == nil && (poolType.contains("GXU_WEEKLY") || poolType.contains("WEEKLY")) {
-        secondary = makeWin("7d 周限额")
-      }
+      let resetsAt = AntigravityLocalServerQuotaPlugin.parseTimestamp(gxu?["windowRefreshesAt"] ?? gxu?["window_refreshes_at"] ?? pool["windowRefreshesAt"] ?? pool["window_refreshes_at"] ?? pool["resetsAt"] ?? pool["resets_at"])
+      if p == nil && (type.contains("GXU_FIVE_HOURLY") || type.contains("5H")) { p = makeRateWindow(label: "5h 会话窗口", usedPercent: used, resetsAt: resetsAt, now: now) }
+      else if s == nil && (type.contains("GXU_WEEKLY") || type.contains("WEEKLY")) { s = makeRateWindow(label: "7d 周限额", usedPercent: used, resetsAt: resetsAt, now: now) }
     }
-
-    guard primary != nil || secondary != nil else { return nil }
-    return FuelQuotaPluginSnapshot(
-      pluginID: pluginID,
-      primaryWindow: primary,
-      secondaryWindow: secondary,
-      observedAt: observedAt
-    )
+    return (p != nil || s != nil) ? FuelQuotaPluginSnapshot(pluginID: pluginID, primaryWindow: p, secondaryWindow: s, observedAt: observedAt) : nil
   }
 }

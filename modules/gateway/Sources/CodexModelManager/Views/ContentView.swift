@@ -1,3 +1,4 @@
+import BridgePanels
 import SwiftUI
 
 struct ContentView: View {

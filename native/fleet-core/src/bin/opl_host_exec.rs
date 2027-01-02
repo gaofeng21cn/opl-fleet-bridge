@@ -2,9 +2,10 @@ use serde_json::{json, Map, Value};
 use std::env;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::thread;
@@ -292,11 +293,417 @@ fn resolve_local_host_id(state_root: &Path) -> Result<String, String> {
     Err("No approved local host found in OPL Fleet registry.".to_string())
 }
 
+fn read_daemon_pid(state_root: &Path) -> Value {
+    fs::read_to_string(state_root.join("daemon.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("pid").cloned())
+        .unwrap_or(Value::Null)
+}
+
+fn send_daemon_rpc_with_transport(
+    mut payload: Value,
+    state_root: &Path,
+    timeout_ms: u64,
+) -> Result<(Value, &'static str), String> {
+    let pref = env::var("OPL_DAEMON_TRANSPORT")
+        .unwrap_or_else(|_| "auto".to_string())
+        .trim()
+        .to_lowercase();
+    let allow_uds = pref != "file_ipc";
+    let sock_path = env::var("OPL_DAEMON_SOCKET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_root.join("daemon.sock"));
+    if allow_uds && sock_path.exists() {
+        let rhome = real_home();
+        let p_dir = persistent_host_dir(&rhome);
+        if let Some(token) = resolve_live_token(state_root, p_dir.as_deref()) {
+            let req_id = format!("rust_{}_{}", process::id(), random_hex_6());
+            if let Some(map) = payload.as_object_mut() {
+                map.entry("id".to_string()).or_insert_with(|| Value::String(req_id));
+                map.insert("token".to_string(), Value::String(token));
+            }
+            if let Ok(stream) = UnixStream::connect(&sock_path) {
+                let dur = Some(Duration::from_millis(timeout_ms.max(1000)));
+                let _ = stream.set_read_timeout(dur);
+                let _ = stream.set_write_timeout(dur);
+                let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+                let line = format!("{}\n", serde_json::to_string(&payload).map_err(|e| e.to_string())?);
+                if writer.write_all(line.as_bytes()).is_ok() && writer.flush().is_ok() {
+                    let mut reader = BufReader::new(stream);
+                    let mut resp_line = String::new();
+                    let n = reader.read_line(&mut resp_line).map_err(|e| format!("Unix socket read error: {e}"))?;
+                    if n == 0 {
+                        return Err("Unix socket closed without response".to_string());
+                    }
+                    let val = serde_json::from_str::<Value>(resp_line.trim())
+                        .map_err(|e| format!("Invalid Unix socket JSON response: {e}"))?;
+                    return Ok((val, "unix_socket"));
+                }
+                if pref == "unix_socket" {
+                    return Err("Unix socket write failed".to_string());
+                }
+            } else if pref == "unix_socket" {
+                return Err(format!("Failed to connect Unix socket: {}", sock_path.display()));
+            }
+        }
+    }
+    send_file_ipc(payload, state_root, timeout_ms).map(|v| (v, "file_ipc"))
+}
+
+fn send_daemon_rpc(payload: Value, state_root: &Path, timeout_ms: u64) -> Result<Value, String> {
+    send_daemon_rpc_with_transport(payload, state_root, timeout_ms).map(|(v, _)| v)
+}
+
+fn run_mcp_stdio(profile: &str, state_root: &Path) -> Result<i32, String> {
+    let profile_norm = match profile {
+        "runner" | "remote" | "desktop" | "fleet" => profile,
+        _ => return Err(format!("Unsupported MCP stdio profile: {profile}")),
+    };
+    let server_name = match profile_norm {
+        "runner" => "opl-agent-runner",
+        "remote" => "opl-remote-compute",
+        "desktop" => "opl-desktop-control",
+        _ => "opl-fleet-mcp",
+    };
+    let pkg_version = env::var("OPL_FLEET_HOST_VERSION")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            serde_json::from_str::<Value>(include_str!("../../../../modules/fleet-host/package.json"))
+                .ok()
+                .and_then(|v| v.get("version").and_then(Value::as_str).map(ToString::to_string))
+        })
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let server_version = pkg_version.as_str();
+    let desk_session_id = format!("rust_mcp_{}_{}", process::id(), random_hex_6());
+    let mut runner_tools = std::collections::HashSet::<String>::new();
+    let mut remote_tools = std::collections::HashSet::<String>::new();
+    let mut desktop_initialized = false;
+    let mut carrier: Option<String> = env::var("OPL_ORIGIN_CARRIER").ok().filter(|s| !s.is_empty());
+
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let write_json = |val: &Value| {
+        if let Ok(s) = serde_json::to_string(val) {
+            let mut out = stdout.lock();
+            let _ = writeln!(out, "{s}");
+            let _ = out.flush();
+        }
+    };
+
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => {
+                write_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": "Parse error" }
+                }));
+                continue;
+            }
+        };
+        let Some(id) = req.get("id").cloned() else {
+            continue;
+        };
+        if id.is_null() && req.get("method").is_none() {
+            continue;
+        }
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        match method {
+            "initialize" => {
+                if let Some(cname) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
+                    let lower = cname.to_ascii_lowercase();
+                    carrier = Some(if lower.contains("codex") {
+                        "codex".to_string()
+                    } else if lower.contains("antigravity") || lower == "agy" {
+                        "antigravity".to_string()
+                    } else if lower.contains("gemini") {
+                        "gemini".to_string()
+                    } else if lower.contains("claude") {
+                        "claude".to_string()
+                    } else {
+                        lower.chars().take(32).collect()
+                    });
+                }
+                let requested_proto = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or("2024-11-05");
+                let proto = match requested_proto {
+                    "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" => requested_proto,
+                    _ => "2024-11-05",
+                };
+                write_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": proto,
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": server_name, "version": server_version }
+                    }
+                }));
+            }
+            "ping" => {
+                write_json(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }));
+            }
+            "tools/list" => {
+                let mut tools: Vec<Value> = Vec::new();
+                if profile_norm != "desktop" {
+                    if let Ok(resp) = send_daemon_rpc(
+                        json!({ "action": "list_tools", "profile": profile_norm }),
+                        state_root,
+                        5000,
+                    ) {
+                        if resp.get("ok").and_then(Value::as_bool) == Some(true) {
+                            if let Some(arr) = resp.pointer("/result/tools").and_then(Value::as_array) {
+                                tools.extend(arr.iter().cloned());
+                            }
+                            if let Some(arr) = resp.pointer("/result/runner_tool_names").and_then(Value::as_array) {
+                                for n in arr.iter().filter_map(Value::as_str) {
+                                    runner_tools.insert(n.to_string());
+                                }
+                            }
+                            if let Some(arr) = resp.pointer("/result/remote_tool_names").and_then(Value::as_array) {
+                                for n in arr.iter().filter_map(Value::as_str) {
+                                    remote_tools.insert(n.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if profile_norm == "desktop" || profile_norm == "fleet" {
+                    if !desktop_initialized {
+                        if let Ok(init_res) = send_daemon_rpc(
+                            json!({
+                                "action": "desktop_rpc",
+                                "session_id": desk_session_id,
+                                "message": {
+                                    "jsonrpc": "2.0",
+                                    "id": "init_rust",
+                                    "method": "initialize",
+                                    "params": {
+                                        "protocolVersion": "2024-11-05",
+                                        "capabilities": {},
+                                        "clientInfo": { "name": server_name, "version": server_version }
+                                    }
+                                },
+                                "timeout_ms": 6000
+                            }),
+                            state_root,
+                            8000,
+                        ) {
+                            if init_res.get("ok").and_then(Value::as_bool) == Some(true) {
+                                let _ = send_daemon_rpc(
+                                    json!({
+                                        "action": "desktop_notify",
+                                        "session_id": desk_session_id,
+                                        "message": { "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }
+                                    }),
+                                    state_root,
+                                    3000,
+                                );
+                                desktop_initialized = true;
+                            }
+                        }
+                    }
+                    if desktop_initialized {
+                        if let Ok(desk_list) = send_daemon_rpc(
+                            json!({
+                                "action": "desktop_rpc",
+                                "session_id": desk_session_id,
+                                "message": { "jsonrpc": "2.0", "id": "list_rust", "method": "tools/list", "params": {} },
+                                "timeout_ms": 8000
+                            }),
+                            state_root,
+                            10_000,
+                        ) {
+                            if let Some(arr) = desk_list
+                                .pointer("/result/result/tools")
+                                .and_then(Value::as_array)
+                            {
+                                let seen: std::collections::HashSet<String> = tools
+                                    .iter()
+                                    .filter_map(|t| t.get("name").and_then(Value::as_str).map(String::from))
+                                    .collect();
+                                for t in arr {
+                                    if let Some(name) = t.get("name").and_then(Value::as_str) {
+                                        if !seen.contains(name) {
+                                            tools.push(t.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                write_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "tools": tools }
+                }));
+            }
+            "tools/call" => {
+                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let mut tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let is_remote = profile_norm == "remote"
+                    || (profile_norm == "fleet" && remote_tools.contains(tool_name))
+                    || tool_name.starts_with("remote_")
+                    || tool_name == "list_remote_hosts"
+                    || tool_name == "select_remote_host"
+                    || tool_name == "discover_fleet_nodes"
+                    || tool_name == "fleet_dispatch_analytics";
+                let is_runner = profile_norm == "runner"
+                    || (profile_norm == "fleet" && runner_tools.contains(tool_name));
+
+                if is_remote {
+                    if let (Some(c), Some(map)) = (carrier.as_ref(), tool_args.as_object_mut()) {
+                        if matches!(tool_name, "remote_exec" | "remote_job_start" | "remote_repo_run") {
+                            map.entry("_origin_carrier".to_string()).or_insert_with(|| Value::String(c.clone()));
+                        }
+                    }
+                    let tsec = tool_args
+                        .get("timeout_sec")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(180);
+                    let timeout_ms = 30_000u64.max((tsec + 30) * 1000);
+                    match send_daemon_rpc(
+                        json!({ "action": "remote_tool", "name": tool_name, "args": tool_args }),
+                        state_root,
+                        timeout_ms,
+                    ) {
+                        Ok(resp) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
+                            let text = serde_json::to_string(resp.get("result").unwrap_or(&json!({}))).unwrap_or_default();
+                            write_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "content": [{ "type": "text", "text": text }] }
+                            }));
+                        }
+                        Ok(resp) => {
+                            let err = resp.get("error").and_then(Value::as_str).unwrap_or("Execution failed");
+                            write_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "isError": true, "content": [{ "type": "text", "text": json!({"error": err}).to_string() }] }
+                            }));
+                        }
+                        Err(e) => {
+                            write_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "isError": true, "content": [{ "type": "text", "text": json!({"error": e}).to_string() }] }
+                            }));
+                        }
+                    }
+                } else if is_runner {
+                    match send_daemon_rpc_with_transport(
+                        json!({ "action": "tool", "name": tool_name, "args": tool_args }),
+                        state_root,
+                        180_000,
+                    ) {
+                        Ok((resp, transport)) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
+                            let mut data = resp.get("result").cloned().unwrap_or_else(|| json!({}));
+                            if tool_name == "list_backends" {
+                                if let Some(obj) = data.as_object_mut() {
+                                    obj.insert("execution_mode".to_string(), Value::String("daemon".to_string()));
+                                    obj.insert("daemon_transport".to_string(), Value::String(transport.to_string()));
+                                    obj.insert("daemon_pid".to_string(), read_daemon_pid(state_root));
+                                }
+                            }
+                            let text = serde_json::to_string(&data).unwrap_or_default();
+                            write_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "content": [{ "type": "text", "text": text }] }
+                            }));
+                        }
+                        Ok((resp, _)) => {
+                            let err = resp.get("error").and_then(Value::as_str).unwrap_or("Runner call failed");
+                            write_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "isError": true, "content": [{ "type": "text", "text": json!({"error": err}).to_string() }] }
+                            }));
+                        }
+                        Err(e) => {
+                            write_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "isError": true, "content": [{ "type": "text", "text": json!({"error": e}).to_string() }] }
+                            }));
+                        }
+                    }
+                } else {
+                    match send_daemon_rpc(
+                        json!({
+                            "action": "desktop_rpc",
+                            "session_id": desk_session_id,
+                            "message": { "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": tool_name, "arguments": tool_args } },
+                            "timeout_ms": 120_000
+                        }),
+                        state_root,
+                        125_000,
+                    ) {
+                        Ok(resp) if resp.get("ok").and_then(Value::as_bool) == Some(true) => {
+                            if let Some(err_obj) = resp.pointer("/result/error") {
+                                let msg = err_obj.get("message").and_then(Value::as_str).unwrap_or("Desktop tool failed");
+                                write_json(&json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "isError": true, "content": [{ "type": "text", "text": json!({"error": msg}).to_string() }] }
+                                }));
+                            } else {
+                                let res_val = resp.pointer("/result/result").cloned().unwrap_or_else(|| json!({}));
+                                write_json(&json!({ "jsonrpc": "2.0", "id": id, "result": res_val }));
+                            }
+                        }
+                        Ok(resp) => {
+                            let err = resp.get("error").and_then(Value::as_str).unwrap_or("Desktop call failed");
+                            write_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "isError": true, "content": [{ "type": "text", "text": json!({"error": err}).to_string() }] }
+                            }));
+                        }
+                        Err(e) => {
+                            write_json(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "isError": true, "content": [{ "type": "text", "text": json!({"error": e}).to_string() }] }
+                            }));
+                        }
+                    }
+                }
+            }
+            _ => {
+                write_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": "Method not found" }
+                }));
+            }
+        }
+    }
+    Ok(0)
+}
+
 fn print_usage() {
     eprintln!(
         "Usage:\n  \
          opl-host-exec [--cwd <dir>] [--host <local|auto|host_id>] [--timeout <sec>] [--json] -- <cmd> [args...]\n  \
          opl-host-exec [--cwd <dir>] [--host <local|auto|host_id>] [--timeout <sec>] [--json] -c \"<shell command>\"\n  \
+         opl-host-exec --mcp-stdio <fleet|runner|remote|desktop>\n  \
          opl-host-exec --ping\n  \
          opl-host-exec --rpc '<daemon-rpc-json>'"
     );
@@ -313,6 +720,7 @@ fn run_cli(argv: &[String]) -> Result<i32, String> {
     let mut shell_command: Option<String> = None;
     let mut raw_rpc: Option<String> = None;
     let mut ping_only = false;
+    let mut mcp_stdio_profile: Option<String> = None;
     let mut json_output = false;
     let mut cmd_argv: Vec<String> = Vec::new();
 
@@ -330,6 +738,11 @@ fn run_cli(argv: &[String]) -> Result<i32, String> {
         if arg == "--ping" {
             ping_only = true;
             i += 1;
+            continue;
+        }
+        if arg == "--mcp-stdio" && i + 1 < argv.len() {
+            mcp_stdio_profile = Some(argv[i + 1].clone());
+            i += 2;
             continue;
         }
         if arg == "--json" {
@@ -376,8 +789,12 @@ fn run_cli(argv: &[String]) -> Result<i32, String> {
         .unwrap_or_else(|| DEFAULT_STATE_ROOT.to_string());
     let state_root = PathBuf::from(&state_root_str);
 
+    if let Some(profile) = mcp_stdio_profile {
+        return run_mcp_stdio(&profile, &state_root);
+    }
+
     if ping_only {
-        let resp = send_file_ipc(json!({ "action": "ping" }), &state_root, 5000)?;
+        let resp = send_daemon_rpc(json!({ "action": "ping" }), &state_root, 5000)?;
         println!("{}", serde_json::to_string_pretty(&resp).unwrap());
         return Ok(if resp.get("ok").and_then(Value::as_bool) == Some(true) {
             0
@@ -399,7 +816,7 @@ fn run_cli(argv: &[String]) -> Result<i32, String> {
         let payload: Value = serde_json::from_str(&raw_text).map_err(|e| e.to_string())?;
         let base_sec = timeout_sec.filter(|&v| v > 0).unwrap_or(120) as u64;
         let timeout_ms = 5000u64.max(base_sec * 1000 + 15_000);
-        let resp = send_file_ipc(payload, &state_root, timeout_ms)?;
+        let resp = send_daemon_rpc(payload, &state_root, timeout_ms)?;
         println!("{}", serde_json::to_string_pretty(&resp).unwrap());
         return Ok(if resp.get("ok").and_then(Value::as_bool) == Some(true) {
             0
@@ -451,7 +868,7 @@ fn run_cli(argv: &[String]) -> Result<i32, String> {
     let base_sec = timeout_sec.filter(|&v| v > 0).unwrap_or(180) as u64;
     let ipc_timeout_ms = 30_000u64.max((base_sec + 25) * 1000);
 
-    let resp = send_file_ipc(
+    let resp = send_daemon_rpc(
         json!({
             "action": "remote_tool",
             "name": "remote_exec",

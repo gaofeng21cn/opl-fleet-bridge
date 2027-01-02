@@ -610,21 +610,7 @@ public struct ServicePluginConfigStore: Sendable {
     }
 
     private func atomicWrite(_ data: Data, to targetURL: URL) throws {
-        let fm = FileManager.default
-        let dir = targetURL.deletingLastPathComponent()
-        if !fm.fileExists(atPath: dir.path) {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        }
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-        let tempURL = dir.appendingPathComponent(".\(targetURL.lastPathComponent).tmp.\(UUID().uuidString)")
-        try data.write(to: tempURL)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
-        if fm.fileExists(atPath: targetURL.path) {
-            _ = try fm.replaceItemAt(targetURL, withItemAt: tempURL)
-        } else {
-            try fm.moveItem(at: tempURL, to: targetURL)
-        }
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
+        try AXBridgeEngine.writeAtomicFile(data, to: targetURL, mode: 0o600)
     }
 }
 

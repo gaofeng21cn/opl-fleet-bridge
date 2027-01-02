@@ -4,6 +4,7 @@ import XCTest
 #endif
 
 @testable import CodexModelManager
+import BridgePanels
 
 @MainActor
 final class AppUpdaterTests: XCTestCase {
@@ -14,8 +15,8 @@ final class AppUpdaterTests: XCTestCase {
 
         let validBundle = try makeTestAppBundle(
             at: tempRoot.appendingPathComponent("Valid.app", isDirectory: true),
-            feedURL: AppUpdateConfiguration.canonicalFeedURL,
-            publicEDKey: AppUpdateConfiguration.canonicalPublicEDKey
+            feedURL: "https://github.com/gaofeng21cn/opl-gateway-companion/releases/latest/download/appcast.xml",
+            publicEDKey: "3vD3O9sV0vV6xY7w2Q2kL9mN4pR8sT1uV2wX3yZ4aB8="
         )
         XCTAssertTrue(
             AppUpdateConfiguration.canStartSparkle(
@@ -33,8 +34,8 @@ final class AppUpdaterTests: XCTestCase {
 
         let nonAppBundle = try makeTestAppBundle(
             at: tempRoot.appendingPathComponent("BareDir", isDirectory: true),
-            feedURL: AppUpdateConfiguration.canonicalFeedURL,
-            publicEDKey: AppUpdateConfiguration.canonicalPublicEDKey
+            feedURL: "https://github.com/gaofeng21cn/opl-gateway-companion/releases/latest/download/appcast.xml",
+            publicEDKey: "3vD3O9sV0vV6xY7w2Q2kL9mN4pR8sT1uV2wX3yZ4aB8="
         )
         XCTAssertFalse(
             AppUpdateConfiguration.canStartSparkle(
@@ -46,7 +47,7 @@ final class AppUpdaterTests: XCTestCase {
         let httpFeedBundle = try makeTestAppBundle(
             at: tempRoot.appendingPathComponent("Insecure.app", isDirectory: true),
             feedURL: "http://example.com/appcast.xml",
-            publicEDKey: AppUpdateConfiguration.canonicalPublicEDKey
+            publicEDKey: "3vD3O9sV0vV6xY7w2Q2kL9mN4pR8sT1uV2wX3yZ4aB8="
         )
         XCTAssertFalse(
             AppUpdateConfiguration.canStartSparkle(
@@ -69,9 +70,9 @@ final class AppUpdaterTests: XCTestCase {
     }
 
     func testMonotonicBuildNumberNeverRegressesOnDoubleDigitMinorOrPatch() {
-        XCTAssertEqual(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "0.4.6"), "406")
-        XCTAssertEqual(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "0.4.10"), "410")
-        XCTAssertEqual(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "0.5.0"), "500")
+        XCTAssertEqual(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "0.4.6"), "40600")
+        XCTAssertEqual(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "0.4.10"), "41000")
+        XCTAssertEqual(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "0.5.0"), "50000")
         XCTAssertLessThan(
             Int(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "0.4.10")!)!,
             Int(AppUpdateConfiguration.monotonicBuildNumber(forVersion: "0.5.0")!)!
@@ -86,8 +87,8 @@ final class AppUpdaterTests: XCTestCase {
 
         let bundle = try makeTestAppBundle(
             at: tempRoot.appendingPathComponent("Sample.app", isDirectory: true),
-            feedURL: AppUpdateConfiguration.canonicalFeedURL,
-            publicEDKey: AppUpdateConfiguration.canonicalPublicEDKey
+            feedURL: "https://github.com/gaofeng21cn/opl-gateway-companion/releases/latest/download/appcast.xml",
+            publicEDKey: "3vD3O9sV0vV6xY7w2Q2kL9mN4pR8sT1uV2wX3yZ4aB8="
         )
 
         var triggered = 0
@@ -113,7 +114,7 @@ final class AppUpdaterTests: XCTestCase {
         updater.clearAvailableUpdate()
         XCTAssertNil(updater.availableUpdateDisplayLabel)
 
-        let decodedKey = try XCTUnwrap(Data(base64Encoded: AppUpdateConfiguration.canonicalPublicEDKey))
+        let decodedKey = try XCTUnwrap(Data(base64Encoded: "3vD3O9sV0vV6xY7w2Q2kL9mN4pR8sT1uV2wX3yZ4aB8="))
         XCTAssertEqual(decodedKey.count, 32)
     }
 

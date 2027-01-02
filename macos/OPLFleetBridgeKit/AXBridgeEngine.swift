@@ -1,5 +1,5 @@
 #if os(macOS)
-import ApplicationServices
+@preconcurrency import ApplicationServices
 import Darwin
 import Foundation
 
@@ -201,6 +201,90 @@ public enum AXBridgeEngine {
         let shift = min(max(attempt, 0), 4)
         let delayUs = min(initialUs << shift, maxUs)
         usleep(delayUs)
+    }
+
+    nonisolated public static func normalizeLabel(_ raw: String?) -> String {
+        guard let raw else { return "" }
+        return raw
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+    }
+
+    nonisolated public static func primaryText(_ title: String?, _ label: String?, _ value: String?) -> String {
+        for raw in [title, label, value] {
+            if let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                return s
+            }
+        }
+        return ""
+    }
+
+    nonisolated public static func writeAtomicFile(_ data: Data, to targetURL: URL, mode: mode_t = 0o600) throws {
+        let parent = targetURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: parent,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let tmpURL = parent.appendingPathComponent(".\(targetURL.lastPathComponent).tmp.\(getpid()).\(UUID().uuidString)")
+        let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        defer {
+            if !closed { _ = Darwin.close(fd) }
+            try? FileManager.default.removeItem(at: tmpURL)
+        }
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                offset += n
+            }
+        }
+        _ = Darwin.fchmod(fd, mode)
+        if Darwin.fcntl(fd, F_FULLFSYNC) == -1 {
+            _ = Darwin.fsync(fd)
+        }
+        closed = true
+        if Darwin.close(fd) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if Darwin.rename(tmpURL.path, targetURL.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+}
+
+public final class AXInFlightGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var busy = false
+
+    public init() {}
+
+    public func tryAcquire() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !busy else { return false }
+        busy = true
+        return true
+    }
+
+    public func release() {
+        lock.lock()
+        busy = false
+        lock.unlock()
     }
 }
 

@@ -1537,7 +1537,7 @@ public enum FleetGPUDateParser {
 // MARK: - Privacy-Clean Generic Showcase Fixtures (Previews & XCTests Only)
 
 public enum FleetGPUConsoleSampleData {
-    /// Generates 100% generic open-source sample data with zero private hostnames, LAN/Tailnet IPs, or user paths.
+    /// Generates generic open-source sample data with zero private hostnames, IPs, or user paths.
     public static func makeShowcaseSnapshot(now: Date = Date()) -> (
         snapshot: FleetGPUSnapshotDocument,
         capabilities: [String: FleetCapabilitySpec],
@@ -1546,590 +1546,65 @@ public enum FleetGPUConsoleSampleData {
         runs: [FleetCoreRunRecord],
         logs: [FleetConsoleLogEntry]
     ) {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
+        let iso = ISO8601DateFormatter(); iso.formatOptions = [.withInternetDateTime]
         let nowStr = iso.string(from: now)
-        let expActive = iso.string(from: now.addingTimeInterval(214))
-        let acqActive = iso.string(from: now.addingTimeInterval(-86))
-        let expOrphan = iso.string(from: now.addingTimeInterval(-18))
-        let acqOrphan = iso.string(from: now.addingTimeInterval(-318))
+        let mkSvc = { (id: String, port: Int, kind: String, host: String, on: Bool, st: FleetGPUServiceState, busy: Bool, used: Int, typ: Int, ttl: Int, rem: Int?, mod: String?, ver: String?, pol: String) in
+            FleetGPUServiceSnapshot(serviceId: id, port: port, kind: kind, endpoint: "\(host):\(port)", online: on, state: st, busy: busy, vramUsedMiB: used, vramTypicalGB: typ, idleTTLSec: ttl, idleTTLRemainingSec: rem, activeModel: mod, runtimeVersion: ver, evictionPolicy: pol)
+        }
+        let activeLease = FleetGPUActiveLease(leaseId: "lease-8f42c1a9", nodeId: "cuda-ws-primary", nodeDisplayName: "CUDA Workstation A", generation: 14, nonce: "a91c04ef1120b7d3", ownerTask: "image-batch-storyboard-04", workloadClass: "foreground", priority: 850, acquiredAt: iso.string(from: now.addingTimeInterval(-86)), expiresAt: iso.string(from: now.addingTimeInterval(214)), ttlRemainingSeconds: 214, exclusiveNode: false, exclusiveTags: ["gpu-exclusive"], capability: "image.anime_nsfw", serviceId: "comfy")
+        let orphanLease = FleetGPUActiveLease(leaseId: "lease-orphan-02b7", nodeId: "cuda-node-secondary", nodeDisplayName: "CUDA Compact Node B", generation: 11, nonce: "c03d9912fe4410aa", ownerTask: "tts-voiceover-ep19-stale", workloadClass: "background", priority: 450, acquiredAt: iso.string(from: now.addingTimeInterval(-318)), expiresAt: iso.string(from: now.addingTimeInterval(-18)), ttlRemainingSeconds: -18, exclusiveNode: false, exclusiveTags: ["gpu-exclusive"], capability: "tts.zh", serviceId: "tts")
 
-        let activeLease = FleetGPUActiveLease(
-            leaseId: "lease-8f42c1a9",
-            nodeId: "cuda-ws-primary",
-            nodeDisplayName: "CUDA Workstation A",
-            generation: 14,
-            nonce: "a91c04ef1120b7d3",
-            ownerTask: "image-batch-storyboard-04",
-            workloadClass: "foreground",
-            priority: 850,
-            acquiredAt: acqActive,
-            expiresAt: expActive,
-            ttlRemainingSeconds: 214,
-            exclusiveNode: false,
-            exclusiveTags: ["gpu-exclusive"],
-            capability: "image.anime_nsfw",
-            serviceId: "comfy"
-        )
+        let nodes = [
+            FleetGPUNodeSnapshot(nodeId: "ctrl-apple-silicon", logicalNodeId: "ws-local-mps", displayName: "Studio M-Pro Controller", tier: .tier0Local, gpuApi: "metal", gpuName: "Apple Silicon Unified GPU (MPS / MLX)", chipSpecSummary: "16-Core CPU · 40-Core GPU · 64 GB Unified Memory", priority: 950, host: "localhost", sshTarget: nil, wakeable: false, powerState: .online, vramUsedMiB: 14_848, vramTotalMiB: 65_536, vramFreeMiB: 50_688, tempC: 44, cpuCores: 16, systemMemoryGB: 64, cpuUtilizationPercent: 18, memoryUtilizationPercent: 42, gpuUtilizationPercent: 12, activeLeases: [], services: [mkSvc("comfy", 28189, "diffusion", "localhost", true, .unloaded, false, 0, 10, 180, nil, nil, "0.50.0", "cooperative_http")], tierNote: "常驻舰队主控与本地 MPS 零延迟应急兜底"),
+            FleetGPUNodeSnapshot(nodeId: "cuda-ws-primary", logicalNodeId: "ws-cuda-a", displayName: "CUDA Workstation A", tier: .tier1LanCuda, gpuApi: "cuda", gpuName: "NVIDIA GeForce RTX 4090 (24 GB)", chipSpecSummary: "32-Core x86_64 · 64 GB DDR5 · RTX 4090 24 GB", priority: 850, host: "cuda-ws-a.local", sshTarget: "operator@cuda-ws-a.local", wakeable: true, powerState: .online, vramUsedMiB: 17_820, vramTotalMiB: 24_564, vramFreeMiB: 6_744, tempC: 63, cpuCores: 32, systemMemoryGB: 64, cpuUtilizationPercent: 34, memoryUtilizationPercent: 48, gpuUtilizationPercent: 78, activeLeases: [activeLease], services: [
+                mkSvc("comfy", 28189, "diffusion", "cuda-ws-a.local", true, .busy, true, 10_640, 10, 180, nil, "wai-illustrious-sdxl@v16-dmd2", "0.50.0", "cooperative_http"),
+                mkSvc("tts", 18940, "tts", "cuda-ws-a.local", true, .warmIdle, false, 5_480, 6, 180, 132, "breeze-tts-2@v3.0.0", "3.0.0", "cooperative_http"),
+                mkSvc("rp-llm", 8080, "llm", "cuda-ws-a.local", false, .unloaded, false, 0, 20, 180, nil, nil, nil, "systemd_stop"),
+                mkSvc("immich-ml", 3003, "ml_index", "cuda-ws-a.local", true, .unloaded, false, 320, 4, 120, nil, nil, "1.131.3", "observe_and_avoid"),
+            ]),
+            FleetGPUNodeSnapshot(nodeId: "cuda-node-secondary", logicalNodeId: "ws-cuda-b", displayName: "CUDA Compact Node B", tier: .tier1LanCuda, gpuApi: "cuda", gpuName: "NVIDIA GeForce RTX 3090 (24 GB)", chipSpecSummary: "24-Core x86_64 · 64 GB DDR4 · RTX 3090 24 GB", priority: 550, host: "cuda-node-b.local", sshTarget: "operator@cuda-node-b.local", wakeable: true, powerState: .sleeping, vramUsedMiB: 0, vramTotalMiB: 24_576, vramFreeMiB: 24_576, tempC: nil, cpuCores: 24, systemMemoryGB: 64, activeLeases: [orphanLease], services: [
+                mkSvc("comfy", 28189, "diffusion", "cuda-node-b.local", false, .unloaded, false, 0, 10, 180, nil, nil, nil, "cooperative_http"),
+                mkSvc("tts", 18940, "tts", "cuda-node-b.local", false, .unloaded, false, 0, 6, 180, nil, nil, nil, "cooperative_http"),
+            ]),
+            FleetGPUNodeSnapshot(nodeId: "tier2-hpc-slurm", logicalNodeId: "hpc-slurm", displayName: "Research Slurm Cluster", tier: .tier2HpcSlurm, gpuApi: "cuda", gpuName: "16× A100 / RTX 3090 + 96 GB PPU Pool", chipSpecSummary: "Slurm Batch Queue · >24 GB 大显存批处理队列", priority: 300, host: "slurm-login.internal", sshTarget: "researcher@slurm-login.internal", wakeable: false, powerState: .unconfigured, vramUsedMiB: 0, vramTotalMiB: 81_920, vramFreeMiB: 81_920, tierNote: "Thin Slurm Batch Adapter · 空闲 6 卡可投递（1-GPU 起步，拉回产物即释）"),
+            FleetGPUNodeSnapshot(nodeId: "tier3-cloud-colab", logicalNodeId: "colab-burst", displayName: "Cloud Colab Burst Runner", tier: .tier3CloudColab, gpuApi: "cuda", gpuName: "Ephemeral L4 / A100 / H100 Runtime", chipSpecSummary: "google-colab-cli · colab run 一次性弹性会话", priority: 150, host: "ephemeral-colab", wakeable: false, powerState: .unconfigured, vramUsedMiB: 0, vramTotalMiB: 40_960, vramFreeMiB: 40_960, tierNote: "Thin Ephemeral Burst Adapter · 本地与集群均不可达时按需突发执行"),
+        ]
+        let ticket = FleetGPUDemandTicket(ticketId: "wait-cap-img-01", capability: "image.anime_nsfw", serviceId: "comfy", priority: 850, ownerTask: "tavern-scene-illustrate-09", requestedNode: "auto", createdAt: iso.string(from: now.addingTimeInterval(-6)), expiresAt: iso.string(from: now.addingTimeInterval(39)))
+        let directive = FleetGPUYieldDirective(serviceId: "tts", heldCards: 2, targetMaxCards: 1, yieldNodes: ["cuda-node-secondary"], retainNodes: ["cuda-ws-primary"], yieldMode: "scale_down_to_one", waitingServices: ["comfy"], waitingCapabilities: ["image.anime_nsfw"])
+        let bz = FleetGPUBalanceZoneSnapshot(active: true, reservedLanes: 1, onlineGPUCount: 2, freeOnlineGPUCount: 0, waitingServices: ["comfy"], waitingCapabilities: ["image.anime_nsfw"], yieldMode: "scale_down_to_one", targetMaxCards: 1, yieldNodes: ["cuda-node-secondary"], directives: ["tts": directive])
+        let snapshot = FleetGPUSnapshotDocument(schema: "opl_fleet_gpu_status.v1", controller: "ctrl-apple-silicon", observedAt: nowStr, snapshotSource: "cache", snapshotAgeMs: 420, nodes: nodes, waitingDemand: [ticket], balanceZone: bz)
 
-        let orphanLease = FleetGPUActiveLease(
-            leaseId: "lease-orphan-02b7",
-            nodeId: "cuda-node-secondary",
-            nodeDisplayName: "CUDA Compact Node B",
-            generation: 11,
-            nonce: "c03d9912fe4410aa",
-            ownerTask: "tts-voiceover-ep19-stale",
-            workloadClass: "background",
-            priority: 450,
-            acquiredAt: acqOrphan,
-            expiresAt: expOrphan,
-            ttlRemainingSeconds: -18,
-            exclusiveNode: false,
-            exclusiveTags: ["gpu-exclusive"],
-            capability: "tts.zh",
-            serviceId: "tts"
-        )
-
-        let tier0Mac = FleetGPUNodeSnapshot(
-            nodeId: "ctrl-apple-silicon",
-            logicalNodeId: "ws-local-mps",
-            displayName: "Studio M-Pro Controller",
-            tier: .tier0Local,
-            gpuApi: "metal",
-            gpuName: "Apple Silicon Unified GPU (MPS / MLX)",
-            chipSpecSummary: "16-Core CPU · 40-Core GPU · 64 GB Unified Memory",
-            priority: 950,
-            host: "localhost",
-            sshTarget: nil,
-            wakeable: false,
-            powerState: .online,
-            vramUsedMiB: 14_848,
-            vramTotalMiB: 65_536,
-            vramFreeMiB: 50_688,
-            tempC: 44,
-            cpuCores: 16,
-            systemMemoryGB: 64,
-            cpuUtilizationPercent: 18,
-            memoryUtilizationPercent: 42,
-            gpuUtilizationPercent: 12,
-            activeLeases: [],
-            services: [
-                FleetGPUServiceSnapshot(
-                    serviceId: "comfy",
-                    port: 28189,
-                    kind: "diffusion",
-                    endpoint: "localhost:28189",
-                    online: true,
-                    state: .unloaded,
-                    busy: false,
-                    vramUsedMiB: 0,
-                    vramTypicalGB: 10,
-                    idleTTLSec: 180,
-                    runtimeVersion: "0.50.0",
-                    evictionPolicy: "cooperative_http"
-                ),
-            ],
-            tierNote: "常驻舰队主控与本地 MPS 零延迟应急兜底"
-        )
-
-        let tier1Primary = FleetGPUNodeSnapshot(
-            nodeId: "cuda-ws-primary",
-            logicalNodeId: "ws-cuda-a",
-            displayName: "CUDA Workstation A",
-            tier: .tier1LanCuda,
-            gpuApi: "cuda",
-            gpuName: "NVIDIA GeForce RTX 4090 (24 GB)",
-            chipSpecSummary: "32-Core x86_64 · 64 GB DDR5 · RTX 4090 24 GB",
-            priority: 850,
-            host: "cuda-ws-a.local",
-            sshTarget: "operator@cuda-ws-a.local",
-            wakeable: true,
-            powerState: .online,
-            vramUsedMiB: 17_820,
-            vramTotalMiB: 24_564,
-            vramFreeMiB: 6_744,
-            tempC: 63,
-            cpuCores: 32,
-            systemMemoryGB: 64,
-            cpuUtilizationPercent: 34,
-            memoryUtilizationPercent: 48,
-            gpuUtilizationPercent: 78,
-            activeLeases: [activeLease],
-            services: [
-                FleetGPUServiceSnapshot(
-                    serviceId: "comfy",
-                    port: 28189,
-                    kind: "diffusion",
-                    endpoint: "cuda-ws-a.local:28189",
-                    online: true,
-                    state: .busy,
-                    busy: true,
-                    vramUsedMiB: 10_640,
-                    vramTypicalGB: 10,
-                    idleTTLSec: 180,
-                    idleTTLRemainingSec: nil,
-                    activeModel: "wai-illustrious-sdxl@v16-dmd2",
-                    runtimeVersion: "0.50.0",
-                    evictionPolicy: "cooperative_http"
-                ),
-                FleetGPUServiceSnapshot(
-                    serviceId: "tts",
-                    port: 18940,
-                    kind: "tts",
-                    endpoint: "cuda-ws-a.local:18940",
-                    online: true,
-                    state: .warmIdle,
-                    busy: false,
-                    vramUsedMiB: 5_480,
-                    vramTypicalGB: 6,
-                    idleTTLSec: 180,
-                    idleTTLRemainingSec: 132,
-                    activeModel: "breeze-tts-2@v3.0.0",
-                    runtimeVersion: "3.0.0",
-                    evictionPolicy: "cooperative_http"
-                ),
-                FleetGPUServiceSnapshot(
-                    serviceId: "rp-llm",
-                    port: 8080,
-                    kind: "llm",
-                    endpoint: "cuda-ws-a.local:8080",
-                    online: false,
-                    state: .unloaded,
-                    busy: false,
-                    vramUsedMiB: 0,
-                    vramTypicalGB: 20,
-                    idleTTLSec: 180,
-                    evictionPolicy: "systemd_stop"
-                ),
-                FleetGPUServiceSnapshot(
-                    serviceId: "immich-ml",
-                    port: 3003,
-                    kind: "ml_index",
-                    endpoint: "cuda-ws-a.local:3003",
-                    online: true,
-                    state: .unloaded,
-                    busy: false,
-                    vramUsedMiB: 320,
-                    vramTypicalGB: 4,
-                    idleTTLSec: 120,
-                    runtimeVersion: "1.131.3",
-                    evictionPolicy: "observe_and_avoid"
-                ),
-            ]
-        )
-
-        let tier1Secondary = FleetGPUNodeSnapshot(
-            nodeId: "cuda-node-secondary",
-            logicalNodeId: "ws-cuda-b",
-            displayName: "CUDA Compact Node B",
-            tier: .tier1LanCuda,
-            gpuApi: "cuda",
-            gpuName: "NVIDIA GeForce RTX 3090 (24 GB)",
-            chipSpecSummary: "24-Core x86_64 · 64 GB DDR4 · RTX 3090 24 GB",
-            priority: 550,
-            host: "cuda-node-b.local",
-            sshTarget: "operator@cuda-node-b.local",
-            wakeable: true,
-            powerState: .sleeping,
-            vramUsedMiB: 0,
-            vramTotalMiB: 24_576,
-            vramFreeMiB: 24_576,
-            tempC: nil,
-            cpuCores: 24,
-            systemMemoryGB: 64,
-            activeLeases: [orphanLease],
-            services: [
-                FleetGPUServiceSnapshot(
-                    serviceId: "comfy",
-                    port: 28189,
-                    kind: "diffusion",
-                    endpoint: "cuda-node-b.local:28189",
-                    online: false,
-                    state: .unloaded,
-                    vramTypicalGB: 10,
-                    evictionPolicy: "cooperative_http"
-                ),
-                FleetGPUServiceSnapshot(
-                    serviceId: "tts",
-                    port: 18940,
-                    kind: "tts",
-                    endpoint: "cuda-node-b.local:18940",
-                    online: false,
-                    state: .unloaded,
-                    vramTypicalGB: 6,
-                    evictionPolicy: "cooperative_http"
-                ),
-            ]
-        )
-
-        let tier2Hpc = FleetGPUNodeSnapshot(
-            nodeId: "tier2-hpc-slurm",
-            logicalNodeId: "hpc-slurm",
-            displayName: "Research Slurm Cluster",
-            tier: .tier2HpcSlurm,
-            gpuApi: "cuda",
-            gpuName: "16× A100 / RTX 3090 + 96 GB PPU Pool",
-            chipSpecSummary: "Slurm Batch Queue · >24 GB 大显存批处理队列",
-            priority: 300,
-            host: "slurm-login.internal",
-            sshTarget: "researcher@slurm-login.internal",
-            wakeable: false,
-            powerState: .unconfigured,
-            vramUsedMiB: 0,
-            vramTotalMiB: 81_920,
-            vramFreeMiB: 81_920,
-            tierNote: "Thin Slurm Batch Adapter · 空闲 6 卡可投递（1-GPU 起步，拉回产物即释）"
-        )
-
-        let tier3Colab = FleetGPUNodeSnapshot(
-            nodeId: "tier3-cloud-colab",
-            logicalNodeId: "colab-burst",
-            displayName: "Cloud Colab Burst Runner",
-            tier: .tier3CloudColab,
-            gpuApi: "cuda",
-            gpuName: "Ephemeral L4 / A100 / H100 Runtime",
-            chipSpecSummary: "google-colab-cli · colab run 一次性弹性会话",
-            priority: 150,
-            host: "ephemeral-colab",
-            wakeable: false,
-            powerState: .unconfigured,
-            vramUsedMiB: 0,
-            vramTotalMiB: 40_960,
-            vramFreeMiB: 40_960,
-            tierNote: "Thin Ephemeral Burst Adapter · 本地与集群均不可达时按需突发执行"
-        )
-
-        let sampleTicket = FleetGPUDemandTicket(
-            ticketId: "wait-cap-img-01",
-            capability: "image.anime_nsfw",
-            serviceId: "comfy",
-            priority: 850,
-            ownerTask: "tavern-scene-illustrate-09",
-            requestedNode: "auto",
-            createdAt: iso.string(from: now.addingTimeInterval(-6)),
-            expiresAt: iso.string(from: now.addingTimeInterval(39))
-        )
-
-        let sampleDirective = FleetGPUYieldDirective(
-            serviceId: "tts",
-            heldCards: 2,
-            targetMaxCards: 1,
-            yieldNodes: ["cuda-node-secondary"],
-            retainNodes: ["cuda-ws-primary"],
-            yieldMode: "scale_down_to_one",
-            waitingServices: ["comfy"],
-            waitingCapabilities: ["image.anime_nsfw"]
-        )
-
-        let sampleBalanceZone = FleetGPUBalanceZoneSnapshot(
-            active: true,
-            reservedLanes: 1,
-            onlineGPUCount: 2,
-            freeOnlineGPUCount: 0,
-            waitingServices: ["comfy"],
-            waitingCapabilities: ["image.anime_nsfw"],
-            yieldMode: "scale_down_to_one",
-            targetMaxCards: 1,
-            yieldNodes: ["cuda-node-secondary"],
-            directives: ["tts": sampleDirective]
-        )
-
-        let snapshot = FleetGPUSnapshotDocument(
-            schema: "opl_fleet_gpu_status.v1",
-            controller: "ctrl-apple-silicon",
-            observedAt: nowStr,
-            snapshotSource: "cache",
-            snapshotAgeMs: 420,
-            nodes: [tier0Mac, tier1Primary, tier1Secondary, tier2Hpc, tier3Colab],
-            waitingDemand: [sampleTicket],
-            balanceZone: sampleBalanceZone
-        )
-
+        let cap = { (svc: String, vram: Int, tiers: [String], ref: String, prof: String) in FleetCapabilitySpec(serviceId: svc, minVramGB: vram, allowedTiers: tiers, defaultModelRef: ref, paramsProfile: prof, allowCloudFallback: false) }
         let capabilities: [String: FleetCapabilitySpec] = [
-            "image.anime_nsfw": FleetCapabilitySpec(
-                serviceId: "comfy",
-                minVramGB: 10,
-                allowedTiers: ["lan", "local"],
-                defaultModelRef: "wai-illustrious-sdxl@v16-dmd2",
-                paramsProfile: "fast_dmd2_6step",
-                allowCloudFallback: false
-            ),
-            "image.realistic_nsfw": FleetCapabilitySpec(
-                serviceId: "comfy",
-                minVramGB: 12,
-                allowedTiers: ["lan", "local"],
-                defaultModelRef: "chroma1-hd@v1",
-                paramsProfile: "chroma_realistic",
-                allowCloudFallback: false
-            ),
-            "image.edit_nsfw": FleetCapabilitySpec(
-                serviceId: "comfy",
-                minVramGB: 12,
-                allowedTiers: ["lan", "local"],
-                defaultModelRef: "qwen-rapid-aio-nsfw@v23",
-                paramsProfile: "qwen_rapid_4step",
-                allowCloudFallback: false
-            ),
-            "tts.zh": FleetCapabilitySpec(
-                serviceId: "tts",
-                minVramGB: 6,
-                allowedTiers: ["lan", "local"],
-                defaultModelRef: "breeze-tts-2@v3.0.0",
-                paramsProfile: "breeze_bf16_sdpa",
-                allowCloudFallback: false
-            ),
-            "llm.rp_local": FleetCapabilitySpec(
-                serviceId: "rp-llm",
-                minVramGB: 18,
-                allowedTiers: ["lan", "local"],
-                defaultModelRef: "rp-local-27b@q4_k_m",
-                paramsProfile: "context_16k",
-                allowCloudFallback: false
-            ),
-            "immich-ml": FleetCapabilitySpec(
-                serviceId: "immich-ml",
-                minVramGB: 4,
-                allowedTiers: ["lan"],
-                defaultModelRef: "immich-clip-buffalo_l@v1.131",
-                paramsProfile: "ttl_120s_arena_off",
-                allowCloudFallback: false
-            ),
-            "photo.restore": FleetCapabilitySpec(
-                serviceId: "comfy",
-                minVramGB: 6,
-                allowedTiers: ["lan", "local"],
-                defaultModelRef: "codeformer-ddcolor@v1",
-                paramsProfile: "restore_colorize",
-                allowCloudFallback: false
-            ),
+            "image.anime_nsfw": cap("comfy", 10, ["lan", "local"], "wai-illustrious-sdxl@v16-dmd2", "fast_dmd2_6step"),
+            "image.realistic_nsfw": cap("comfy", 12, ["lan", "local"], "chroma1-hd@v1", "chroma_realistic"),
+            "image.edit_nsfw": cap("comfy", 12, ["lan", "local"], "qwen-rapid-aio-nsfw@v23", "qwen_rapid_4step"),
+            "tts.zh": cap("tts", 6, ["lan", "local"], "breeze-tts-2@v3.0.0", "breeze_bf16_sdpa"),
+            "llm.rp_local": cap("rp-llm", 18, ["lan", "local"], "rp-local-27b@q4_k_m", "context_16k"),
+            "immich-ml": cap("immich-ml", 4, ["lan"], "immich-clip-buffalo_l@v1.131", "ttl_120s_arena_off"),
+            "photo.restore": cap("comfy", 6, ["lan", "local"], "codeformer-ddcolor@v1", "restore_colorize"),
         ]
-
+        let nsA = { (st: FleetNodeModelAlignmentState, miss: [String], dep: [String]) in FleetModelNodeCheckDetail(nodeId: "cuda-ws-primary", nodeDisplayName: "CUDA Workstation A", status: st, missingFiles: miss, deprecatedFiles: dep) }
+        let nsB = FleetModelNodeCheckDetail(nodeId: "cuda-node-secondary", nodeDisplayName: "CUDA Compact Node B", status: .sleepingPending)
+        let nsM = FleetModelNodeCheckDetail(nodeId: "ctrl-apple-silicon", nodeDisplayName: "Studio M-Pro Controller", status: .aligned)
         let models: [FleetModelAlignmentRow] = [
-            FleetModelAlignmentRow(
-                modelRef: "wai-illustrious-sdxl@v16-dmd2",
-                lockedVersion: "16.0+dmd2-fp16",
-                serviceId: "comfy",
-                capabilities: ["image.anime_nsfw"],
-                targetGroups: ["gpu-cuda", "apple-mps"],
-                fileCount: 2,
-                totalBytes: 7_331_895_274,
-                runtimeSummary: "ComfyUI 0.50.0 · PyTorch 2.7.0+cu128 · IdleTTL 180s",
-                nodeStates: [
-                    FleetModelNodeCheckDetail(
-                        nodeId: "cuda-ws-primary",
-                        nodeDisplayName: "CUDA Workstation A",
-                        status: .prunableLegacy,
-                        deprecatedFiles: ["checkpoints/waiIllustriousSDXL_v140.safetensors"]
-                    ),
-                    FleetModelNodeCheckDetail(
-                        nodeId: "cuda-node-secondary",
-                        nodeDisplayName: "CUDA Compact Node B",
-                        status: .sleepingPending
-                    ),
-                    FleetModelNodeCheckDetail(
-                        nodeId: "ctrl-apple-silicon",
-                        nodeDisplayName: "Studio M-Pro Controller",
-                        status: .aligned
-                    ),
-                ],
-                upstreamRepo: "WAI-NSFW-illustrious-SDXL",
-                upstreamAvailableVersion: nil,
-                upstreamUpdateAvailable: false
-            ),
-            FleetModelAlignmentRow(
-                modelRef: "chroma1-hd@v1",
-                lockedVersion: "1.0-hybrid-large-rev2",
-                serviceId: "comfy",
-                capabilities: ["image.realistic_nsfw"],
-                targetGroups: ["gpu-cuda"],
-                fileCount: 3,
-                totalBytes: 14_686_024_485,
-                runtimeSummary: "ComfyUI 0.50.0 · FP8 Scaled Hybrid",
-                nodeStates: [
-                    FleetModelNodeCheckDetail(
-                        nodeId: "cuda-ws-primary",
-                        nodeDisplayName: "CUDA Workstation A",
-                        status: .aligned
-                    ),
-                    FleetModelNodeCheckDetail(
-                        nodeId: "cuda-node-secondary",
-                        nodeDisplayName: "CUDA Compact Node B",
-                        status: .sleepingPending
-                    ),
-                ],
-                upstreamRepo: "lodestones/Chroma",
-                upstreamAvailableVersion: "1.1-hybrid-preview",
-                upstreamUpdateAvailable: true
-            ),
-            FleetModelAlignmentRow(
-                modelRef: "qwen-rapid-aio-nsfw@v23",
-                lockedVersion: "23.0-fp8-4step",
-                serviceId: "comfy",
-                capabilities: ["image.edit_nsfw"],
-                targetGroups: ["gpu-cuda"],
-                fileCount: 1,
-                totalBytes: 11_842_104_320,
-                runtimeSummary: "ComfyUI 0.50.0 · Rapid 4-Step Edit",
-                nodeStates: [
-                    FleetModelNodeCheckDetail(
-                        nodeId: "cuda-ws-primary",
-                        nodeDisplayName: "CUDA Workstation A",
-                        status: .drifted,
-                        missingFiles: ["diffusion_models/Qwen-Rapid-AIO-NSFW-v23.safetensors"]
-                    ),
-                    FleetModelNodeCheckDetail(
-                        nodeId: "cuda-node-secondary",
-                        nodeDisplayName: "CUDA Compact Node B",
-                        status: .sleepingPending
-                    ),
-                ],
-                upstreamRepo: "Qwen-Rapid-AIO",
-                upstreamAvailableVersion: nil,
-                upstreamUpdateAvailable: false
-            ),
-            FleetModelAlignmentRow(
-                modelRef: "breeze-tts-2@v3.0.0",
-                lockedVersion: "3.0.0-bf16-sdpa",
-                serviceId: "tts",
-                capabilities: ["tts.zh"],
-                targetGroups: ["gpu-cuda"],
-                fileCount: 2,
-                totalBytes: 4_812_400_128,
-                runtimeSummary: "opl-tts-cuda 3.0.0 · IdleTTL 180s",
-                nodeStates: [
-                    FleetModelNodeCheckDetail(
-                        nodeId: "cuda-ws-primary",
-                        nodeDisplayName: "CUDA Workstation A",
-                        status: .aligned
-                    ),
-                    FleetModelNodeCheckDetail(
-                        nodeId: "cuda-node-secondary",
-                        nodeDisplayName: "CUDA Compact Node B",
-                        status: .sleepingPending
-                    ),
-                ],
-                upstreamRepo: "VoxCPM / Breeze-TTS",
-                upstreamAvailableVersion: nil,
-                upstreamUpdateAvailable: false
-            ),
-            FleetModelAlignmentRow(
-                modelRef: "rp-local-27b@q4_k_m",
-                lockedVersion: "27b-instruct-q4_k_m",
-                serviceId: "rp-llm",
-                capabilities: ["llm.rp_local"],
-                targetGroups: ["gpu-cuda", "apple-mps"],
-                fileCount: 1,
-                totalBytes: 16_940_220_416,
-                runtimeSummary: "llama.cpp server · Context 16k · 切离即停",
-                nodeStates: [
-                    FleetModelNodeCheckDetail(
-                        nodeId: "cuda-ws-primary",
-                        nodeDisplayName: "CUDA Workstation A",
-                        status: .aligned
-                    ),
-                    FleetModelNodeCheckDetail(
-                        nodeId: "ctrl-apple-silicon",
-                        nodeDisplayName: "Studio M-Pro Controller",
-                        status: .aligned
-                    ),
-                ],
-                upstreamRepo: nil,
-                upstreamAvailableVersion: nil,
-                upstreamUpdateAvailable: false
-            ),
+            FleetModelAlignmentRow(modelRef: "wai-illustrious-sdxl@v16-dmd2", lockedVersion: "16.0+dmd2-fp16", serviceId: "comfy", capabilities: ["image.anime_nsfw"], targetGroups: ["gpu-cuda", "apple-mps"], fileCount: 2, totalBytes: 7_331_895_274, runtimeSummary: "ComfyUI 0.50.0 · PyTorch 2.7.0+cu128 · IdleTTL 180s", nodeStates: [nsA(.prunableLegacy, [], ["checkpoints/waiIllustriousSDXL_v140.safetensors"]), nsB, nsM], upstreamRepo: "WAI-NSFW-illustrious-SDXL", upstreamAvailableVersion: nil, upstreamUpdateAvailable: false),
+            FleetModelAlignmentRow(modelRef: "chroma1-hd@v1", lockedVersion: "1.0-hybrid-large-rev2", serviceId: "comfy", capabilities: ["image.realistic_nsfw"], targetGroups: ["gpu-cuda"], fileCount: 3, totalBytes: 14_686_024_485, runtimeSummary: "ComfyUI 0.50.0 · FP8 Scaled Hybrid", nodeStates: [nsA(.aligned, [], []), nsB], upstreamRepo: "lodestones/Chroma", upstreamAvailableVersion: "1.1-hybrid-preview", upstreamUpdateAvailable: true),
+            FleetModelAlignmentRow(modelRef: "qwen-rapid-aio-nsfw@v23", lockedVersion: "23.0-fp8-4step", serviceId: "comfy", capabilities: ["image.edit_nsfw"], targetGroups: ["gpu-cuda"], fileCount: 1, totalBytes: 11_842_104_320, runtimeSummary: "ComfyUI 0.50.0 · Rapid 4-Step Edit", nodeStates: [nsA(.drifted, ["diffusion_models/Qwen-Rapid-AIO-NSFW-v23.safetensors"], []), nsB], upstreamRepo: "Qwen-Rapid-AIO", upstreamAvailableVersion: nil, upstreamUpdateAvailable: false),
+            FleetModelAlignmentRow(modelRef: "breeze-tts-2@v3.0.0", lockedVersion: "3.0.0-bf16-sdpa", serviceId: "tts", capabilities: ["tts.zh"], targetGroups: ["gpu-cuda"], fileCount: 2, totalBytes: 4_812_400_128, runtimeSummary: "opl-tts-cuda 3.0.0 · IdleTTL 180s", nodeStates: [nsA(.aligned, [], []), nsB], upstreamRepo: "VoxCPM / Breeze-TTS", upstreamAvailableVersion: nil, upstreamUpdateAvailable: false),
+            FleetModelAlignmentRow(modelRef: "rp-local-27b@q4_k_m", lockedVersion: "27b-instruct-q4_k_m", serviceId: "rp-llm", capabilities: ["llm.rp_local"], targetGroups: ["gpu-cuda", "apple-mps"], fileCount: 1, totalBytes: 16_940_220_416, runtimeSummary: "llama.cpp server · Context 16k · 切离即停", nodeStates: [nsA(.aligned, [], []), nsM], upstreamRepo: nil, upstreamAvailableVersion: nil, upstreamUpdateAvailable: false),
         ]
-
-        let runtimeBaseline = FleetRuntimeBaselineSummary(
-            comfyUIVersion: "0.50.0",
-            pytorchVersion: "2.7.0+cu128",
-            idleUnloadPluginSummary: "opl_idle_unload · 180s L1 自释已启用",
-            immichBaselineSummary: "WORKERS=1 · TTL=120s · ARENA=false",
-            renderdVersion: "0.9.0",
-            allOnlineAligned: false
-        )
-
+        let runtimeBaseline = FleetRuntimeBaselineSummary(comfyUIVersion: "0.50.0", pytorchVersion: "2.7.0+cu128", idleUnloadPluginSummary: "opl_idle_unload · 180s L1 自释已启用", immichBaselineSummary: "WORKERS=1 · TTL=120s · ARENA=false", renderdVersion: "0.9.0", allOnlineAligned: false)
         let runs: [FleetCoreRunRecord] = [
-            FleetCoreRunRecord(
-                runId: "cap-acq-91e40b",
-                executedOn: "cuda-ws-primary",
-                originCarrier: "opl-image-lab",
-                originContext: "image-storyboard",
-                routeChannel: "lan",
-                commandSummary: "opl-fleet cap acquire image.anime_nsfw --owner-task image-batch-storyboard-04 (warm_hit +300)",
-                status: "completed",
-                startedAt: iso.string(from: now.addingTimeInterval(-86)),
-                finishedAt: iso.string(from: now.addingTimeInterval(-85)),
-                durationMs: 42,
-                exitCode: 0,
-                warmHit: true,
-                capability: "image.anime_nsfw"
-            ),
-            FleetCoreRunRecord(
-                runId: "cap-acq-77c21a",
-                executedOn: "cuda-ws-primary",
-                originCarrier: "opl-autocast",
-                originContext: "voice-synth",
-                routeChannel: "lan",
-                commandSummary: "opl-fleet cap acquire tts.zh --on-busy failover (evicted idle comfy -> 32 MiB)",
-                status: "completed",
-                startedAt: iso.string(from: now.addingTimeInterval(-420)),
-                finishedAt: iso.string(from: now.addingTimeInterval(-419)),
-                durationMs: 890,
-                exitCode: 0,
-                warmHit: false,
-                evictedServices: ["comfy"],
-                capability: "tts.zh"
-            ),
-            FleetCoreRunRecord(
-                runId: "rc-run-55a90f",
-                executedOn: "cuda-node-secondary",
-                originCarrier: "opl-tavern-lab",
-                originContext: "scene-illustrate",
-                routeChannel: "lan",
-                commandSummary: "opl-fleet cap acquire image.realistic_nsfw --allow-wake",
-                status: "completed",
-                startedAt: iso.string(from: now.addingTimeInterval(-1840)),
-                finishedAt: iso.string(from: now.addingTimeInterval(-1801)),
-                durationMs: 38_420,
-                wakeMs: 36_100,
-                exitCode: 0,
-                woken: true,
-                capability: "image.realistic_nsfw"
-            ),
-            FleetCoreRunRecord(
-                runId: "rc-run-31d08c",
-                executedOn: "ctrl-apple-silicon",
-                originCarrier: "codex",
-                originContext: "opl-flow",
-                routeChannel: "local",
-                commandSummary: "cargo test --manifest-path native/opl-fleet-core/Cargo.toml",
-                status: "completed",
-                startedAt: iso.string(from: now.addingTimeInterval(-2600)),
-                finishedAt: iso.string(from: now.addingTimeInterval(-2596)),
-                durationMs: 3_410,
-                exitCode: 0
-            ),
+            FleetCoreRunRecord(runId: "cap-acq-91e40b", executedOn: "cuda-ws-primary", originCarrier: "opl-image-lab", originContext: "image-storyboard", routeChannel: "lan", commandSummary: "opl-fleet cap acquire image.anime_nsfw --owner-task image-batch-storyboard-04 (warm_hit +300)", status: "completed", startedAt: iso.string(from: now.addingTimeInterval(-86)), finishedAt: iso.string(from: now.addingTimeInterval(-85)), durationMs: 42, exitCode: 0, warmHit: true, capability: "image.anime_nsfw"),
+            FleetCoreRunRecord(runId: "cap-acq-77c21a", executedOn: "cuda-ws-primary", originCarrier: "opl-autocast", originContext: "voice-synth", routeChannel: "lan", commandSummary: "opl-fleet cap acquire tts.zh --on-busy failover (evicted idle comfy -> 32 MiB)", status: "completed", startedAt: iso.string(from: now.addingTimeInterval(-420)), finishedAt: iso.string(from: now.addingTimeInterval(-419)), durationMs: 890, exitCode: 0, warmHit: false, evictedServices: ["comfy"], capability: "tts.zh"),
+            FleetCoreRunRecord(runId: "rc-run-55a90f", executedOn: "cuda-node-secondary", originCarrier: "opl-tavern-lab", originContext: "scene-illustrate", routeChannel: "lan", commandSummary: "opl-fleet cap acquire image.realistic_nsfw --allow-wake", status: "completed", startedAt: iso.string(from: now.addingTimeInterval(-1840)), finishedAt: iso.string(from: now.addingTimeInterval(-1801)), durationMs: 38_420, wakeMs: 36_100, exitCode: 0, woken: true, capability: "image.realistic_nsfw"),
+            FleetCoreRunRecord(runId: "rc-run-31d08c", executedOn: "ctrl-apple-silicon", originCarrier: "codex", originContext: "opl-flow", routeChannel: "local", commandSummary: "cargo test --manifest-path native/opl-fleet-core/Cargo.toml", status: "completed", startedAt: iso.string(from: now.addingTimeInterval(-2600)), finishedAt: iso.string(from: now.addingTimeInterval(-2596)), durationMs: 3_410, exitCode: 0),
         ]
-
         let logs: [FleetConsoleLogEntry] = [
-            FleetConsoleLogEntry(
-                timestamp: now.addingTimeInterval(-15),
-                title: "并发局域网显存快照刷新完成",
-                commandLabel: "opl-fleet-core gpu status --fresh",
-                durationMs: 48,
-                succeeded: true,
-                detail: "探测 2 台 Tier 1 CUDA 节点 + 1 台 Tier 0 控制中枢（1 在线 · 1 S4 休眠，零误唤醒）。"
-            ),
-            FleetConsoleLogEntry(
-                timestamp: now.addingTimeInterval(-120),
-                title: "声明式模型锁对齐巡检完成",
-                commandLabel: "opl-fleet model sync --check",
-                durationMs: 312,
-                succeeded: true,
-                detail: "锁定 5 组模型基线：发现 1 项待同步权重、1 项可清理旧版 v14 权重、1 项上游预览版本待人工审阅。"
-            ),
+            FleetConsoleLogEntry(timestamp: now.addingTimeInterval(-15), title: "并发局域网显存快照刷新完成", commandLabel: "opl-fleet-core gpu status --fresh", durationMs: 48, succeeded: true, detail: "探测 2 台 Tier 1 CUDA 节点 + 1 台 Tier 0 控制中枢（1 在线 · 1 S4 休眠，零误唤醒）。"),
+            FleetConsoleLogEntry(timestamp: now.addingTimeInterval(-120), title: "声明式模型锁对齐巡检完成", commandLabel: "opl-fleet model sync --check", durationMs: 312, succeeded: true, detail: "锁定 5 组模型基线：发现 1 项待同步权重、1 项可清理旧版 v14 权重、1 项上游预览版本待人工审阅。"),
         ]
-
         return (snapshot, capabilities, models, runtimeBaseline, runs, logs)
     }
 }

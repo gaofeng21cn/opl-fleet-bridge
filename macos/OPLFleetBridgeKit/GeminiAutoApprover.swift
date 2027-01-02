@@ -51,245 +51,72 @@ public enum ApprovalEvaluationDecision: Equatable, Sendable {
 
 public struct ApprovalCardEvaluator: Sendable {
     public static let excludedContainerRoles: Set<String> = [
-        "AXOutline",
-        "AXOutlineRow",
-        "AXToolbar",
-        "AXMenuBar",
-        "AXMenuBarItem",
-        "AXMenu",
-        "AXMenuItem",
-        "AXTabGroup",
+        "AXOutline", "AXOutlineRow", "AXToolbar", "AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem", "AXTabGroup",
+    ]
+    public static let excludedIdentifierPrefixes = ["message-action-", "composer-", "sidebar-", "toolbar-"]
+
+    public static let alwaysAllowButtonLabels = [
+        "allow always", "always allow", "always approve",
+        "始终允许", "总是允许", "一律允许", "始終允許", "總是允許", "一律允許",
+    ]
+    public static let conversationAllowButtonLabels = [
+        "allow for this chat", "allow in this chat", "always allow for this chat", "always allow in this chat",
+        "allow for this conversation", "allow in this conversation", "allow all in this conversation",
+        "always allow for this conversation", "always allow in this conversation",
+        "allow for this thread", "allow for thread", "allow in this thread",
+        "allow for this session", "allow in this session", "always allow for this session", "always allow in this session",
+        "在本次对话中都允许", "在本次对话中允许", "在本次对话中均允许", "在本次对话中始终允许",
+        "在此对话中允许", "在此对话中都允许", "在此对话中均允许", "在此对话中始终允许",
+        "在这次对话中都允许", "在这次对话中允许", "在这个对话中都允许", "在这个对话中允许",
+        "在本对话中都允许", "在本对话中允许", "本次对话中都允许", "本次对话中允许",
+        "本次对话都允许", "本次对话允许", "本次对话均允许", "此对话中都允许", "此对话中允许",
+        "此对话都允许", "此对话允许", "允许此对话使用", "本次会话允许", "本次会话都允许",
+        "在本次会话中允许", "在本次会话中都允许", "在此会话中允许", "在此会话中都允许",
+        "在本次對話中都允許", "在本次對話中允許", "在這個對話中允許", "在這個對話中都允許",
+        "在此對話中允許", "在此對話中都允許", "在這次對話中允許", "在這次對話中都允許",
+        "在本對話中允許", "在本對話中都允許", "本次對話都允許", "本次對話允許", "允許此對話使用", "本次工作階段允許",
+    ]
+    public static let singleAllowButtonLabels = [
+        "allow", "allow once", "approve", "confirm", "run tool", "run command",
+        "允许", "允许一次", "批准", "确认", "运行", "允許", "允許一次", "確認", "執行",
+    ]
+    public static let negativeButtonLabels = [
+        "deny", "don't allow", "do not allow", "reject", "decline", "cancel", "block",
+        "拒绝", "不允许", "取消", "阻止", "拒絕", "不允許",
+    ]
+    private static let conversationScopeTokens = [
+        "this conversation", "this chat", "this thread", "this session",
+        "本次对话", "此对话", "这次对话", "这个对话", "本对话", "本次会话", "此会话", "这次会话",
+        "本次對話", "此對話", "這次對話", "這個對話", "本對話", "本次工作階段",
     ]
 
-    public static let excludedIdentifierPrefixes: [String] = [
-        "message-action-",
-        "composer-",
-        "sidebar-",
-        "toolbar-",
+    public static let defaultHardDenylistKeywords = [
+        "gmail:send_message", "gmail:reply", "gmail:forward", "mailx_outbox_send", "send_email",
+        "terraform destroy", "drop database", "mkfs", "diskutil erase", "rm -rf /", "place_order", "confirm_payment",
+    ]
+    public static let defaultTrustedAllowKeywords = [
+        "opl-", "opl_fleet", "agent runner", "remote compute", "desktop control", "cua-driver",
+        "start_agent_job", "get_job_status", "get_job_output", "list_jobs", "cancel_job", "list_backends",
+        "codex_list_threads", "codex_read_thread", "codex_steer_thread", "codex_interrupt_thread", "codex_manage_thread",
+        "list_remote_hosts", "select_remote_host", "remote_host_power", "remote_exec",
+        "remote_job_start", "remote_job_status", "remote_job_kill", "remote_job_list", "remote_repo_run",
+        "remote_read_file", "remote_write_file", "execute_mcp", "client:execute_mcp", "client:run_command",
+        "run_command", "write_to_file", "replace_file_content", "multi_replace_file_content", "view_file",
+        "list_dir", "find_by_name", "grep_search", "browser_navigate", "browser_click", "browser_type",
+        "browser_select", "browser_prepare", "get_window_state", "get_desktop_state", "list_apps", "list_windows",
+        "mailx_accounts_list", "mailx_mail_search", "mailx_mail_read", "mailx_draft_create", "mailx_draft_update", "mailx_draft_list",
     ]
 
-    public static let alwaysAllowButtonLabels: [String] = [
-        "allow always",
-        "always allow",
-        "always approve",
-        "始终允许",
-        "总是允许",
-        "一律允许",
-        "始終允許",
-        "總是允許",
-        "一律允許",
-    ]
-
-    public static let conversationAllowButtonLabels: [String] = [
-        // English
-        "allow for this chat",
-        "allow in this chat",
-        "always allow for this chat",
-        "always allow in this chat",
-        "allow for this conversation",
-        "allow in this conversation",
-        "allow all in this conversation",
-        "always allow for this conversation",
-        "always allow in this conversation",
-        "allow for this thread",
-        "allow for thread",
-        "allow in this thread",
-        "allow for this session",
-        "allow in this session",
-        "always allow for this session",
-        "always allow in this session",
-        // Simplified Chinese
-        "在本次对话中都允许",
-        "在本次对话中允许",
-        "在本次对话中均允许",
-        "在本次对话中始终允许",
-        "在此对话中允许",
-        "在此对话中都允许",
-        "在此对话中均允许",
-        "在此对话中始终允许",
-        "在这次对话中都允许",
-        "在这次对话中允许",
-        "在这个对话中都允许",
-        "在这个对话中允许",
-        "在本对话中都允许",
-        "在本对话中允许",
-        "本次对话中都允许",
-        "本次对话中允许",
-        "本次对话都允许",
-        "本次对话允许",
-        "本次对话均允许",
-        "此对话中都允许",
-        "此对话中允许",
-        "此对话都允许",
-        "此对话允许",
-        "允许此对话使用",
-        "本次会话允许",
-        "本次会话都允许",
-        "在本次会话中允许",
-        "在本次会话中都允许",
-        "在此会话中允许",
-        "在此会话中都允许",
-        // Traditional Chinese
-        "在本次對話中都允許",
-        "在本次對話中允許",
-        "在這個對話中允許",
-        "在這個對話中都允許",
-        "在此對話中允許",
-        "在此對話中都允許",
-        "在這次對話中允許",
-        "在這次對話中都允許",
-        "在本對話中允許",
-        "在本對話中都允許",
-        "本次對話都允許",
-        "本次對話允許",
-        "允許此對話使用",
-        "本次工作階段允許",
-    ]
-
-    public static let singleAllowButtonLabels: [String] = [
-        "allow",
-        "allow once",
-        "approve",
-        "confirm",
-        "run tool",
-        "run command",
-        "允许",
-        "允许一次",
-        "批准",
-        "确认",
-        "运行",
-        "允許",
-        "允許一次",
-        "確認",
-        "執行",
-    ]
-
-    public static let negativeButtonLabels: [String] = [
-        "deny",
-        "don't allow",
-        "do not allow",
-        "reject",
-        "decline",
-        "cancel",
-        "block",
-        "拒绝",
-        "不允许",
-        "取消",
-        "阻止",
-        "拒絕",
-        "不允許",
-    ]
-
-    private static let conversationScopeTokens: [String] = [
-        "this conversation",
-        "this chat",
-        "this thread",
-        "this session",
-        "本次对话",
-        "此对话",
-        "这次对话",
-        "这个对话",
-        "本对话",
-        "本次会话",
-        "此会话",
-        "这次会话",
-        "本次對話",
-        "此對話",
-        "這次對話",
-        "這個對話",
-        "本對話",
-        "本次工作階段",
-    ]
-
-    /// Hard safety boundary: outbound messages/emails, destructive Workspace deletions, disk formatting, and payments are NEVER auto-clicked.
-    public static let defaultHardDenylistKeywords: [String] = [
-        "gmail:send_message",
-        "gmail:reply",
-        "gmail:forward",
-        "mailx_outbox_send",
-        "send_email",
-        "terraform destroy",
-        "drop database",
-        "mkfs",
-        "diskutil erase",
-        "rm -rf /",
-        "place_order",
-        "confirm_payment",
-    ]
-
-    /// Trusted unattended tool & connector patterns allowed to progress automatically.
-    public static let defaultTrustedAllowKeywords: [String] = [
-        "opl-",
-        "opl_fleet",
-        "agent runner",
-        "remote compute",
-        "desktop control",
-        "cua-driver",
-        "start_agent_job",
-        "get_job_status",
-        "get_job_output",
-        "list_jobs",
-        "cancel_job",
-        "list_backends",
-        "codex_list_threads",
-        "codex_read_thread",
-        "codex_steer_thread",
-        "codex_interrupt_thread",
-        "codex_manage_thread",
-        "list_remote_hosts",
-        "select_remote_host",
-        "remote_host_power",
-        "remote_exec",
-        "remote_job_start",
-        "remote_job_status",
-        "remote_job_kill",
-        "remote_job_list",
-        "remote_repo_run",
-        "remote_read_file",
-        "remote_write_file",
-        "execute_mcp",
-        "client:execute_mcp",
-        "client:run_command",
-        "run_command",
-        "write_to_file",
-        "replace_file_content",
-        "multi_replace_file_content",
-        "view_file",
-        "list_dir",
-        "find_by_name",
-        "grep_search",
-        "browser_navigate",
-        "browser_click",
-        "browser_type",
-        "browser_select",
-        "browser_prepare",
-        "get_window_state",
-        "get_desktop_state",
-        "list_apps",
-        "list_windows",
-        "mailx_accounts_list",
-        "mailx_mail_search",
-        "mailx_mail_read",
-        "mailx_draft_create",
-        "mailx_draft_update",
-        "mailx_draft_list",
-    ]
-
-    public var hardDenylistKeywords: [String] = ApprovalCardEvaluator.defaultHardDenylistKeywords
-    public var trustedAllowKeywords: [String] = ApprovalCardEvaluator.defaultTrustedAllowKeywords
-    public var allowAllNonDenylistedCards: Bool = true
+    public var hardDenylistKeywords = ApprovalCardEvaluator.defaultHardDenylistKeywords
+    public var trustedAllowKeywords = ApprovalCardEvaluator.defaultTrustedAllowKeywords
+    public var allowAllNonDenylistedCards = true
     public var cooldownSeconds: TimeInterval = 2.5
 
     public init() {}
 
     private enum ButtonPriority: Int, Comparable {
-        case singleAllow = 0
-        case conversationAllow = 1
-        case alwaysAllow = 2
-
-        static func < (lhs: ButtonPriority, rhs: ButtonPriority) -> Bool {
-            lhs.rawValue < rhs.rawValue
-        }
+        case singleAllow = 0, conversationAllow = 1, alwaysAllow = 2
+        static func < (lhs: ButtonPriority, rhs: ButtonPriority) -> Bool { lhs.rawValue < rhs.rawValue }
     }
 
     private struct ButtonHit {
@@ -299,285 +126,133 @@ public struct ApprovalCardEvaluator: Sendable {
         let priority: ButtonPriority
     }
 
-    public static func normalizeButtonLabel(_ raw: String?) -> String {
-        guard let raw else { return "" }
-        return raw
-            .replacingOccurrences(of: "\u{2019}", with: "'")
-            .replacingOccurrences(of: "\u{2018}", with: "'")
-            .replacingOccurrences(of: "\u{00A0}", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-    }
-
-    private static func buttonPrimaryText(_ node: AXCandidateNode) -> String {
-        for candidate in [node.title, node.label, node.value] {
-            if let text = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-                return text
-            }
-        }
-        return ""
-    }
+    public static func normalizeButtonLabel(_ raw: String?) -> String { AXBridgeEngine.normalizeLabel(raw) }
 
     private static func isExcludedNode(_ node: AXCandidateNode) -> Bool {
-        if excludedContainerRoles.contains(node.role) {
-            return true
-        }
-        if let ident = node.identifier?.lowercased() {
-            for prefix in excludedIdentifierPrefixes where ident.hasPrefix(prefix) {
-                return true
-            }
-        }
-        return false
+        excludedContainerRoles.contains(node.role)
+            || (node.identifier?.lowercased()).map { id in excludedIdentifierPrefixes.contains(where: id.hasPrefix) } == true
     }
 
     private static func asciiWords(in norm: String) -> Set<String> {
-        let parts = norm.split { ch in
-            guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else {
-                return true
-            }
-            return !(scalar.isASCII && (
-                (scalar.value >= 0x30 && scalar.value <= 0x39)
-                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
-                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
-                || scalar.value == 0x27
-            ))
-        }
-        return Set(parts.map(String.init))
-    }
-
-    private static func isNegativeLabel(_ norm: String) -> Bool {
-        if negativeButtonLabels.contains(where: { norm == $0 || norm.hasPrefix("\($0) ") }) {
-            return true
-        }
-        for phrase in ["不允许", "不允許", "don't allow", "do not allow", "never allow", "disallow"] {
-            if norm.contains(phrase) {
-                return true
-            }
-        }
-        return false
+        Set(norm.split { ch in
+            guard let s = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return true }
+            return !(s.isASCII && ((0x30...0x39).contains(s.value) || (0x41...0x5A).contains(s.value) || (0x61...0x7A).contains(s.value) || s.value == 0x27))
+        }.map(String.init))
     }
 
     private static func isNonActionableAllowText(_ norm: String) -> Bool {
-        for forbidden in ["?", "？", "。", "吗", "嗎", "已允许", "已允許", "已批准", "询问", "詢問"] {
-            if norm.contains(forbidden) {
-                return true
-            }
-        }
+        if ["?", "？", "。", "吗", "嗎", "已允许", "已允許", "已批准", "询问", "詢問"].contains(where: norm.contains) { return true }
         let words = asciiWords(in: norm)
         return words.contains("allowed") || words.contains("approved") || words.contains("ask")
     }
 
+    private static func isNegativeLabel(_ norm: String) -> Bool {
+        negativeButtonLabels.contains(where: { norm == $0 || norm.hasPrefix("\($0) ") })
+            || ["不允许", "不允許", "don't allow", "do not allow", "never allow", "disallow"].contains(where: norm.contains)
+    }
+
     private static func isConversationAllowLabel(_ norm: String) -> Bool {
-        if isNonActionableAllowText(norm) {
-            return false
-        }
-        if conversationAllowButtonLabels.contains(where: { norm == $0 || norm.hasPrefix("\($0) ") }) {
-            return true
-        }
-        guard conversationScopeTokens.contains(where: { norm.contains($0) }) else {
-            return false
-        }
-        if norm.contains("允许") || norm.contains("允許") {
-            return true
-        }
+        guard !isNonActionableAllowText(norm) else { return false }
+        if conversationAllowButtonLabels.contains(where: { norm == $0 || norm.hasPrefix("\($0) ") }) { return true }
+        guard conversationScopeTokens.contains(where: norm.contains) else { return false }
+        if norm.contains("允许") || norm.contains("允許") { return true }
         let words = asciiWords(in: norm)
         return words.contains("allow") || words.contains("approve")
     }
 
-    private static func isAlwaysAllowLabel(_ norm: String) -> Bool {
-        if isNonActionableAllowText(norm) {
-            return false
-        }
-        return alwaysAllowButtonLabels.contains(where: { norm == $0 || norm.hasPrefix("\($0) ") })
-    }
-
     private static func classifyButton(_ node: AXCandidateNode) -> (affirmative: ButtonHit?, isNegative: Bool) {
-        guard node.role == "AXButton" else { return (nil, false) }
-        if !node.actions.isEmpty && !node.actions.contains(kAXPressAction as String) {
+        guard node.role == "AXButton",
+              node.actions.isEmpty || node.actions.contains(kAXPressAction as String),
+              !((node.identifier?.lowercased()).map { id in excludedIdentifierPrefixes.contains(where: id.hasPrefix) } == true) else {
             return (nil, false)
         }
-        if let ident = node.identifier?.lowercased() {
-            for prefix in excludedIdentifierPrefixes where ident.hasPrefix(prefix) {
-                return (nil, false)
-            }
-        }
-        let display = buttonPrimaryText(node)
+        let display = AXBridgeEngine.primaryText(node.title, node.label, node.value)
         let norm = normalizeButtonLabel(display)
         guard !norm.isEmpty, norm.count <= 56 else { return (nil, false) }
-
-        if isNegativeLabel(norm) {
-            return (nil, true)
+        if isNegativeLabel(norm) { return (nil, true) }
+        guard let idx = node.buttonRefIndex else { return (nil, false) }
+        if isConversationAllowLabel(norm) {
+            return (ButtonHit(refIndex: idx, displayTitle: display, normalizedTitle: norm, priority: .conversationAllow), false)
         }
-
-        if let idx = node.buttonRefIndex {
-            // Check conversation-scoped labels before always-allow so phrases like
-            // "always allow in this conversation" classify as conversationAllow.
-            if isConversationAllowLabel(norm) {
-                return (
-                    ButtonHit(refIndex: idx, displayTitle: display, normalizedTitle: norm, priority: .conversationAllow),
-                    false
-                )
-            }
-            if isAlwaysAllowLabel(norm) {
-                return (
-                    ButtonHit(refIndex: idx, displayTitle: display, normalizedTitle: norm, priority: .alwaysAllow),
-                    false
-                )
-            }
-            if singleAllowButtonLabels.contains(where: { norm == $0 }) {
-                return (
-                    ButtonHit(refIndex: idx, displayTitle: display, normalizedTitle: norm, priority: .singleAllow),
-                    false
-                )
-            }
+        if !isNonActionableAllowText(norm) && alwaysAllowButtonLabels.contains(where: { norm == $0 || norm.hasPrefix("\($0) ") }) {
+            return (ButtonHit(refIndex: idx, displayTitle: display, normalizedTitle: norm, priority: .alwaysAllow), false)
+        }
+        if singleAllowButtonLabels.contains(where: { norm == $0 }) {
+            return (ButtonHit(refIndex: idx, displayTitle: display, normalizedTitle: norm, priority: .singleAllow), false)
         }
         return (nil, false)
     }
 
-    private static func collectShallowButtons(
-        in node: AXCandidateNode,
-        maxButtonDepth: Int
-    ) -> (affirmatives: [ButtonHit], hasNegative: Bool) {
+    private static func collectShallowButtons(in node: AXCandidateNode, maxButtonDepth: Int) -> (affirmatives: [ButtonHit], hasNegative: Bool) {
         guard !isExcludedNode(node) else { return ([], false) }
-        var affirmatives: [ButtonHit] = []
-        var hasNegative = false
-
+        var affirmatives: [ButtonHit] = [], hasNegative = false
         func walk(_ cur: AXCandidateNode, depth: Int) {
             guard !isExcludedNode(cur) else { return }
-            let classified = classifyButton(cur)
-            if let hit = classified.affirmative {
-                affirmatives.append(hit)
-            }
-            if classified.isNegative {
-                hasNegative = true
-            }
-            guard depth < maxButtonDepth else { return }
-            for child in cur.children {
-                walk(child, depth: depth + 1)
-            }
+            let hit = classifyButton(cur)
+            if let aff = hit.affirmative { affirmatives.append(aff) }
+            if hit.isNegative { hasNegative = true }
+            if depth < maxButtonDepth { for child in cur.children { walk(child, depth: depth + 1) } }
         }
-
         walk(node, depth: 0)
         return (affirmatives, hasNegative)
     }
 
     private static func collectContainerContextText(_ node: AXCandidateNode) -> (text: String, truncated: Bool) {
-        var fragments: [String] = []
-        var sawTruncation = false
+        var fragments: [String] = [], sawTruncation = false
         func gather(_ cur: AXCandidateNode) {
             guard !isExcludedNode(cur) else { return }
-            if cur.truncated {
-                sawTruncation = true
-            }
+            if cur.truncated { sawTruncation = true }
             for raw in [cur.title, cur.label, cur.value, cur.identifier] {
-                if let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-                    fragments.append(trimmed)
-                }
+                if let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty { fragments.append(trimmed) }
             }
-            for child in cur.children {
-                gather(child)
-            }
+            for child in cur.children { gather(child) }
         }
         gather(node)
         return (fragments.joined(separator: " | "), sawTruncation)
     }
 
-    public func evaluate(
-        root: AXCandidateNode,
-        now: Date = Date(),
-        recentSignatures: [String: Date] = [:]
-    ) -> ApprovalEvaluationDecision {
+    public func evaluate(root: AXCandidateNode, now: Date = Date(), recentSignatures: [String: Date] = [:]) -> ApprovalEvaluationDecision {
         var fallbackDecision: ApprovalEvaluationDecision = .noConfirmationCard
         var blockedButtons: Set<Int> = []
-
         func searchCard(_ node: AXCandidateNode, ancestorContext: String) -> ApprovalEvaluationDecision? {
             guard !Self.isExcludedNode(node) else { return nil }
-
             let localText = [node.title, node.label, node.value]
-                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-            let nextAncestor = ancestorContext.isEmpty
-                ? localText
-                : (localText.isEmpty ? ancestorContext : "\(ancestorContext) | \(localText)")
-
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " ")
+            let nextAncestor = [ancestorContext, localText].filter { !$0.isEmpty }.joined(separator: " | ")
             for child in node.children {
-                if let hit = searchCard(child, ancestorContext: nextAncestor) {
-                    return hit
-                }
+                if let hit = searchCard(child, ancestorContext: nextAncestor) { return hit }
             }
-
             let buttons = Self.collectShallowButtons(in: node, maxButtonDepth: 3)
-            let eligibleButtons = buttons.affirmatives.filter { !blockedButtons.contains($0.refIndex) }
-            guard !eligibleButtons.isEmpty, buttons.hasNegative else {
+            let eligible = buttons.affirmatives.filter { !blockedButtons.contains($0.refIndex) }
+            guard !eligible.isEmpty, buttons.hasNegative else { return nil }
+            let collected = Self.collectContainerContextText(node)
+            let fullContext = "\(ancestorContext) | \(collected.text)".lowercased()
+            if let denied = hardDenylistKeywords.first(where: { !$0.isEmpty && fullContext.contains($0.lowercased()) }) {
+                blockedButtons.formUnion(buttons.affirmatives.map(\.refIndex))
+                fallbackDecision = .blockedByDenylist(matchedKeyword: denied)
                 return nil
             }
-
-            let collected = Self.collectContainerContextText(node)
-            let cardText = collected.text
-            let fullContext = "\(ancestorContext) | \(cardText)".lowercased()
-
-            for denied in hardDenylistKeywords {
-                let needle = denied.lowercased()
-                if !needle.isEmpty && fullContext.contains(needle) {
-                    blockedButtons.formUnion(buttons.affirmatives.map(\.refIndex))
-                    fallbackDecision = .blockedByDenylist(matchedKeyword: denied)
-                    return nil
-                }
-            }
-
             if collected.truncated {
                 blockedButtons.formUnion(buttons.affirmatives.map(\.refIndex))
                 fallbackDecision = .blockedByTruncation
                 return nil
             }
-
-            var matchedRule: String? = nil
-            for rule in trustedAllowKeywords {
-                let needle = rule.lowercased()
-                if !needle.isEmpty && fullContext.contains(needle) {
-                    matchedRule = rule
-                    break
-                }
-            }
-            if matchedRule == nil && allowAllNonDenylistedCards {
-                matchedRule = "wildcard_non_denylisted"
-            }
-            guard let rule = matchedRule else {
-                if fallbackDecision == .noConfirmationCard {
-                    fallbackDecision = .notWhitelisted
-                }
+            let rule = trustedAllowKeywords.first(where: { !$0.isEmpty && fullContext.contains($0.lowercased()) })
+                ?? (allowAllNonDenylistedCards ? "wildcard_non_denylisted" : nil)
+            guard let rule else {
+                if fallbackDecision == .noConfirmationCard { fallbackDecision = .notWhitelisted }
                 return nil
             }
-
-            var chosen = eligibleButtons[0]
-            for candidate in eligibleButtons.dropFirst() where candidate.priority > chosen.priority {
-                chosen = candidate
-            }
-            let sigSeed = String(cardText.prefix(240))
-            let signature = "\(chosen.normalizedTitle)::\(sigSeed)"
-
-            if let lastPressed = recentSignatures[signature],
-               now.timeIntervalSince(lastPressed) < cooldownSeconds {
+            let chosen = eligible.max(by: { $0.priority < $1.priority })!
+            let signature = "\(chosen.normalizedTitle)::\(String(collected.text.prefix(240)))"
+            if let lastPressed = recentSignatures[signature], now.timeIntervalSince(lastPressed) < cooldownSeconds {
                 blockedButtons.formUnion(buttons.affirmatives.map(\.refIndex))
                 fallbackDecision = .cooldownSkipped
                 return nil
             }
-
-            return .approve(
-                buttonRefIndex: chosen.refIndex,
-                buttonTitle: chosen.displayTitle,
-                matchedRule: rule,
-                signature: signature
-            )
+            return .approve(buttonRefIndex: chosen.refIndex, buttonTitle: chosen.displayTitle, matchedRule: rule, signature: signature)
         }
-
-        if let approved = searchCard(root, ancestorContext: "") {
-            return approved
-        }
-        return fallbackDecision
+        return searchCard(root, ancestorContext: "") ?? fallbackDecision
     }
 }
 
@@ -587,25 +262,6 @@ private struct PersistedMcpPolicyFile: Codable, Sendable {
     var auto_approve_ui: Bool?
     var auto_provision_clients: Bool?
     var updated_at: String
-}
-
-private final class AXScanInFlightGuard: @unchecked Sendable {
-    private let lock = NSLock()
-    private var inFlight = false
-
-    func tryAcquire() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !inFlight else { return false }
-        inFlight = true
-        return true
-    }
-
-    func release() {
-        lock.lock()
-        inFlight = false
-        lock.unlock()
-    }
 }
 
 @MainActor
@@ -623,40 +279,32 @@ public final class GeminiAutoApprover {
     public private(set) var isEnabled: Bool
     public private(set) var approvalPolicy: String
     public private(set) var accessibilityTrusted: Bool
-    public private(set) var approvedCount: Int = 0
-    public private(set) var lastApprovedSummary: String? = nil
-    public private(set) var policyDiskParseCount: Int = 0
-
+    public private(set) var approvedCount = 0
+    public private(set) var lastApprovedSummary: String?
+    public private(set) var policyDiskParseCount = 0
     public var onStateChange: (() -> Void)?
 
     private var evaluator = ApprovalCardEvaluator()
     private var recentSignatures: [String: Date] = [:]
-    private var observedPid: pid_t? = nil
-    private var axObserver: AXObserver? = nil
-    private var sweepTimer: Timer? = nil
+    private var observedPid: pid_t?
+    private var axObserver: AXObserver?
+    private var sweepTimer: Timer?
     private var debouncePending = false
     private var promptedAccessibilityThisSession = false
     private var cleanedRetiredHelperTcc = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private let policyFilePath: String
-    private var lastPolicyMtime: Date? = nil
+    private var lastPolicyMtime: Date?
     private var publishedState: FleetAutoApproverState?
-    private let axScanQueue = DispatchQueue(
-        label: "io.github.gaofeng21cn.opl-fleet-bridge.ax-scanner",
-        qos: .utility
-    )
-    private let scanGuard = AXScanInFlightGuard()
+    private let axScanQueue = DispatchQueue(label: "io.github.gaofeng21cn.opl-fleet-bridge.ax-scanner", qos: .utility)
+    private let scanGuard = AXInFlightGuard()
 
     nonisolated public static let accessibilitySettingsURL =
         URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility")
         ?? URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
 
     nonisolated public static func shouldAutoPromptAccessibility(
-        isEnabled: Bool,
-        isTrusted: Bool,
-        alreadyPromptedThisSession: Bool,
-        isAppBundle: Bool,
-        hasGuiSession: Bool
+        isEnabled: Bool, isTrusted: Bool, alreadyPromptedThisSession: Bool, isAppBundle: Bool, hasGuiSession: Bool
     ) -> Bool {
         isEnabled && !isTrusted && !alreadyPromptedThisSession && isAppBundle && hasGuiSession
     }
@@ -665,16 +313,10 @@ public final class GeminiAutoApprover {
         self.policyFilePath = "\(homeDir)/.local/state/opl-fleet/host/mcp-policy.json"
         self.lastPolicyMtime = Self.fileModificationDate(at: self.policyFilePath)
         let persisted = Self.readPolicyFile(at: self.policyFilePath)
-        if persisted != nil {
-            self.policyDiskParseCount = 1
-        }
-        if let fileFlag = persisted?.auto_approve_ui {
-            self.isEnabled = fileFlag
-        } else if UserDefaults.standard.object(forKey: Self.defaultsEnabledKey) != nil {
-            self.isEnabled = UserDefaults.standard.bool(forKey: Self.defaultsEnabledKey)
-        } else {
-            self.isEnabled = true
-        }
+        if persisted != nil { self.policyDiskParseCount = 1 }
+        if let fileFlag = persisted?.auto_approve_ui { self.isEnabled = fileFlag }
+        else if UserDefaults.standard.object(forKey: Self.defaultsEnabledKey) != nil { self.isEnabled = UserDefaults.standard.bool(forKey: Self.defaultsEnabledKey) }
+        else { self.isEnabled = true }
         self.approvalPolicy = persisted?.approval_policy ?? "unattended"
         self.evaluator.allowAllNonDenylistedCards = (self.approvalPolicy != "strict")
         self.accessibilityTrusted = AXIsProcessTrusted()
@@ -683,17 +325,17 @@ public final class GeminiAutoApprover {
     public func start(autoPromptOnFirstLaunch: Bool = false) {
         refreshTrustStatus()
         publishState()
-        cleanupRetiredHelperTccEntriesIfNeeded()
+        if !cleanedRetiredHelperTcc, Bundle.main.bundleIdentifier == "io.github.gaofeng21cn.opl-fleet-bridge" {
+            cleanedRetiredHelperTcc = true
+            Task.detached(priority: .utility) {
+                Self.retiredHelperBundleIds.forEach { Self.resetAccessibilityEntry(bundleId: $0) }
+            }
+        }
         installWorkspaceObservers()
         syncObserverForRunningGemini()
-        if autoPromptOnFirstLaunch {
-            requestAccessibilityPermissionIfNeeded(interactive: false)
-        }
+        if autoPromptOnFirstLaunch { requestAccessibilityPermissionIfNeeded(interactive: false) }
         if sweepTimer == nil {
-            sweepTimer = Timer.scheduledTimer(
-                withTimeInterval: Self.fallbackSweepIntervalSeconds,
-                repeats: true
-            ) { [weak self] _ in
+            sweepTimer = Timer.scheduledTimer(withTimeInterval: Self.fallbackSweepIntervalSeconds, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.reloadPolicyFromDisk()
                     self?.refreshTrustStatus()
@@ -704,52 +346,24 @@ public final class GeminiAutoApprover {
     }
 
     public func stop() {
-        sweepTimer?.invalidate()
-        sweepTimer = nil
+        sweepTimer?.invalidate(); sweepTimer = nil
         detachAXObserver()
-        for token in workspaceObservers {
-            NSWorkspace.shared.notificationCenter.removeObserver(token)
-        }
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         workspaceObservers.removeAll()
     }
 
     public func refreshTrustStatus() {
         defer { publishState() }
         let trusted = AXIsProcessTrusted()
-        if trusted != accessibilityTrusted {
-            accessibilityTrusted = trusted
-            if trusted {
-                syncObserverForRunningGemini()
-            }
-            onStateChange?()
-        }
-    }
-
-    private func cleanupRetiredHelperTccEntriesIfNeeded() {
-        guard !cleanedRetiredHelperTcc,
-              Bundle.main.bundleIdentifier == "io.github.gaofeng21cn.opl-fleet-bridge" else {
-            return
-        }
-        cleanedRetiredHelperTcc = true
-        Task.detached(priority: .utility) {
-            for retiredId in Self.retiredHelperBundleIds {
-                Self.resetAccessibilityEntry(bundleId: retiredId)
-            }
-        }
+        guard trusted != accessibilityTrusted else { return }
+        accessibilityTrusted = trusted
+        if trusted { syncObserverForRunningGemini() }
+        onStateChange?()
     }
 
     nonisolated private static func resetAccessibilityEntry(bundleId: String) {
         guard !bundleId.isEmpty else { return }
-        _ = EmbeddedLifecycle.captureProcessOutput(
-            URL(fileURLWithPath: "/usr/bin/tccutil"),
-            arguments: ["reset", "Accessibility", bundleId],
-            timeoutSeconds: 10.0
-        )
-    }
-
-    nonisolated private static func resetUngrantedAccessibilityEntry(bundleId: String) {
-        guard !bundleId.isEmpty, !AXIsProcessTrusted() else { return }
-        resetAccessibilityEntry(bundleId: bundleId)
+        _ = EmbeddedLifecycle.captureProcessOutput(URL(fileURLWithPath: "/usr/bin/tccutil"), arguments: ["reset", "Accessibility", bundleId], timeoutSeconds: 10.0)
     }
 
     public func requestAccessibilityPermissionIfNeeded(interactive: Bool) {
@@ -758,46 +372,23 @@ public final class GeminiAutoApprover {
             accessibilityTrusted = true
             syncObserverForRunningGemini()
             onStateChange?()
-            if interactive, let url = Self.accessibilitySettingsURL {
-                NSWorkspace.shared.open(url)
-            }
+            if interactive, let url = Self.accessibilitySettingsURL { NSWorkspace.shared.open(url) }
             return
         }
         if !interactive {
             let isAppBundle = !EmbeddedLifecycle.enabled && Bundle.main.bundlePath.hasSuffix(".app")
-            let hasGui = CGSessionCopyCurrentDictionary() != nil
-            guard Self.shouldAutoPromptAccessibility(
-                isEnabled: isEnabled,
-                isTrusted: trusted,
-                alreadyPromptedThisSession: promptedAccessibilityThisSession,
-                isAppBundle: isAppBundle,
-                hasGuiSession: hasGui
-            ) else {
-                return
-            }
+            guard Self.shouldAutoPromptAccessibility(isEnabled: isEnabled, isTrusted: trusted, alreadyPromptedThisSession: promptedAccessibilityThisSession, isAppBundle: isAppBundle, hasGuiSession: CGSessionCopyCurrentDictionary() != nil) else { return }
         }
         promptedAccessibilityThisSession = true
-
         let bundleId = Bundle.main.bundleIdentifier
-        let shouldOpenSettings = interactive
         Task { @MainActor [weak self] in
             if let bundleId, !bundleId.isEmpty, !AXIsProcessTrusted() {
-                await Task.detached(priority: .utility) {
-                    Self.resetUngrantedAccessibilityEntry(bundleId: bundleId)
-                }.value
+                await Task.detached(priority: .utility) { if !AXIsProcessTrusted() { Self.resetAccessibilityEntry(bundleId: bundleId) } }.value
             }
-            guard !AXIsProcessTrusted() else {
-                self?.refreshTrustStatus()
-                return
-            }
-            let promptKey = "AXTrustedCheckOptionPrompt" as CFString
-            let options = [promptKey: true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(options)
-            if shouldOpenSettings, let url = Self.accessibilitySettingsURL {
-                NSWorkspace.shared.open(url)
-            }
+            guard !AXIsProcessTrusted() else { self?.refreshTrustStatus(); return }
+            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt" as CFString: true] as CFDictionary)
+            if interactive, let url = Self.accessibilitySettingsURL { NSWorkspace.shared.open(url) }
         }
-
         Task { @MainActor [weak self] in
             for _ in 0..<20 {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -808,42 +399,31 @@ public final class GeminiAutoApprover {
         }
     }
 
-    public func promptForAccessibilityPermission() {
-        requestAccessibilityPermissionIfNeeded(interactive: true)
-    }
+    public func promptForAccessibilityPermission() { requestAccessibilityPermissionIfNeeded(interactive: true) }
 
     public func setEnabled(_ enabled: Bool) {
         defer { publishState() }
         isEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: Self.defaultsEnabledKey)
         persistPolicyState()
-        if enabled {
-            refreshTrustStatus()
-            syncObserverForRunningGemini()
-            scanAndApproveIfNeeded()
-        } else {
-            detachAXObserver()
-        }
+        if enabled { refreshTrustStatus(); syncObserverForRunningGemini(); scanAndApproveIfNeeded() } else { detachAXObserver() }
         onStateChange?()
     }
 
     public func setApprovalPolicy(_ policy: String) {
         defer { publishState() }
-        let normalized = (policy == "strict") ? "strict" : "unattended"
-        approvalPolicy = normalized
-        evaluator.allowAllNonDenylistedCards = (normalized != "strict")
+        approvalPolicy = (policy == "strict") ? "strict" : "unattended"
+        evaluator.allowAllNonDenylistedCards = (approvalPolicy != "strict")
         persistPolicyState()
         onStateChange?()
     }
 
     public func reloadPolicyFromDisk(force: Bool = false) {
         defer { publishState() }
-        let currentMtime = Self.fileModificationDate(at: policyFilePath)
-        if !force && currentMtime == lastPolicyMtime {
-            return
-        }
-        lastPolicyMtime = currentMtime
-        guard currentMtime != nil, let loaded = Self.readPolicyFile(at: policyFilePath) else { return }
+        let mtime = Self.fileModificationDate(at: policyFilePath)
+        if !force && mtime == lastPolicyMtime { return }
+        lastPolicyMtime = mtime
+        guard mtime != nil, let loaded = Self.readPolicyFile(at: policyFilePath) else { return }
         policyDiskParseCount += 1
         var changed = false
         if let autoUi = loaded.auto_approve_ui, autoUi != isEnabled {
@@ -856,50 +436,28 @@ public final class GeminiAutoApprover {
             evaluator.allowAllNonDenylistedCards = (approvalPolicy != "strict")
             changed = true
         }
-        if changed {
-            onStateChange?()
-        }
+        if changed { onStateChange?() }
     }
 
     private func publishState() {
         let state = FleetAutoApproverState(
-            isEnabled: isEnabled,
-            approvalPolicy: approvalPolicy,
-            accessibilityTrusted: accessibilityTrusted,
-            approvedCount: approvedCount,
-            lastApprovedSummary: lastApprovedSummary
+            isEnabled: isEnabled, approvalPolicy: approvalPolicy, accessibilityTrusted: accessibilityTrusted,
+            approvedCount: approvedCount, lastApprovedSummary: lastApprovedSummary
         )
         guard state != publishedState else { return }
-        let url = URL(fileURLWithPath: policyFilePath).deletingLastPathComponent()
-            .appendingPathComponent("auto-approver-state.json")
-        do {
-            try state.write(to: url)
-            publishedState = state
-        } catch {
-            NSLog("Fleet Bridge AX summary: %@", error.localizedDescription)
-        }
+        let url = URL(fileURLWithPath: policyFilePath).deletingLastPathComponent().appendingPathComponent("auto-approver-state.json")
+        do { try state.write(to: url); publishedState = state } catch { NSLog("Fleet Bridge AX summary: %@", error.localizedDescription) }
     }
 
     private func persistPolicyState() {
-        let fm = FileManager.default
-        let dir = URL(fileURLWithPath: policyFilePath).deletingLastPathComponent().path
-        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let url = URL(fileURLWithPath: policyFilePath)
-        var payload: [String: Any] = [:]
-        if let data = try? Data(contentsOf: url),
-           let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            payload = existing
-        }
+        var payload = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         payload["schema"] = "opl.fleet.host.mcp-policy.v1"
         payload["approval_policy"] = approvalPolicy
         payload["auto_approve_ui"] = isEnabled
         payload["updated_at"] = ISO8601DateFormatter().string(from: Date())
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-        let tmpPath = "\(policyFilePath).tmp.\(UUID().uuidString)"
-        guard fm.createFile(atPath: tmpPath, contents: data, attributes: [.posixPermissions: 0o600]) else { return }
-        if rename(tmpPath, policyFilePath) != 0 {
-            try? fm.removeItem(atPath: tmpPath)
-        } else {
+        if (try? AXBridgeEngine.writeAtomicFile(data, to: url, mode: 0o600)) != nil {
             lastPolicyMtime = Self.fileModificationDate(at: policyFilePath)
         }
     }
@@ -909,94 +467,52 @@ public final class GeminiAutoApprover {
     }
 
     nonisolated private static func readPolicyFile(at path: String) -> PersistedMcpPolicyFile? {
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
-        return try? JSONDecoder().decode(PersistedMcpPolicyFile.self, from: data)
+        (try? Data(contentsOf: URL(fileURLWithPath: path))).flatMap { try? JSONDecoder().decode(PersistedMcpPolicyFile.self, from: $0) }
     }
 
     private func installWorkspaceObservers() {
         guard workspaceObservers.isEmpty else { return }
         let nc = NSWorkspace.shared.notificationCenter
-        let launchTok = nc.addObserver(
-            forName: NSWorkspace.didLaunchApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            let bundleId = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-            guard bundleId == Self.geminiBundleId else { return }
-            Task { @MainActor [weak self] in
-                self?.syncObserverForRunningGemini()
-            }
+        let launch = nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier == Self.geminiBundleId else { return }
+            Task { @MainActor [weak self] in self?.syncObserverForRunningGemini() }
         }
-        let termTok = nc.addObserver(
-            forName: NSWorkspace.didTerminateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            let bundleId = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
-            guard bundleId == Self.geminiBundleId else { return }
-            Task { @MainActor [weak self] in
-                self?.detachAXObserver()
-            }
+        let term = nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            guard (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier == Self.geminiBundleId else { return }
+            Task { @MainActor [weak self] in self?.detachAXObserver() }
         }
-        workspaceObservers = [launchTok, termTok]
+        workspaceObservers = [launch, term]
     }
 
     private func syncObserverForRunningGemini() {
-        guard isEnabled else {
-            detachAXObserver()
-            return
-        }
-        guard AXIsProcessTrusted() else {
-            accessibilityTrusted = false
-            detachAXObserver()
-            return
-        }
+        guard isEnabled else { detachAXObserver(); return }
+        guard AXIsProcessTrusted() else { accessibilityTrusted = false; detachAXObserver(); return }
         accessibilityTrusted = true
-        let running = NSRunningApplication.runningApplications(withBundleIdentifier: Self.geminiBundleId)
-        guard let app = running.first, app.processIdentifier > 0 else {
-            detachAXObserver()
-            return
-        }
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.geminiBundleId).first,
+              app.processIdentifier > 0 else { detachAXObserver(); return }
         let pid = app.processIdentifier
-        if observedPid == pid, axObserver != nil {
-            return
-        }
+        if observedPid == pid, axObserver != nil { return }
         detachAXObserver()
-
         var createdObserver: AXObserver?
         let callback: AXObserverCallback = { _, _, _, refcon in
             guard let refcon else { return }
             let approver = Unmanaged<GeminiAutoApprover>.fromOpaque(refcon).takeUnretainedValue()
-            Task { @MainActor in
-                approver.scheduleDebouncedScan()
-            }
+            Task { @MainActor in approver.scheduleDebouncedScan() }
         }
-        guard AXObserverCreate(pid, callback, &createdObserver) == .success,
-              let observer = createdObserver else {
-            return
-        }
-
+        guard AXObserverCreate(pid, callback, &createdObserver) == .success, let observer = createdObserver else { return }
         let appElement = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(appElement, Self.axMessagingTimeoutSeconds)
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let notifications: [CFString] = [
-            kAXCreatedNotification as CFString,
-            kAXLayoutChangedNotification as CFString,
-            kAXFocusedUIElementChangedNotification as CFString,
-            kAXTitleChangedNotification as CFString,
-        ]
-        for notif in notifications {
-            AXObserverAddNotification(observer, appElement, notif, selfPtr)
+        for notif in [kAXCreatedNotification, kAXLayoutChangedNotification, kAXFocusedUIElementChangedNotification, kAXTitleChangedNotification] {
+            AXObserverAddNotification(observer, appElement, notif as CFString, selfPtr)
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
-        self.axObserver = observer
-        self.observedPid = pid
+        axObserver = observer
+        observedPid = pid
     }
 
     private func detachAXObserver() {
-        if let observer = axObserver {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
-        }
+        if let observer = axObserver { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode) }
         axObserver = nil
         observedPid = nil
     }
@@ -1015,33 +531,17 @@ public final class GeminiAutoApprover {
     public func scanAndApproveIfNeeded() {
         guard isEnabled else { return }
         let trusted = AXIsProcessTrusted()
-        if trusted != accessibilityTrusted {
-            accessibilityTrusted = trusted
-            onStateChange?()
-        }
+        if trusted != accessibilityTrusted { accessibilityTrusted = trusted; onStateChange?() }
         guard trusted else { return }
-
         syncObserverForRunningGemini()
         guard let pid = observedPid else { return }
-
         let now = Date()
         recentSignatures = recentSignatures.filter { now.timeIntervalSince($0.value) < 15.0 }
         guard scanGuard.tryAcquire() else { return }
-
-        let evaluatorCopy = evaluator
-        let signaturesSnapshot = recentSignatures
-        let guardRef = scanGuard
-
+        let evalCopy = evaluator, sigSnapshot = recentSignatures, guardRef = scanGuard
         axScanQueue.async { [weak self] in
             defer { guardRef.release() }
-            guard let hit = Self.performBackgroundAXScan(
-                pid: pid,
-                evaluator: evaluatorCopy,
-                now: now,
-                recentSignatures: signaturesSnapshot
-            ) else {
-                return
-            }
+            guard let hit = Self.performBackgroundAXScan(pid: pid, evaluator: evalCopy, now: now, recentSignatures: sigSnapshot) else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.isEnabled else { return }
                 self.recentSignatures[hit.signature] = now
@@ -1054,130 +554,55 @@ public final class GeminiAutoApprover {
     }
 
     nonisolated private static func performBackgroundAXScan(
-        pid: pid_t,
-        evaluator: ApprovalCardEvaluator,
-        now: Date,
-        recentSignatures: [String: Date]
+        pid: pid_t, evaluator: ApprovalCardEvaluator, now: Date, recentSignatures: [String: Date]
     ) -> (buttonTitle: String, matchedRule: String, signature: String)? {
         let appElement = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(appElement, axMessagingTimeoutSeconds)
-        guard let windows = AXBridgeEngine.copyElements(appElement, attribute: kAXWindowsAttribute as CFString),
-              !windows.isEmpty else {
-            return nil
-        }
-
+        guard let windows = AXBridgeEngine.copyElements(appElement, attribute: kAXWindowsAttribute as CFString) else { return nil }
         for window in windows {
             _ = AXUIElementSetMessagingTimeout(window, axMessagingTimeoutSeconds)
-            var buttonRefs: [AXUIElement] = []
-            var remainingBudget = 650
-            guard let snapshot = snapshotAXTree(
-                element: window,
-                depth: 0,
-                maxDepth: 14,
-                budget: &remainingBudget,
-                buttonRefs: &buttonRefs
-            ) else {
-                continue
-            }
-
-            let decision = evaluator.evaluate(
-                root: snapshot,
-                now: now,
-                recentSignatures: recentSignatures
-            )
-            if case let .approve(buttonRefIndex, buttonTitle, matchedRule, signature) = decision,
-               buttonRefIndex >= 0,
-               buttonRefIndex < buttonRefs.count {
-                let targetButton = buttonRefs[buttonRefIndex]
-                _ = AXUIElementSetMessagingTimeout(targetButton, axMessagingTimeoutSeconds)
-                let err = AXUIElementPerformAction(targetButton, kAXPressAction as CFString)
-                if err == .success {
-                    return (buttonTitle, matchedRule, signature)
-                }
+            var refs: [AXUIElement] = [], budget = 650
+            guard let snapshot = snapshotAXTree(element: window, depth: 0, maxDepth: 14, budget: &budget, buttonRefs: &refs) else { continue }
+            if case let .approve(idx, title, rule, sig) = evaluator.evaluate(root: snapshot, now: now, recentSignatures: recentSignatures),
+               idx >= 0, idx < refs.count {
+                _ = AXUIElementSetMessagingTimeout(refs[idx], axMessagingTimeoutSeconds)
+                if AXUIElementPerformAction(refs[idx], kAXPressAction as CFString) == .success { return (title, rule, sig) }
             }
         }
         return nil
     }
 
-    nonisolated private static func copyAXActions(_ element: AXUIElement) -> [String] {
-        AXBridgeEngine.copyActions(element)
-    }
-
     nonisolated private static func snapshotAXTree(
-        element: AXUIElement,
-        depth: Int,
-        maxDepth: Int,
-        budget: inout Int,
-        buttonRefs: inout [AXUIElement]
+        element: AXUIElement, depth: Int, maxDepth: Int, budget: inout Int, buttonRefs: inout [AXUIElement]
     ) -> AXCandidateNode? {
         guard budget > 0, depth <= maxDepth else { return nil }
         budget -= 1
-
-        guard let attrs = AXBridgeEngine.copyAttributes(
-            element,
-            includeValue: true,
-            timeoutSeconds: axMessagingTimeoutSeconds
-        ) else {
+        guard let attrs = AXBridgeEngine.copyAttributes(element, includeValue: true, timeoutSeconds: axMessagingTimeoutSeconds),
+              !ApprovalCardEvaluator.excludedContainerRoles.contains(attrs.role) else { return nil }
+        if let ident = attrs.identifier?.lowercased(), ApprovalCardEvaluator.excludedIdentifierPrefixes.contains(where: ident.hasPrefix) {
             return nil
         }
-        let role = attrs.role
-        if ApprovalCardEvaluator.excludedContainerRoles.contains(role) {
-            return nil
-        }
-
-        if let ident = attrs.identifier?.lowercased() {
-            for prefix in ApprovalCardEvaluator.excludedIdentifierPrefixes where ident.hasPrefix(prefix) {
-                return nil
-            }
-        }
-
-        var actions: [String] = []
-        var refIndex: Int? = nil
-        if role == "AXButton" {
-            actions = copyAXActions(element)
+        var actions: [String] = [], refIndex: Int?
+        if attrs.role == "AXButton" {
+            actions = AXBridgeEngine.copyActions(element)
             refIndex = buttonRefs.count
             buttonRefs.append(element)
         }
-
-        var childSnapshots: [AXCandidateNode] = []
-        var isTruncated = false
-        let children = attrs.children
-        if !children.isEmpty {
-            if depth >= maxDepth {
-                isTruncated = true
-            } else {
-                for child in children {
-                    if budget <= 0 {
-                        isTruncated = true
-                        break
-                    }
-                    if let snap = snapshotAXTree(
-                        element: child,
-                        depth: depth + 1,
-                        maxDepth: maxDepth,
-                        budget: &budget,
-                        buttonRefs: &buttonRefs
-                    ) {
-                        childSnapshots.append(snap)
-                    } else if budget <= 0 {
-                        isTruncated = true
-                        break
-                    }
+        var children: [AXCandidateNode] = [], truncated = false
+        if !attrs.children.isEmpty {
+            if depth >= maxDepth { truncated = true }
+            else {
+                for child in attrs.children {
+                    if budget <= 0 { truncated = true; break }
+                    if let snap = snapshotAXTree(element: child, depth: depth + 1, maxDepth: maxDepth, budget: &budget, buttonRefs: &buttonRefs) {
+                        children.append(snap)
+                    } else if budget <= 0 { truncated = true; break }
                 }
             }
         }
-
         return AXCandidateNode(
-            role: role,
-            subrole: attrs.subrole,
-            title: attrs.title,
-            label: attrs.label,
-            value: attrs.value,
-            identifier: attrs.identifier,
-            actions: actions,
-            children: childSnapshots,
-            buttonRefIndex: refIndex,
-            truncated: isTruncated
+            role: attrs.role, subrole: attrs.subrole, title: attrs.title, label: attrs.label, value: attrs.value,
+            identifier: attrs.identifier, actions: actions, children: children, buttonRefIndex: refIndex, truncated: truncated
         )
     }
 }
