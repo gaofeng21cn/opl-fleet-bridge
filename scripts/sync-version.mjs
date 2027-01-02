@@ -59,6 +59,7 @@ for (const relPath of plistTargets) {
 
 const jsonTopVersionTargets = [
   "modules/fleet-host/package.json",
+  "modules/fleet-host/plugins/gemini-supervisor/plugin.json",
   "modules/fleet-link/host/package.json",
   "modules/pulse-fuel/plugins/opl-fleet-agent/plugin.json",
 ];
