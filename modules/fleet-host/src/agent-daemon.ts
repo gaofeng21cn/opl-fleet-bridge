@@ -939,6 +939,14 @@ export async function startAgentDaemon({
         // ignore
       }
       socketActive = true;
+      unixServer.on('error', () => {
+        socketActive = false;
+        syncIpcPolling();
+      });
+      unixServer.on('close', () => {
+        socketActive = false;
+        syncIpcPolling();
+      });
     } catch (err) {
       server = null;
       const errCode = (err as NodeJS.ErrnoException)?.code;
@@ -955,6 +963,44 @@ export async function startAgentDaemon({
   const inflightFiles = new Set<string>();
   let ipcWatcher: fs.FSWatcher | null = null;
   let ipcTimer: ReturnType<typeof setInterval> | null = null;
+  let ipcPollActiveIntervalMs: number | null = null;
+  let closed = false;
+
+  const syncIpcPolling = () => {
+    if (!enableFileIpc || closed) {
+      if (ipcTimer) {
+        clearInterval(ipcTimer);
+        ipcTimer = null;
+        ipcPollActiveIntervalMs = null;
+      }
+      return;
+    }
+    // Disable the 40ms synchronous readdirSync poller whenever Unix socket transport
+    // is active and fs.watch is healthy; piggyback safety sweeps on the 120s GC timer.
+    const desiredIntervalMs =
+      socketActive && ipcWatcher !== null
+        ? null
+        : ipcWatcher !== null || socketActive
+          ? Math.max(ipcPollMs, 250)
+          : ipcPollMs;
+    if (desiredIntervalMs === ipcPollActiveIntervalMs) {
+      if (ipcTimer && socketActive) {
+        ipcTimer.unref();
+      }
+      return;
+    }
+    if (ipcTimer) {
+      clearInterval(ipcTimer);
+      ipcTimer = null;
+    }
+    ipcPollActiveIntervalMs = desiredIntervalMs;
+    if (desiredIntervalMs !== null) {
+      ipcTimer = setInterval(scanFileQueue, desiredIntervalMs);
+      if (socketActive) {
+        ipcTimer.unref();
+      }
+    }
+  };
 
   const scanFileQueue = () => {
     let entries: string[];
@@ -1011,16 +1057,23 @@ export async function startAgentDaemon({
     try {
       ipcWatcher = fs.watch(paths.ipcReqDir, () => scanFileQueue());
       ipcWatcher.on('error', () => {
-        // polling timer remains active as fallback
+        const failed = ipcWatcher;
+        ipcWatcher = null;
+        if (failed) {
+          try {
+            failed.close();
+          } catch {
+            // ignore
+          }
+        }
+        syncIpcPolling();
       });
     } catch {
       ipcWatcher = null;
     }
-    ipcTimer = setInterval(scanFileQueue, ipcPollMs);
-    if (socketActive) {
-      ipcTimer.unref();
-    }
+    syncIpcPolling();
     ipcGcTimer = setInterval(() => {
+      scanFileQueue();
       recoverOrphanedInflightRequests(paths.ipcReqDir, paths.ipcResDir);
       sweepStaleIpcFiles(paths.ipcReqDir);
       sweepStaleIpcFiles(paths.ipcResDir);
@@ -1040,7 +1093,6 @@ export async function startAgentDaemon({
     approval_policy: resolveMcpApprovalPolicy(),
   };
 
-  let closed = false;
   function refreshStateFiles(): void {
     if (closed) return;
     meta.approval_policy = resolveMcpApprovalPolicy();

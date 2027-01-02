@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -407,17 +407,69 @@ fn terminate_process_group(child: &mut Child, grace: Duration) {
         libc::killpg(pid, libc::SIGTERM);
     }
     let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
+    let mut backoff = Duration::from_millis(5);
+    loop {
         if let Ok(Some(_)) = child.try_wait() {
             return;
         }
-        thread::sleep(Duration::from_millis(25));
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        thread::sleep(backoff.min(deadline - now));
+        backoff = (backoff * 2).min(Duration::from_millis(100));
     }
     if let Ok(None) = child.try_wait() {
         unsafe {
             libc::killpg(pid, libc::SIGKILL);
         }
     }
+    let _ = child.wait();
+}
+
+fn spawn_exit_notifier(pid: libc::pid_t) -> (mpsc::Receiver<()>, thread::JoinHandle<()>) {
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    let handle = thread::spawn(move || {
+        loop {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        let _ = done_tx.send(());
+    });
+    (done_rx, handle)
+}
+
+fn terminate_process_group_with_notifier(
+    child: &mut Child,
+    grace: Duration,
+    done_rx: &mpsc::Receiver<()>,
+    wait_handle: thread::JoinHandle<()>,
+    wait_done: bool,
+) {
+    let pid = child.id() as i32;
+    unsafe {
+        libc::killpg(pid, libc::SIGTERM);
+    }
+    if !wait_done {
+        let _ = done_rx.recv_timeout(grace);
+    }
+    if let Ok(None) = child.try_wait() {
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
+    }
+    let _ = wait_handle.join();
     let _ = child.wait();
 }
 
@@ -607,6 +659,10 @@ fn exec_command(options: &Value) -> Result<i32, ToolError> {
     });
 
     let wall_dur = Duration::from_secs_f64(wall_timeout);
+    let (done_rx, wait_handle) = spawn_exit_notifier(child.id() as libc::pid_t);
+    let mut wait_handle_opt = Some(wait_handle);
+    let mut wait_done = false;
+    let mut fallback_backoff = Duration::from_millis(12);
     let mut timed_out = false;
     let mut timeout_reason: Option<&'static str> = None;
     let mut final_status = None;
@@ -624,20 +680,46 @@ fn exec_command(options: &Value) -> Result<i32, ToolError> {
         if elapsed >= wall_dur {
             timed_out = true;
             timeout_reason = Some("exec_timeout");
-            terminate_process_group(&mut child, grace);
+            if let Some(wh) = wait_handle_opt.take() {
+                terminate_process_group_with_notifier(&mut child, grace, &done_rx, wh, wait_done);
+            } else {
+                terminate_process_group(&mut child, grace);
+            }
             break;
         }
+        let mut sleep_dur = wall_dur.saturating_sub(elapsed);
         if let Some(idle_sec) = idle_timeout {
             let last_ms = last_activity_ms.load(Ordering::Relaxed);
+            let idle_dur = Duration::from_secs_f64(idle_sec);
             let idle_elapsed = elapsed.saturating_sub(Duration::from_millis(last_ms));
-            if idle_elapsed >= Duration::from_secs_f64(idle_sec) {
+            if idle_elapsed >= idle_dur {
                 timed_out = true;
                 timeout_reason = Some("idle_timeout");
-                terminate_process_group(&mut child, grace);
+                if let Some(wh) = wait_handle_opt.take() {
+                    terminate_process_group_with_notifier(&mut child, grace, &done_rx, wh, wait_done);
+                } else {
+                    terminate_process_group(&mut child, grace);
+                }
                 break;
             }
+            sleep_dur = sleep_dur.min(idle_dur.saturating_sub(idle_elapsed));
         }
-        thread::sleep(Duration::from_millis(12));
+        if wait_done {
+            // Unexpected early waitid error: fall back to backed-off polling rather than spinning.
+            thread::sleep(sleep_dur.min(fallback_backoff));
+            fallback_backoff = (fallback_backoff * 2).min(Duration::from_millis(100));
+            continue;
+        }
+        match done_rx.recv_timeout(sleep_dur.max(Duration::from_millis(1))) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                wait_done = true;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+
+    if let Some(wh) = wait_handle_opt.take() {
+        let _ = wh.join();
     }
 
     let _ = out_thread.join();
@@ -999,9 +1081,16 @@ fn job_worker(dir: &Path, options: &Value, lock_fd: i32) {
 
     let mut last_activity = Instant::now();
     let mut prev_bytes = 0u64;
+    let (done_rx, wait_handle) = spawn_exit_notifier(child.id() as libc::pid_t);
+    let mut wait_handle_opt = Some(wait_handle);
+    let mut wait_done = false;
+    let mut poll_backoff = Duration::from_millis(50);
 
     loop {
         if let Ok(Some(st)) = child.try_wait() {
+            if let Some(wh) = wait_handle_opt.take() {
+                let _ = wh.join();
+            }
             let m = compute_metrics(t0, ru_before, 0, false, None);
             let _ = atomic_text(&dir.join("metrics.json"), &m.to_string());
             write_terminal_exit(dir, exit_code_from_status(st), None);
@@ -1014,7 +1103,11 @@ fn job_worker(dir: &Path, options: &Value, lock_fd: i32) {
             last_activity = Instant::now();
         }
         if dir.join("cancel").exists() {
-            terminate_process_group(&mut child, Duration::from_secs(2));
+            if let Some(wh) = wait_handle_opt.take() {
+                terminate_process_group_with_notifier(&mut child, Duration::from_secs(2), &done_rx, wh, wait_done);
+            } else {
+                terminate_process_group(&mut child, Duration::from_secs(2));
+            }
             let rc = child
                 .try_wait()
                 .ok()
@@ -1046,7 +1139,11 @@ fn job_worker(dir: &Path, options: &Value, lock_fd: i32) {
             } else {
                 wall_timeout.unwrap_or(10.0)
             };
-            terminate_process_group(&mut child, grace_for_timeout(base));
+            if let Some(wh) = wait_handle_opt.take() {
+                terminate_process_group_with_notifier(&mut child, grace_for_timeout(base), &done_rx, wh, wait_done);
+            } else {
+                terminate_process_group(&mut child, grace_for_timeout(base));
+            }
             let msg = if tr == "idle_timeout" {
                 "\n远端命令因长时间无输出已静默超时。\n"
             } else {
@@ -1059,7 +1156,17 @@ fn job_worker(dir: &Path, options: &Value, lock_fd: i32) {
             write_terminal_exit(dir, 124, Some(tr));
             return;
         }
-        thread::sleep(Duration::from_millis(60));
+        if wait_done {
+            thread::sleep(poll_backoff);
+        } else {
+            match done_rx.recv_timeout(poll_backoff) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    wait_done = true;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        poll_backoff = (poll_backoff + Duration::from_millis(25)).min(Duration::from_millis(250));
     }
 }
 
@@ -1479,11 +1586,14 @@ fn job_tool(action: &str, options: &mut Value) -> Result<Value, ToolError> {
         drop(lock_file);
 
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut init_backoff = Duration::from_millis(5);
         while !dir.join("pid").exists() {
-            if proc.try_wait().ok().flatten().is_some() || Instant::now() >= deadline {
+            let now = Instant::now();
+            if proc.try_wait().ok().flatten().is_some() || now >= deadline {
                 return Err(ToolError("后台任务未完成初始化。".to_string()));
             }
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(init_backoff.min(deadline - now));
+            init_backoff = (init_backoff * 2).min(Duration::from_millis(50));
         }
 
         let mut clean_cmd = Command::new(&self_exe);
@@ -1564,10 +1674,14 @@ fn job_tool(action: &str, options: &mut Value) -> Result<Value, ToolError> {
         if state.get("status").and_then(Value::as_str) == Some("running") {
             let _ = atomic_text(&dir.join("cancel"), "");
             let deadline = Instant::now() + Duration::from_secs(4);
-            while state.get("status").and_then(Value::as_str) == Some("running")
-                && Instant::now() < deadline
-            {
-                thread::sleep(Duration::from_millis(60));
+            let mut kill_backoff = Duration::from_millis(20);
+            while state.get("status").and_then(Value::as_str) == Some("running") {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                thread::sleep(kill_backoff.min(deadline - now));
+                kill_backoff = (kill_backoff * 2).min(Duration::from_millis(150));
                 state = job_state(&dir);
             }
         }
@@ -1688,6 +1802,8 @@ fn exec_or_promote(options: &Value) -> Result<Value, ToolError> {
     let mut out_offset = 0u64;
     let mut err_offset = 0u64;
     let deadline = Instant::now() + Duration::from_secs_f64(promote_after);
+    let mut promote_backoff = Duration::from_millis(20);
+    let promote_cap = Duration::from_millis(if stream_live { 150 } else { 200 });
 
     loop {
         let state = job_state(&dir);
@@ -1740,7 +1856,9 @@ fn exec_or_promote(options: &Value) -> Result<Value, ToolError> {
                 "next_offset": next_offset
             }));
         }
-        thread::sleep(Duration::from_millis(40));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(promote_backoff.min(remaining.max(Duration::from_millis(1))));
+        promote_backoff = (promote_backoff * 2).min(promote_cap);
     }
 }
 
