@@ -1121,13 +1121,16 @@ public final class FleetGPUConsoleStore: ObservableObject {
         return defaultFleetGatewayURL
     }
 
-    nonisolated private static func makeLoopbackSession(timeout: TimeInterval) -> URLSession {
+    nonisolated private static let sharedLoopbackSession: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
-        config.timeoutIntervalForRequest = timeout
-        config.timeoutIntervalForResource = timeout
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpMaximumConnectionsPerHost = 4
+        config.timeoutIntervalForRequest = 10.0
+        config.timeoutIntervalForResource = 15.0
         return URLSession(configuration: config)
-    }
+    }()
 
     nonisolated internal static func fetchGatewayStatus(
         gatewayURL: URL? = nil,
@@ -1142,12 +1145,7 @@ public final class FleetGPUConsoleStore: ObservableObject {
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let activeSession = session ?? makeLoopbackSession(timeout: timeout)
-        defer {
-            if session == nil {
-                activeSession.finishTasksAndInvalidate()
-            }
-        }
+        let activeSession = session ?? sharedLoopbackSession
         do {
             let (data, response) = try await activeSession.data(for: req)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
@@ -1194,12 +1192,7 @@ public final class FleetGPUConsoleStore: ObservableObject {
         req.httpBody = bodyData
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        let activeSession = session ?? makeLoopbackSession(timeout: timeout)
-        defer {
-            if session == nil {
-                activeSession.finishTasksAndInvalidate()
-            }
-        }
+        let activeSession = session ?? sharedLoopbackSession
         let t0 = Date()
         do {
             let (data, response) = try await activeSession.data(for: req)

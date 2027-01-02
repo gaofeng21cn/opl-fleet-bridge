@@ -219,6 +219,9 @@ function sendViaFileIpc(
     }
 
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let backoffMs = 15;
+    const maxBackoffMs = 250;
     const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
 
     const cleanup = () => {
@@ -231,6 +234,14 @@ function sendViaFileIpc(
       }
     };
 
+    const scheduleNext = () => {
+      if (settled) return;
+      const remaining = deadline - Date.now();
+      const delay = Number.isFinite(remaining) ? Math.max(1, Math.min(backoffMs, remaining)) : backoffMs;
+      backoffMs = Math.min(maxBackoffMs, Math.round(backoffMs * 1.5));
+      timer = setTimeout(poll, delay);
+    };
+
     const poll = () => {
       if (settled) return;
       if (fs.existsSync(resPath)) {
@@ -238,7 +249,7 @@ function sendViaFileIpc(
           const raw = fs.readFileSync(resPath, 'utf8');
           const parsed = JSON.parse(raw) as DaemonRpcResponse;
           settled = true;
-          clearInterval(timer);
+          if (timer) clearTimeout(timer);
           cleanup();
           resolve(parsed);
           return;
@@ -248,13 +259,14 @@ function sendViaFileIpc(
       }
       if (Date.now() >= deadline) {
         settled = true;
-        clearInterval(timer);
+        if (timer) clearTimeout(timer);
         cleanup();
         reject(Object.assign(new Error(`Daemon file IPC request timed out after ${timeoutMs}ms`), { mayHaveRun: true }));
+        return;
       }
+      scheduleNext();
     };
 
-    const timer = setInterval(poll, 25);
     poll();
   });
 }

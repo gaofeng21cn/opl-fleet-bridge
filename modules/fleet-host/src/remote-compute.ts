@@ -875,8 +875,33 @@ async function selectRoute(host: Host, timeoutMs = 1000) {
   return { alias: defaultAlias, channel: defaultAlias ? 'tailscale_or_ssh' as const : null };
 }
 
+function resolveSshControlFlags(): string[] {
+  if (process.env.OPL_SSH_CONTROL_MASTER === '0') return [];
+  const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
+  if (uid < 0) return [];
+  const dir = path.join('/tmp', `opl-ssh-${uid}`);
+  // Keep ControlPath well under macOS 104-byte sun_path limit (103 usable bytes),
+  // reserving 40 bytes for OpenSSH %C hash and 17 bytes for ".<16-char>" temp socket suffix.
+  if (Buffer.byteLength(`${dir}/${'0'.repeat(40)}.${'0'.repeat(16)}`) > 103) return [];
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = fs.lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== uid) return [];
+    if ((st.mode & 0o777) !== 0o700) {
+      fs.chmodSync(dir, 0o700);
+    }
+  } catch {
+    return [];
+  }
+  return [
+    '-o', 'ControlMaster=auto',
+    '-o', 'ControlPersist=120',
+    '-o', `ControlPath=${dir}/%C`,
+  ];
+}
+
 function ssh(alias: string, command: string, timeoutMs: number, limit: number, input?: Buffer, hooks?: RunStreamHooks) {
-  return run('ssh', [...SSH_FLAGS, alias, command], timeoutMs, limit, input, commandEnv(), undefined, hooks);
+  return run('ssh', [...SSH_FLAGS, ...resolveSshControlFlags(), alias, command], timeoutMs, limit, input, commandEnv(), undefined, hooks);
 }
 
 async function probeSsh(host: Host, budgetMs = 5000) {
@@ -1989,6 +2014,33 @@ async function gcloud(host: Host, action: string, timeoutMs: number) {
     '--project', String(project), '--zone', String(zone), ...flags], timeoutMs, 4096, undefined, env);
 }
 
+function fleetNativeExecutable(): string | undefined {
+  // Respect explicit OPL_FLEET_BIN overrides (e.g. mocks in tests) and native opt-out.
+  if (string(process.env.OPL_FLEET_BIN)) return undefined;
+  const disableRaw = string(process.env.OPL_FLEET_DISABLE_NATIVE)?.trim().toLowerCase();
+  if (disableRaw === '1' || disableRaw === 'true' || disableRaw === 'yes') return undefined;
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const explicit = string(process.env.OPL_FLEET_CORE_BIN);
+  const candidates = [
+    ...(explicit ? [expandHome(explicit)] : []),
+    path.join(home(), '.local/bin/opl-fleet-core'),
+    ...pathDirs.map((dir) => path.join(dir, 'opl-fleet-core')),
+  ];
+  for (const candidate of candidates) {
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch {
+      // ignore missing/non-executable candidates
+    }
+  }
+  return undefined;
+}
+
+function fleetLeaseExecutable(): string | undefined {
+  return fleetNativeExecutable() ?? fleetExecutable();
+}
+
 function fleetExecutable(): string | undefined {
   const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
   const explicit = string(process.env.OPL_FLEET_BIN);
@@ -2335,7 +2387,7 @@ async function maybeAcquireLease(
 }
 
 async function releaseFleetLease(lease: LeaseHandle): Promise<boolean> {
-  const executable = fleetExecutable();
+  const executable = fleetLeaseExecutable();
   if (!executable) return false;
   const cliArgs = [
     ...fleetBaseArgs(),
@@ -2351,7 +2403,7 @@ async function releaseFleetLease(lease: LeaseHandle): Promise<boolean> {
 }
 
 async function renewFleetLease(lease: LeaseHandle, ttlSec = 3600): Promise<LeaseHandle | null> {
-  const executable = fleetExecutable();
+  const executable = fleetLeaseExecutable();
   if (!executable) return null;
   const cliArgs = [
     ...fleetBaseArgs(),
@@ -4670,7 +4722,7 @@ export async function probeFleetNodesForBridge(stateRoot?: string): Promise<Brid
     hostPolicies.set(host.id, resolveHostSlotPolicy(host));
   }
   const leasesByNode = new Map<string, BridgeNodeLeaseBrief[]>();
-  const executable = fleetExecutable();
+  const executable = fleetLeaseExecutable();
   if (executable) {
     const res = await run(executable, [...fleetBaseArgs(), 'lease', 'show'], 4000, 65_536, undefined, {
       ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1',
