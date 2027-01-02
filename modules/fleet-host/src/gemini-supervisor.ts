@@ -58,6 +58,7 @@ export interface GeminiSupervisorTask {
   window_title: string | null;
   window_index: number | null;
   window_title_filter: string | null;
+  backgrounded_in_window?: boolean;
   model_label: string | null;
   state: GeminiSupervisorTaskState;
   turn_seq: number;
@@ -479,6 +480,16 @@ export class GeminiSupervisorManager {
   private displayAwakeGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private watchdogInFlight = false;
   private closed = false;
+  private axDispatchChain: Promise<void> = Promise.resolve();
+
+  private withAxDispatchLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.axDispatchChain.then(fn, fn);
+    this.axDispatchChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
 
   constructor(options: GeminiSupervisorOptions) {
     this.stateRoot = options.stateRoot;
@@ -959,157 +970,168 @@ export class GeminiSupervisorManager {
       throw new Error('prompt is required');
     }
 
-    const requestedKey = this.resolveWindowKey({
-      windowTitleContains: params.windowTitleContains,
-      windowIndex: params.windowIndex,
-    });
-    const busyTaskId = this.activeTaskByWindowKey.get(requestedKey);
-    if (busyTaskId) {
-      const existing = this.tasks.get(busyTaskId);
-      if (existing && !isTerminalState(existing.state)) {
-        throw new Error(`Target Gemini.app window slot "${requestedKey}" is busy with active task ${busyTaskId}`);
-      }
-      this.activeTaskByWindowKey.delete(requestedKey);
-    }
-
-    const taskId = `gem_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
-    const name = (params.name || prompt.split('\n')[0] || taskId).trim().slice(0, 80);
-    const turnSeq = 1;
-    const { briefPath, resultPath, finalSummaryPath, shortTrigger } = prepareTurnArtifacts({
-      tasksSandboxDir: this.tasksSandboxDir,
-      taskId,
-      name,
-      workdir,
-      turnSeq,
-      prompt,
-      hostExecPath: this.hostExecPath,
-      requestedModel,
-    });
-    const nowIso = new Date().toISOString();
-    const task: GeminiSupervisorTask = {
-      id: taskId,
-      name,
-      workdir,
-      owner_conversation_id: params.ownerConversationId || null,
-      window_key: requestedKey,
-      window_title: null,
-      window_index: typeof params.windowIndex === 'number' ? params.windowIndex : null,
-      window_title_filter: params.windowTitleContains?.trim() || null,
-      model_label: null,
-      state: 'dispatching',
-      turn_seq: turnSeq,
-      created_at: nowIso,
-      updated_at: nowIso,
-      last_activity_at: nowIso,
-      last_progress: null,
-      pending_request_id: null,
-      turns: [
-        {
-          turn_seq: turnSeq,
-          prompt_preview: clipText(prompt, 240).text,
-          brief_path: briefPath,
-          result_path: resultPath,
-          final_summary_path: finalSummaryPath,
-          status: 'dispatching',
-          started_at: nowIso,
-          finished_at: null,
-          summary: null,
-          error: null,
-          git_summary: null,
-          dispatch_meta: null,
-        },
-      ],
-    };
-
-    const dispatchResp = await this.dispatchTriggerWithFallback({
-      shortTrigger,
-      windowTitleContains: params.windowTitleContains,
-      windowIndex: params.windowIndex,
-      newChat: Boolean(params.newChat),
-      allowCuaFallback: Boolean(params.allowCuaFallback),
-      model: requestedModel,
-      requireTaskMode,
-    });
-
-    if (!dispatchResp.ok) {
-      const failIso = new Date().toISOString();
-      task.state = 'failed';
-      task.updated_at = failIso;
-      task.turns[0].status = 'failed';
-      task.turns[0].finished_at = failIso;
-      task.turns[0].error = dispatchResp.error || 'dispatch_failed';
-      task.turns[0].dispatch_meta = dispatchResp.result ?? null;
-      this.tasks.set(taskId, task);
-      this.persistTasks();
-      const err = new Error(dispatchResp.error || 'dispatch_failed') as Error & { diagnostic?: unknown };
-      err.diagnostic = dispatchResp.result ?? null;
-      throw err;
-    }
-
-    const resObj = dispatchResp.result || {};
-    const observedIdx = typeof resObj.window_index === 'number' ? resObj.window_index : null;
-    const observedTitle = typeof resObj.window_title === 'string' ? resObj.window_title : null;
-    const finalWindowKey = this.resolveWindowKey({
-      windowTitleContains: params.windowTitleContains,
-      windowIndex: params.windowIndex,
-      observedIndex: observedIdx,
-      observedTitle,
-    });
-    const prevByFinal = this.activeTaskByWindowKey.get(finalWindowKey);
-    if (prevByFinal && prevByFinal !== taskId) {
-      const prevTask = this.tasks.get(prevByFinal);
-      if (prevTask && !isTerminalState(prevTask.state)) {
-        // Warn only via state slot preservation; avoid double-owner confusion
-        throw new Error(`Resolved Gemini.app window "${finalWindowKey}" already occupied by ${prevByFinal}`);
-      }
-    }
-
-    task.state = 'running';
-    task.window_key = finalWindowKey;
-    task.window_index = observedIdx;
-    task.window_title = observedTitle;
-    task.model_label = typeof resObj.model_label === 'string' ? resObj.model_label : null;
-    task.updated_at = new Date().toISOString();
-    task.last_activity_at = task.updated_at;
-    task.turns[0].status = 'running';
-    task.turns[0].dispatch_meta = resObj;
-    this.tasks.set(taskId, task);
-    this.activeTaskByWindowKey.set(finalWindowKey, taskId);
-    this.idleTickCounts.delete(taskId);
-    this.screenLockWarnedTaskIds.delete(taskId);
-
-    const startEvent = this.recordEvent(task, 'turn_started', `Dispatched ${name} to Gemini.app`);
-    this.persistTasks();
-    this.ensureWatchdog();
-    this.syncDisplayAwakeAssertion();
-
-    try {
-      matrixBus.startPane({
-        paneId: `gemini:${taskId}:t${turnSeq}`,
-        executedOn: 'local-gemini-app',
-        routeChannel: 'ax-dispatcher',
-        originCarrier: 'antigravity',
-        originContext: task.owner_conversation_id,
-        taskCategory: 'agent',
-        commandSummary: `[gemini-app] ${name}`,
-        initialLines: [`brief: ${briefPath}`],
+    return this.withAxDispatchLock(async () => {
+      const requestedKey = this.resolveWindowKey({
+        windowTitleContains: params.windowTitleContains,
+        windowIndex: params.windowIndex,
       });
-    } catch {
-      // fail-open telemetry
-    }
+      if (!params.newChat) {
+        const busyTaskId = this.activeTaskByWindowKey.get(requestedKey);
+        if (busyTaskId) {
+          const existing = this.tasks.get(busyTaskId);
+          if (existing && !isTerminalState(existing.state)) {
+            throw new Error(`Target Gemini.app window slot "${requestedKey}" is busy with active task ${busyTaskId}`);
+          }
+          this.activeTaskByWindowKey.delete(requestedKey);
+        }
+      }
 
-    return {
-      task_id: taskId,
-      turn_seq: turnSeq,
-      state: task.state,
-      cursor: startEvent.cursor,
-      window_key: task.window_key,
-      window_index: task.window_index,
-      window_title: task.window_title,
-      model_label: task.model_label,
-      brief_path: briefPath,
-      dispatch: resObj,
-    };
+      const taskId = `gem_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const name = (params.name || prompt.split('\n')[0] || taskId).trim().slice(0, 80);
+      const turnSeq = 1;
+      const { briefPath, resultPath, finalSummaryPath, shortTrigger } = prepareTurnArtifacts({
+        tasksSandboxDir: this.tasksSandboxDir,
+        taskId,
+        name,
+        workdir,
+        turnSeq,
+        prompt,
+        hostExecPath: this.hostExecPath,
+        requestedModel,
+      });
+      const nowIso = new Date().toISOString();
+      const task: GeminiSupervisorTask = {
+        id: taskId,
+        name,
+        workdir,
+        owner_conversation_id: params.ownerConversationId || null,
+        window_key: requestedKey,
+        window_title: null,
+        window_index: typeof params.windowIndex === 'number' ? params.windowIndex : null,
+        window_title_filter: params.windowTitleContains?.trim() || null,
+        backgrounded_in_window: false,
+        model_label: null,
+        state: 'dispatching',
+        turn_seq: turnSeq,
+        created_at: nowIso,
+        updated_at: nowIso,
+        last_activity_at: nowIso,
+        last_progress: null,
+        pending_request_id: null,
+        turns: [
+          {
+            turn_seq: turnSeq,
+            prompt_preview: clipText(prompt, 240).text,
+            brief_path: briefPath,
+            result_path: resultPath,
+            final_summary_path: finalSummaryPath,
+            status: 'dispatching',
+            started_at: nowIso,
+            finished_at: null,
+            summary: null,
+            error: null,
+            git_summary: null,
+            dispatch_meta: null,
+          },
+        ],
+      };
+
+      const dispatchResp = await this.dispatchTriggerWithFallback({
+        shortTrigger,
+        windowTitleContains: params.windowTitleContains,
+        windowIndex: params.windowIndex,
+        newChat: Boolean(params.newChat),
+        allowCuaFallback: Boolean(params.allowCuaFallback),
+        model: requestedModel,
+        requireTaskMode,
+      });
+
+      if (!dispatchResp.ok) {
+        const failIso = new Date().toISOString();
+        task.state = 'failed';
+        task.updated_at = failIso;
+        task.turns[0].status = 'failed';
+        task.turns[0].finished_at = failIso;
+        task.turns[0].error = dispatchResp.error || 'dispatch_failed';
+        task.turns[0].dispatch_meta = dispatchResp.result ?? null;
+        this.tasks.set(taskId, task);
+        this.persistTasks();
+        const err = new Error(dispatchResp.error || 'dispatch_failed') as Error & { diagnostic?: unknown };
+        err.diagnostic = dispatchResp.result ?? null;
+        throw err;
+      }
+
+      const resObj = dispatchResp.result || {};
+      const observedIdx = typeof resObj.window_index === 'number' ? resObj.window_index : null;
+      const observedTitle = typeof resObj.window_title === 'string' ? resObj.window_title : null;
+      const finalWindowKey = this.resolveWindowKey({
+        windowTitleContains: params.windowTitleContains,
+        windowIndex: params.windowIndex,
+        observedIndex: observedIdx,
+        observedTitle,
+      });
+      const prevByFinal = this.activeTaskByWindowKey.get(finalWindowKey);
+      if (prevByFinal && prevByFinal !== taskId) {
+        const prevTask = this.tasks.get(prevByFinal);
+        if (prevTask && !isTerminalState(prevTask.state)) {
+          if (!params.newChat) {
+            throw new Error(`Resolved Gemini.app window "${finalWindowKey}" already occupied by ${prevByFinal}`);
+          }
+          prevTask.backgrounded_in_window = true;
+          prevTask.updated_at = new Date().toISOString();
+          this.idleTickCounts.delete(prevTask.id);
+        }
+      }
+
+      task.state = 'running';
+      task.window_key = finalWindowKey;
+      task.window_index = observedIdx;
+      task.window_title = observedTitle;
+      task.backgrounded_in_window = false;
+      task.model_label = typeof resObj.model_label === 'string' ? resObj.model_label : null;
+      task.updated_at = new Date().toISOString();
+      task.last_activity_at = task.updated_at;
+      task.turns[0].status = 'running';
+      task.turns[0].dispatch_meta = resObj;
+      this.tasks.set(taskId, task);
+      this.activeTaskByWindowKey.set(finalWindowKey, taskId);
+      this.idleTickCounts.delete(taskId);
+      this.screenLockWarnedTaskIds.delete(taskId);
+
+      const startEvent = this.recordEvent(task, 'turn_started', `Dispatched ${name} to Gemini.app`);
+      this.persistTasks();
+      this.ensureWatchdog();
+      this.syncDisplayAwakeAssertion();
+
+      try {
+        matrixBus.startPane({
+          paneId: `gemini:${taskId}:t${turnSeq}`,
+          executedOn: 'local-gemini-app',
+          routeChannel: 'ax-dispatcher',
+          originCarrier: 'antigravity',
+          originContext: task.owner_conversation_id,
+          taskCategory: 'agent',
+          commandSummary: `[gemini-app] ${name}`,
+          initialLines: [`brief: ${briefPath}`],
+        });
+      } catch {
+        // fail-open telemetry
+      }
+
+      return {
+        task_id: taskId,
+        turn_seq: turnSeq,
+        state: task.state,
+        cursor: startEvent.cursor,
+        window_key: task.window_key,
+        window_index: task.window_index,
+        window_title: task.window_title,
+        backgrounded_in_window: false,
+        model_label: task.model_label,
+        brief_path: briefPath,
+        dispatch: resObj,
+      };
+    });
   }
 
   public async sendFollowUp(params: {
@@ -1130,75 +1152,78 @@ export class GeminiSupervisorManager {
       task.owner_conversation_id = params.ownerConversationId;
     }
 
-    const busyId = this.activeTaskByWindowKey.get(task.window_key);
-    if (busyId && busyId !== task.id) {
-      const other = this.tasks.get(busyId);
-      if (other && !isTerminalState(other.state)) {
-        throw new Error(`Window slot "${task.window_key}" is busy with task ${busyId}`);
+    return this.withAxDispatchLock(async () => {
+      const busyId = this.activeTaskByWindowKey.get(task.window_key);
+      if (busyId && busyId !== task.id) {
+        const other = this.tasks.get(busyId);
+        if (other && !isTerminalState(other.state)) {
+          throw new Error(`Window slot "${task.window_key}" is busy with task ${busyId}`);
+        }
       }
-    }
 
-    const nextTurn = task.turn_seq + 1;
-    const { briefPath, resultPath, finalSummaryPath, shortTrigger } = prepareTurnArtifacts({
-      tasksSandboxDir: this.tasksSandboxDir,
-      taskId: task.id,
-      name: task.name,
-      workdir: task.workdir,
-      turnSeq: nextTurn,
-      prompt,
-      hostExecPath: this.hostExecPath,
+      const nextTurn = task.turn_seq + 1;
+      const { briefPath, resultPath, finalSummaryPath, shortTrigger } = prepareTurnArtifacts({
+        tasksSandboxDir: this.tasksSandboxDir,
+        taskId: task.id,
+        name: task.name,
+        workdir: task.workdir,
+        turnSeq: nextTurn,
+        prompt,
+        hostExecPath: this.hostExecPath,
+      });
+      const dispatchResp = await this.dispatchTriggerWithFallback({
+        shortTrigger,
+        windowTitleContains: task.window_title_filter ?? task.window_title ?? undefined,
+        windowIndex: task.window_index ?? undefined,
+        newChat: false,
+        allowCuaFallback: Boolean(params.allowCuaFallback),
+      });
+
+      if (!dispatchResp.ok) {
+        const err = new Error(dispatchResp.error || 'dispatch_failed') as Error & { diagnostic?: unknown };
+        err.diagnostic = dispatchResp.result ?? null;
+        throw err;
+      }
+
+      const nowIso = new Date().toISOString();
+      task.turn_seq = nextTurn;
+      task.state = 'running';
+      task.backgrounded_in_window = false;
+      task.updated_at = nowIso;
+      task.last_activity_at = nowIso;
+      task.last_progress = null;
+      task.pending_request_id = null;
+      task.turns.push({
+        turn_seq: nextTurn,
+        prompt_preview: clipText(prompt, 240).text,
+        brief_path: briefPath,
+        result_path: resultPath,
+        final_summary_path: finalSummaryPath,
+        status: 'running',
+        started_at: nowIso,
+        finished_at: null,
+        summary: null,
+        error: null,
+        git_summary: null,
+        dispatch_meta: dispatchResp.result ?? null,
+      });
+      this.activeTaskByWindowKey.set(task.window_key, task.id);
+      this.idleTickCounts.delete(task.id);
+      this.screenLockWarnedTaskIds.delete(task.id);
+      const ev = this.recordEvent(task, 'turn_started', `Dispatched follow-up turn ${nextTurn}`);
+      this.persistTasks();
+      this.ensureWatchdog();
+      this.syncDisplayAwakeAssertion();
+
+      return {
+        task_id: task.id,
+        turn_seq: nextTurn,
+        state: task.state,
+        cursor: ev.cursor,
+        brief_path: briefPath,
+        dispatch: dispatchResp.result ?? null,
+      };
     });
-    const dispatchResp = await this.dispatchTriggerWithFallback({
-      shortTrigger,
-      windowTitleContains: task.window_title_filter ?? task.window_title ?? undefined,
-      windowIndex: task.window_index ?? undefined,
-      newChat: false,
-      allowCuaFallback: Boolean(params.allowCuaFallback),
-    });
-
-    if (!dispatchResp.ok) {
-      const err = new Error(dispatchResp.error || 'dispatch_failed') as Error & { diagnostic?: unknown };
-      err.diagnostic = dispatchResp.result ?? null;
-      throw err;
-    }
-
-    const nowIso = new Date().toISOString();
-    task.turn_seq = nextTurn;
-    task.state = 'running';
-    task.updated_at = nowIso;
-    task.last_activity_at = nowIso;
-    task.last_progress = null;
-    task.pending_request_id = null;
-    task.turns.push({
-      turn_seq: nextTurn,
-      prompt_preview: clipText(prompt, 240).text,
-      brief_path: briefPath,
-      result_path: resultPath,
-      final_summary_path: finalSummaryPath,
-      status: 'running',
-      started_at: nowIso,
-      finished_at: null,
-      summary: null,
-      error: null,
-      git_summary: null,
-      dispatch_meta: dispatchResp.result ?? null,
-    });
-    this.activeTaskByWindowKey.set(task.window_key, task.id);
-    this.idleTickCounts.delete(task.id);
-    this.screenLockWarnedTaskIds.delete(task.id);
-    const ev = this.recordEvent(task, 'turn_started', `Dispatched follow-up turn ${nextTurn}`);
-    this.persistTasks();
-    this.ensureWatchdog();
-    this.syncDisplayAwakeAssertion();
-
-    return {
-      task_id: task.id,
-      turn_seq: nextTurn,
-      state: task.state,
-      cursor: ev.cursor,
-      brief_path: briefPath,
-      dispatch: dispatchResp.result ?? null,
-    };
   }
 
   private async dispatchTriggerWithFallback(params: {
@@ -1460,10 +1485,19 @@ export class GeminiSupervisorManager {
     if (isTerminalState(task.state)) {
       return { ok: true, already_terminal: true, state: task.state };
     }
-    const axResp = await this.sendAxIpc({
-      action: 'interrupt',
-      ...buildWindowFilter(task.window_title_filter, task.window_index),
-    }, 10_000);
+    const isBackgrounded =
+      task.backgrounded_in_window === true ||
+      (Boolean(task.window_key) && this.activeTaskByWindowKey.get(task.window_key) !== task.id);
+    let axInterruptOk = false;
+    let axInterruptError: string | null = null;
+    if (!isBackgrounded) {
+      const axResp = await this.sendAxIpc({
+        action: 'interrupt',
+        ...buildWindowFilter(task.window_title_filter, task.window_index),
+      }, 10_000);
+      axInterruptOk = axResp.ok;
+      axInterruptError = axResp.error ?? null;
+    }
     const gitSummary = collectGitSummary(task.workdir);
     const ev = this.sealTaskTerminal(task, 'interrupted', 'Interrupted by supervisor', {
       git_summary: gitSummary,
@@ -1473,8 +1507,9 @@ export class GeminiSupervisorManager {
       task_id: task.id,
       state: task.state,
       cursor: ev.cursor,
-      ax_interrupt_ok: axResp.ok,
-      ax_interrupt_error: axResp.error ?? null,
+      ax_interrupt_ok: axInterruptOk,
+      ax_interrupt_error: axInterruptError,
+      ...(isBackgrounded ? { ax_interrupt_skipped_reason: 'backgrounded_in_window' } : {}),
     };
   }
 
@@ -1490,6 +1525,7 @@ export class GeminiSupervisorManager {
       window_key: task.window_key,
       window_index: task.window_index,
       window_title: task.window_title,
+      backgrounded_in_window: Boolean(task.backgrounded_in_window),
       model_label: task.model_label,
       owner_conversation_id: task.owner_conversation_id,
       last_progress: task.last_progress,
@@ -1514,6 +1550,7 @@ export class GeminiSupervisorManager {
         state: t.state,
         turn_seq: t.turn_seq,
         window_title: t.window_title,
+        backgrounded_in_window: Boolean(t.backgrounded_in_window),
         model_label: t.model_label,
         pending_request_id: t.pending_request_id,
         updated_at: t.updated_at,
@@ -1788,6 +1825,13 @@ export class GeminiSupervisorManager {
       const now = Date.now();
       for (const task of runningTasks) {
         if (this.closed || task.state !== 'running') continue;
+        if (
+          task.backgrounded_in_window === true ||
+          (Boolean(task.window_key) && this.activeTaskByWindowKey.get(task.window_key) !== task.id)
+        ) {
+          this.idleTickCounts.delete(task.id);
+          continue;
+        }
         const turnStartedMs = Date.parse(task.turns[task.turns.length - 1]?.started_at || task.updated_at);
         if (Number.isFinite(turnStartedMs) && now - turnStartedMs < this.dispatchGraceMs) {
           continue;
