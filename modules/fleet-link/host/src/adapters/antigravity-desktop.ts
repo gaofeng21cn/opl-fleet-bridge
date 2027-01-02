@@ -3,11 +3,10 @@ import { open, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { errorCode, privateDirectory, readPrivateJson, writePrivateJson } from "../runtime.js";
 import { array, fields, string, threadNotFound } from "../types.js";
 import type { CanonicalThread, ConversationTurn, Fields, HarnessDescriptor, ThreadQuery, TimelineItem } from "../types.js";
 import { isInside } from "../workspace.js";
-import { AdapterEvents, WORKSPACE_CAPABILITIES, queryThreads, threadFields, timestamp } from "./common.js";
+import { AdapterEvents, ArchiveOverrideStore, WORKSPACE_CAPABILITIES, queryThreads, threadFields, timestamp } from "./common.js";
 import { lines, parseLine } from "./process.js";
 
 const RECENT = 10 * 60_000;
@@ -214,39 +213,23 @@ function toolItem(call: Fields, id: string): TimelineItem {
 export class AntigravityBrain {
   private readonly cache = new Map<string, { stamp: string; thread: CanonicalThread }>();
   private summaryCache?: SummaryIndex;
-  private readonly archivedOverrides = new Map<string, boolean>();
-  private archiveLoaded = false;
-  private archiveVersion = 0;
-  private archiveWrite = Promise.resolve();
+  private readonly archiveStore: ArchiveOverrideStore;
   constructor(
     readonly home: string,
     private readonly descriptor: () => HarnessDescriptor,
-    private readonly archivePath?: string,
+    archivePath?: string,
     private readonly options: { defaultArchiveProbes?: boolean } = {},
-  ) {}
+  ) {
+    this.archiveStore = new ArchiveOverrideStore(archivePath, {
+      schema: AGY_ARCHIVE_SCHEMA,
+      maxBytes: 256 * 1024,
+      validateId: safeSessionId,
+    });
+  }
   get root() { return join(this.home, "brain"); }
   async exists() { return (await stat(this.root).catch(() => undefined))?.isDirectory() === true; }
-  private async loadArchiveOverrides() {
-    if (this.archiveLoaded) return;
-    this.archiveLoaded = true;
-    if (!this.archivePath) return;
-    const raw = await readPrivateJson(this.archivePath, 256 * 1024).catch(error => {
-      if (errorCode(error) === "ENOENT") return undefined;
-      return undefined;
-    });
-    const overrides = fields(fields(raw).overrides);
-    for (const [id, flag] of Object.entries(overrides)) {
-      if (safeSessionId(id) && typeof flag === "boolean") this.archivedOverrides.set(id, flag);
-    }
-  }
-  private async persistArchiveOverrides() {
-    if (!this.archivePath) return;
-    await privateDirectory(dirname(this.archivePath));
-    const sorted = Object.fromEntries([...this.archivedOverrides.entries()].sort(([a], [b]) => a.localeCompare(b)));
-    await writePrivateJson(this.archivePath, { schema: AGY_ARCHIVE_SCHEMA, overrides: sorted });
-  }
   private effectiveArchived(id: string, annotationArchived: boolean | undefined, summaryArchived: boolean, probeDefaultArchived = false): boolean {
-    const override = this.archivedOverrides.get(id);
+    const override = this.archiveStore.map.get(id);
     if (override !== undefined) return override;
     if (annotationArchived !== undefined) return annotationArchived;
     if (summaryArchived) return true;
@@ -254,11 +237,7 @@ export class AntigravityBrain {
   }
   async setArchived(id: string, archived: boolean) {
     if (!safeSessionId(id)) throw threadNotFound();
-    await this.loadArchiveOverrides();
-    this.archivedOverrides.set(id, archived);
-    this.archiveVersion++;
-    this.archiveWrite = this.archiveWrite.catch(() => {}).then(() => this.persistArchiveOverrides());
-    await this.archiveWrite;
+    await this.archiveStore.set(id, archived);
     return { threadId: id, archived };
   }
   private async loadSummaryIndex(): Promise<SummaryIndex> {
@@ -374,7 +353,7 @@ export class AntigravityBrain {
     }
   }
   async isArchived(id: string, preloadedSummaries?: SummaryIndex, hint?: { title?: string; cwd?: string }): Promise<boolean> {
-    await this.loadArchiveOverrides();
+    await this.archiveStore.load();
     const summaries = preloadedSummaries ?? await this.loadSummaryIndex();
     const summary = summaries.rows.get(id);
     const annotation = await this.readAnnotation(id);
@@ -407,7 +386,7 @@ export class AntigravityBrain {
     return result.sort((a, b) => b.updated - a.updated);
   }
   async list(query: ThreadQuery = {}) {
-    await this.loadArchiveOverrides();
+    await this.archiveStore.load();
     const rows: CanonicalThread[] = [];
     const summaries = await this.loadSummaryIndex();
     for (const { id } of await this.entries()) {
@@ -415,7 +394,7 @@ export class AntigravityBrain {
       if (summary?.isChild) continue;
       const annotation = await this.readAnnotation(id);
       const summaryArchived = summary?.archived === true;
-      const hasExplicitArchived = this.archivedOverrides.has(id) || annotation.archived !== undefined || summaryArchived;
+      const hasExplicitArchived = this.archiveStore.map.has(id) || annotation.archived !== undefined || summaryArchived;
       if (!this.options.defaultArchiveProbes || hasExplicitArchived) {
         const archived = this.effectiveArchived(id, annotation.archived, summaryArchived);
         if (query.archived !== undefined && archived !== query.archived) continue;
@@ -429,13 +408,13 @@ export class AntigravityBrain {
     return queryThreads(rows, query);
   }
   async read(id: string, includeTurns = true, preloadedSummaries?: SummaryIndex, preloadedAnnotation?: AnnotationRecord): Promise<CanonicalThread> {
-    await this.loadArchiveOverrides();
+    await this.archiveStore.load();
     const { file, info, session } = await this.locate(id);
     const summaries = preloadedSummaries ?? await this.loadSummaryIndex();
     const summary = summaries.rows.get(id);
     const annotation = preloadedAnnotation ?? await this.readAnnotation(id);
     const old = Date.now() - info.mtimeMs > RECENT;
-    const stamp = [info.ino, info.mtimeMs, info.size, old, summaries.stamp, annotation.stamp, this.archiveVersion, this.options.defaultArchiveProbes ? "1" : "0"].join(":");
+    const stamp = [info.ino, info.mtimeMs, info.size, old, summaries.stamp, annotation.stamp, this.archiveStore.version, this.options.defaultArchiveProbes ? "1" : "0"].join(":");
     const previous = this.cache.get(id);
     if (!includeTurns && previous?.stamp === stamp) return { ...previous.thread, readOnly: this.descriptor().mode === "readonly" };
     const turns: ConversationTurn[] = [];

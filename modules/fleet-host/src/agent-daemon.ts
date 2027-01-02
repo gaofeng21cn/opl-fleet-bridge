@@ -520,352 +520,200 @@ export async function startAgentDaemon({
     return summary;
   }
 
+  function syncDir0700(dirs: Array<string | null>): void {
+    for (const dirPath of dirs) {
+      if (!dirPath) continue;
+      fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+      assertSafeOwnedDirectory(dirPath);
+      try { fs.chmodSync(dirPath, 0o700); } catch { /* ignore */ }
+    }
+  }
+
   async function handleRpc(req: DaemonRpcRequest): Promise<DaemonRpcResponse> {
-    if (!req || typeof req !== 'object') {
-      return { id: null, ok: false, error: 'Invalid request payload.' };
-    }
-    if (!safeTokenEqual(req.token, token)) {
-      return { id: req.id ?? null, ok: false, error: 'Unauthorized daemon token.' };
-    }
-    if (req.action === 'ping') {
+    if (!req || typeof req !== 'object') return { id: null, ok: false, error: 'Invalid request payload.' };
+    const id = req.id ?? null;
+    if (!safeTokenEqual(req.token, token)) return { id, ok: false, error: 'Unauthorized daemon token.' };
+    const args = (req.args || {}) as Record<string, unknown>;
+    const strArg = (k: string) => (typeof args[k] === 'string' ? (args[k] as string) : undefined);
+    const numArg = (k: string) => (typeof args[k] === 'number' ? (args[k] as number) : undefined);
+
+    try {
+      let result: unknown;
+      switch (req.action) {
+        case 'ping':
+          result = {
+            pong: true, pid: process.pid, version: DAEMON_VERSION, started_at: startedAt,
+            desktop_bridge: true, http_mcp_url: httpServer?.mcpUrl ?? null,
+            approval_policy: resolveMcpApprovalPolicy(), desktop: desktopBridge.getStatus(),
+            codex: jobManager.sharedCodexClient?.getStats?.() ?? null,
+          };
+          break;
+        case 'list_tools': {
+          const profile = req.profile === 'runner' || req.profile === 'remote' ? req.profile : 'fleet';
+          const tools: Array<Record<string, unknown>> = [];
+          const runnerToolNames: string[] = [];
+          const remoteToolNames: string[] = [];
+          if (profile !== 'remote') {
+            for (const t of buildRunnerTools(getRegisteredBackendIds())) {
+              runnerToolNames.push(t.name);
+              tools.push(t as unknown as Record<string, unknown>);
+            }
+          }
+          if (profile !== 'runner') {
+            const inv = (await executeRemoteComputeTool('list_remote_hosts', {}).catch(() => null)) as {
+              hosts?: Array<{ host_id: string; preferred_for?: string[] }>;
+            } | null;
+            const hosts = inv?.hosts ?? [];
+            const preferTags = Array.from(new Set(hosts.flatMap((h) => (Array.isArray(h.preferred_for) ? h.preferred_for : [])))).sort();
+            for (const t of remoteTools(hosts.map((h) => h.host_id), preferTags, resolveMcpApprovalPolicy())) {
+              remoteToolNames.push(t.name);
+              tools.push(t as unknown as Record<string, unknown>);
+            }
+          }
+          result = { tools, version: DAEMON_VERSION, runner_tool_names: runnerToolNames, remote_tool_names: remoteToolNames };
+          break;
+        }
+        case 'refresh_fuel_quota':
+          result = { refreshed: await refreshFuelQuotaCacheOnce(undefined, { force: req.force !== false }) };
+          break;
+        case 'provision_mcp':
+          result = runAutoProvisionOnce({ approvalPolicy: req.approval_policy, targets: req.targets });
+          break;
+        case 'set_mcp_policy': {
+          const persisted = writePersistedMcpPolicyState({
+            ...(req.approval_policy ? { approval_policy: req.approval_policy } : {}),
+            ...(typeof req.auto_approve_ui === 'boolean' ? { auto_approve_ui: req.auto_approve_ui } : {}),
+          });
+          meta.approval_policy = resolveMcpApprovalPolicy();
+          refreshStateFiles();
+          const provision = req.approval_policy && isDefaultProductionState
+            ? runAutoProvisionOnce({ approvalPolicy: req.approval_policy }) : null;
+          result = { policy: persisted, approval_policy: meta.approval_policy, provision };
+          break;
+        }
+        case 'desktop_rpc':
+          result = await desktopBridge.sendRpc(String(req.session_id || ''), (req.message || {}) as Record<string, unknown>, req.timeout_ms);
+          break;
+        case 'desktop_notify':
+          result = desktopBridge.sendNotification(String(req.session_id || ''), (req.message || {}) as Record<string, unknown>);
+          break;
+        case 'desktop_close':
+          result = desktopBridge.closeSession(String(req.session_id || ''));
+          break;
+        case 'gemini_supervisor_inspect':
+          result = await geminiSupervisor.inspect({ includeControls: args.include_controls === true });
+          break;
+        case 'gemini_supervisor_config':
+          result = strArg('default_model') !== undefined || typeof args.require_task_mode === 'boolean'
+            ? geminiSupervisor.updateConfig({
+                defaultModel: strArg('default_model'),
+                requireTaskMode: typeof args.require_task_mode === 'boolean' ? args.require_task_mode : undefined,
+              })
+            : geminiSupervisor.getConfig();
+          break;
+        case 'gemini_supervisor_start':
+          result = await geminiSupervisor.startTask({
+            workdir: String(args.workdir || process.cwd()),
+            prompt: String(args.prompt || ''),
+            name: strArg('name'),
+            ownerConversationId: strArg('owner_conversation_id') ?? null,
+            windowTitleContains: strArg('window_title_contains'),
+            windowIndex: numArg('window_index'),
+            newChat: args.new_chat === true,
+            allowCuaFallback: args.allow_cua_fallback === true,
+            model: strArg('model'),
+            requireTaskMode: typeof args.require_task_mode === 'boolean' ? args.require_task_mode : undefined,
+          });
+          break;
+        case 'gemini_supervisor_send':
+          result = await geminiSupervisor.sendFollowUp({
+            taskId: String(args.task_id || ''),
+            prompt: String(args.prompt || ''),
+            ownerConversationId: strArg('owner_conversation_id') ?? null,
+            allowCuaFallback: args.allow_cua_fallback === true,
+          });
+          break;
+        case 'gemini_supervisor_wait':
+          result = await geminiSupervisor.waitForTask({
+            taskId: String(args.task_id || ''),
+            afterCursor: strArg('after_cursor') ?? null,
+            events: args.events === 'milestone' ? 'milestone' : 'critical',
+            timeoutSec: numArg('timeout_sec') ?? 0,
+            stallTimeoutSec: numArg('stall_timeout_sec') ?? 0,
+          });
+          break;
+        case 'gemini_supervisor_inbox':
+          result = geminiSupervisor.getInbox({ conversationId: strArg('conversation_id') ?? null, ack: args.ack !== false });
+          break;
+        case 'gemini_supervisor_respond':
+          result = geminiSupervisor.respondToQuestion({ reqId: String(args.req_id || ''), answer: String(args.answer ?? '') });
+          break;
+        case 'gemini_supervisor_interrupt':
+          result = await geminiSupervisor.interruptTask(String(args.task_id || ''));
+          break;
+        case 'gemini_supervisor_status':
+          result = geminiSupervisor.getTaskStatus(String(args.task_id || ''));
+          break;
+        case 'gemini_supervisor_tasks':
+          result = geminiSupervisor.listTasks(numArg('limit') ?? 20);
+          break;
+        case 'gemini_supervisor_result':
+          result = geminiSupervisor.getResult({
+            taskId: String(args.task_id || ''),
+            turnSeq: numArg('turn_seq'),
+            offset: numArg('offset') ?? 0,
+            limit: numArg('limit'),
+          });
+          break;
+        case 'gemini_supervisor_callback': {
+          const rawKind = String(args.kind || 'progress');
+          const kind = (['progress', 'question', 'completed', 'failed'].includes(rawKind) ? rawKind : 'progress') as
+            'progress' | 'question' | 'completed' | 'failed';
+          result = await geminiSupervisor.handleCallback({
+            taskId: String(args.task_id || ''),
+            turnSeq: numArg('turn_seq'),
+            kind,
+            message: strArg('message'),
+            summaryFile: strArg('summary_file'),
+            waitReply: args.wait_reply === true,
+            timeoutSec: numArg('timeout_sec'),
+          });
+          break;
+        }
+        case 'gemini_supervisor_hook_poll':
+          try {
+            result = geminiSupervisor.pollHook({
+              conversationId: String(args.conversation_id || ''),
+              hookEventName: args.hook_event_name === 'Stop' ? 'Stop' : 'PreInvocation',
+              fullyIdle: args.fully_idle === true,
+            });
+          } catch {
+            result = { action: 'none' };
+          }
+          break;
+        case 'tool':
+        case 'remote_tool':
+          result = req.action === 'remote_tool'
+            ? await executeRemoteComputeTool(String(req.name || ''), req.args || {})
+            : await executeRunnerTool(jobManager, String(req.name || ''), req.args || {});
+          if (req.action === 'remote_tool' && ['remote_host_power', 'remote_job_start', 'remote_repo_run', 'remote_queue'].includes(String(req.name || ''))) {
+            void probeFleetNodesForBridge(paths.stateRoot).catch(() => {});
+          }
+          break;
+        default:
+          return { id, ok: false, error: `Unknown daemon action: ${req.action}` };
+      }
+      return { id, ok: true, result };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const diag = req.action === 'gemini_supervisor_start' ? (err as { diagnostic?: unknown })?.diagnostic : undefined;
       return {
-        id: req.id ?? null,
-        ok: true,
-        result: {
-          pong: true,
-          pid: process.pid,
-          version: DAEMON_VERSION,
-          started_at: startedAt,
-          desktop_bridge: true,
-          http_mcp_url: httpServer?.mcpUrl ?? null,
-          approval_policy: resolveMcpApprovalPolicy(),
-          desktop: desktopBridge.getStatus(),
-          codex: jobManager.sharedCodexClient?.getStats?.() ?? null,
-        },
+        id,
+        ok: false,
+        error: diag ? `${msg} :: ${JSON.stringify(diag)}` : msg,
+        ...(diag !== undefined ? { result: { diagnostic: diag } } : {}),
       };
     }
-    if (req.action === 'list_tools') {
-      try {
-        const profile = req.profile === 'runner' || req.profile === 'remote' ? req.profile : 'fleet';
-        const policy = resolveMcpApprovalPolicy();
-        const tools: Array<Record<string, unknown>> = [];
-        const runnerToolNames: string[] = [];
-        const remoteToolNames: string[] = [];
-        if (profile === 'runner' || profile === 'fleet') {
-          const rTools = buildRunnerTools(getRegisteredBackendIds());
-          for (const t of rTools) {
-            runnerToolNames.push(t.name);
-            tools.push(t as unknown as Record<string, unknown>);
-          }
-        }
-        if (profile === 'remote' || profile === 'fleet') {
-          const inventory = (await executeRemoteComputeTool('list_remote_hosts', {}).catch(() => null)) as {
-            hosts?: Array<{ host_id: string; preferred_for?: string[] }>;
-          } | null;
-          const hosts = inventory?.hosts ?? [];
-          const hostIds = hosts.map((h) => h.host_id);
-          const preferTags = Array.from(
-            new Set(hosts.flatMap((h) => (Array.isArray(h.preferred_for) ? h.preferred_for : []))),
-          ).sort();
-          const remTools = remoteTools(hostIds, preferTags, policy);
-          for (const t of remTools) {
-            remoteToolNames.push(t.name);
-            tools.push(t as unknown as Record<string, unknown>);
-          }
-        }
-        return {
-          id: req.id ?? null,
-          ok: true,
-          result: {
-            tools,
-            version: DAEMON_VERSION,
-            runner_tool_names: runnerToolNames,
-            remote_tool_names: remoteToolNames,
-          },
-        };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return { id: req.id ?? null, ok: false, error: message };
-      }
-    }
-    if (req.action === 'refresh_fuel_quota') {
-      try {
-        const refreshed = await refreshFuelQuotaCacheOnce(undefined, {
-          force: req.force !== false,
-        });
-        return { id: req.id ?? null, ok: true, result: { refreshed } };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return { id: req.id ?? null, ok: false, error: message };
-      }
-    }
-    if (req.action === 'provision_mcp') {
-      try {
-        const summary = runAutoProvisionOnce({
-          approvalPolicy: req.approval_policy,
-          targets: req.targets,
-        });
-        return { id: req.id ?? null, ok: true, result: summary };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return { id: req.id ?? null, ok: false, error: message };
-      }
-    }
-    if (req.action === 'set_mcp_policy') {
-      try {
-        const persisted = writePersistedMcpPolicyState({
-          ...(req.approval_policy ? { approval_policy: req.approval_policy } : {}),
-          ...(typeof req.auto_approve_ui === 'boolean' ? { auto_approve_ui: req.auto_approve_ui } : {}),
-        });
-        meta.approval_policy = resolveMcpApprovalPolicy();
-        refreshStateFiles();
-        const provision =
-          req.approval_policy && isDefaultProductionState
-            ? runAutoProvisionOnce({ approvalPolicy: req.approval_policy })
-            : null;
-        return {
-          id: req.id ?? null,
-          ok: true,
-          result: { policy: persisted, approval_policy: meta.approval_policy, provision },
-        };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return { id: req.id ?? null, ok: false, error: message };
-      }
-    }
-    if (req.action === 'desktop_rpc') {
-      try {
-        const result = await desktopBridge.sendRpc(
-          String(req.session_id || ''),
-          (req.message || {}) as Record<string, unknown>,
-          typeof req.timeout_ms === 'number' ? req.timeout_ms : undefined,
-        );
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return { id: req.id ?? null, ok: false, error: message };
-      }
-    }
-    if (req.action === 'desktop_notify') {
-      try {
-        const result = desktopBridge.sendNotification(
-          String(req.session_id || ''),
-          (req.message || {}) as Record<string, unknown>,
-        );
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return { id: req.id ?? null, ok: false, error: message };
-      }
-    }
-    if (req.action === 'desktop_close') {
-      try {
-        const result = desktopBridge.closeSession(String(req.session_id || ''));
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return { id: req.id ?? null, ok: false, error: message };
-      }
-    }
-    if (req.action === 'gemini_supervisor_inspect') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const result = await geminiSupervisor.inspect({
-          includeControls: args.include_controls === true,
-        });
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    if (req.action === 'gemini_supervisor_config') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const hasUpdate = typeof args.default_model === 'string' || typeof args.require_task_mode === 'boolean';
-        const result = hasUpdate
-          ? geminiSupervisor.updateConfig({
-              defaultModel: typeof args.default_model === 'string' ? args.default_model : undefined,
-              requireTaskMode: typeof args.require_task_mode === 'boolean' ? args.require_task_mode : undefined,
-            })
-          : geminiSupervisor.getConfig();
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    if (req.action === 'gemini_supervisor_start') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const result = await geminiSupervisor.startTask({
-          workdir: String(args.workdir || process.cwd()),
-          prompt: String(args.prompt || ''),
-          name: typeof args.name === 'string' ? args.name : undefined,
-          ownerConversationId: typeof args.owner_conversation_id === 'string' ? args.owner_conversation_id : null,
-          windowTitleContains: typeof args.window_title_contains === 'string' ? args.window_title_contains : undefined,
-          windowIndex: typeof args.window_index === 'number' ? args.window_index : undefined,
-          newChat: args.new_chat === true,
-          allowCuaFallback: args.allow_cua_fallback === true,
-          model: typeof args.model === 'string' ? args.model : undefined,
-          requireTaskMode: typeof args.require_task_mode === 'boolean' ? args.require_task_mode : undefined,
-        });
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const diag = (err as { diagnostic?: unknown })?.diagnostic;
-        return {
-          id: req.id ?? null,
-          ok: false,
-          error: diag ? `${msg} :: ${JSON.stringify(diag)}` : msg,
-          ...(diag !== undefined ? { result: { diagnostic: diag } } : {}),
-        };
-      }
-    }
-    if (req.action === 'gemini_supervisor_send') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const result = await geminiSupervisor.sendFollowUp({
-          taskId: String(args.task_id || ''),
-          prompt: String(args.prompt || ''),
-          ownerConversationId: typeof args.owner_conversation_id === 'string' ? args.owner_conversation_id : null,
-          allowCuaFallback: args.allow_cua_fallback === true,
-        });
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    if (req.action === 'gemini_supervisor_wait') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const result = await geminiSupervisor.waitForTask({
-          taskId: String(args.task_id || ''),
-          afterCursor: typeof args.after_cursor === 'string' ? args.after_cursor : null,
-          events: args.events === 'milestone' ? 'milestone' : 'critical',
-          timeoutSec: typeof args.timeout_sec === 'number' ? args.timeout_sec : 0,
-          stallTimeoutSec: typeof args.stall_timeout_sec === 'number' ? args.stall_timeout_sec : 0,
-        });
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    if (req.action === 'gemini_supervisor_inbox') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const result = geminiSupervisor.getInbox({
-          conversationId: typeof args.conversation_id === 'string' ? args.conversation_id : null,
-          ack: args.ack !== false,
-        });
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    if (req.action === 'gemini_supervisor_respond') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const result = geminiSupervisor.respondToQuestion({
-          reqId: String(args.req_id || ''),
-          answer: String(args.answer ?? ''),
-        });
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    if (req.action === 'gemini_supervisor_interrupt') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const result = await geminiSupervisor.interruptTask(String(args.task_id || ''));
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    if (req.action === 'gemini_supervisor_status') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const result = geminiSupervisor.getTaskStatus(String(args.task_id || ''));
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    if (req.action === 'gemini_supervisor_tasks') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const result = geminiSupervisor.listTasks(typeof args.limit === 'number' ? args.limit : 20);
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    if (req.action === 'gemini_supervisor_result') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const result = geminiSupervisor.getResult({
-          taskId: String(args.task_id || ''),
-          turnSeq: typeof args.turn_seq === 'number' ? args.turn_seq : undefined,
-          offset: typeof args.offset === 'number' ? args.offset : 0,
-          limit: typeof args.limit === 'number' ? args.limit : undefined,
-        });
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    if (req.action === 'gemini_supervisor_callback') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const rawKind = String(args.kind || 'progress');
-        const kind = (['progress', 'question', 'completed', 'failed'].includes(rawKind) ? rawKind : 'progress') as
-          | 'progress'
-          | 'question'
-          | 'completed'
-          | 'failed';
-        const result = await geminiSupervisor.handleCallback({
-          taskId: String(args.task_id || ''),
-          turnSeq: typeof args.turn_seq === 'number' ? args.turn_seq : undefined,
-          kind,
-          message: typeof args.message === 'string' ? args.message : undefined,
-          summaryFile: typeof args.summary_file === 'string' ? args.summary_file : undefined,
-          waitReply: args.wait_reply === true,
-          timeoutSec: typeof args.timeout_sec === 'number' ? args.timeout_sec : undefined,
-        });
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        return { id: req.id ?? null, ok: false, error: err instanceof Error ? err.message : String(err) };
-      }
-    }
-    if (req.action === 'gemini_supervisor_hook_poll') {
-      try {
-        const args = (req.args || {}) as Record<string, unknown>;
-        const eventName = args.hook_event_name === 'Stop' ? 'Stop' : 'PreInvocation';
-        const result = geminiSupervisor.pollHook({
-          conversationId: String(args.conversation_id || ''),
-          hookEventName: eventName,
-          fullyIdle: args.fully_idle === true,
-        });
-        return { id: req.id ?? null, ok: true, result };
-      } catch {
-        return { id: req.id ?? null, ok: true, result: { action: 'none' } };
-      }
-    }
-    if (req.action === 'tool' || req.action === 'remote_tool') {
-      try {
-        const result = req.action === 'remote_tool'
-          ? await executeRemoteComputeTool(String(req.name || ''), req.args || {})
-          : await executeRunnerTool(jobManager, String(req.name || ''), req.args || {});
-        if (req.action === 'remote_tool' && (req.name === 'remote_host_power' || req.name === 'remote_job_start' || req.name === 'remote_repo_run' || req.name === 'remote_queue')) {
-          void probeFleetNodesForBridge(paths.stateRoot).catch(() => {});
-        }
-        return { id: req.id ?? null, ok: true, result };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return { id: req.id ?? null, ok: false, error: message };
-      }
-    }
-    return { id: req.id ?? null, ok: false, error: `Unknown daemon action: ${req.action}` };
   }
 
   let server: net.Server | null = null;
@@ -1097,63 +945,32 @@ export async function startAgentDaemon({
     if (closed) return;
     meta.approval_policy = resolveMcpApprovalPolicy();
     const now = new Date();
+    const tokenPairs: Array<[string | null, string]> = [
+      [paths.tokenPath, token],
+      [paths.httpTokenPath, httpToken],
+      [paths.matrixViewTokenPath, matrixViewToken],
+    ];
     try {
-      fs.mkdirSync(paths.stateRoot, { recursive: true, mode: 0o700 });
-      fs.mkdirSync(paths.ipcReqDir, { recursive: true, mode: 0o700 });
-      fs.mkdirSync(paths.ipcResDir, { recursive: true, mode: 0o700 });
-      for (const dirPath of [paths.stateRoot, paths.ipcDir, paths.ipcReqDir, paths.ipcResDir]) {
-        assertSafeOwnedDirectory(dirPath);
-        try {
-          fs.chmodSync(dirPath, 0o700);
-        } catch {
-          // ignore
-        }
-      }
-      if (readValidToken(paths.tokenPath) !== token) {
-        atomicWriteText(paths.tokenPath, `${token}\n`);
-      }
-      if (readValidToken(paths.httpTokenPath) !== httpToken) {
-        atomicWriteText(paths.httpTokenPath, `${httpToken}\n`);
-      }
-      if (readValidToken(paths.matrixViewTokenPath) !== matrixViewToken) {
-        atomicWriteText(paths.matrixViewTokenPath, `${matrixViewToken}\n`);
+      syncDir0700([paths.stateRoot, paths.ipcDir, paths.ipcReqDir, paths.ipcResDir]);
+      for (const [p, val] of tokenPairs) {
+        if (p && readValidToken(p) !== val) atomicWriteText(p, `${val}\n`);
       }
       const hotHostExec = path.join(paths.stateRoot, 'bin', 'opl-host-exec');
       const hotHostExecMjs = path.join(paths.stateRoot, 'bin', 'opl-host-exec.mjs');
-      let hostExecOutdated = !fs.existsSync(hotHostExec);
-      if (!hostExecOutdated) {
-        try {
-          hostExecOutdated = !fs.readFileSync(hotHostExecMjs, 'utf8').includes('--gemini-event');
-        } catch {
-          hostExecOutdated = true;
-        }
+      let outdated = !fs.existsSync(hotHostExec);
+      if (!outdated) {
+        try { outdated = !fs.readFileSync(hotHostExecMjs, 'utf8').includes('--gemini-event'); } catch { outdated = true; }
       }
-      if (hostExecOutdated) {
-        stagePhysicalHostExecBundle(undefined, path.join(paths.stateRoot, 'bin'));
-      }
+      if (outdated) stagePhysicalHostExecBundle(undefined, path.join(paths.stateRoot, 'bin'));
       atomicWriteJson(paths.metaPath, meta);
-      if (paths.persistentStateDir && paths.persistentTokenPath && paths.persistentMetaPath) {
-        fs.mkdirSync(paths.persistentStateDir, { recursive: true, mode: 0o700 });
-        assertSafeOwnedDirectory(paths.persistentStateDir);
-        try {
-          fs.chmodSync(paths.persistentStateDir, 0o700);
-        } catch {
-          // ignore
-        }
-        if (readValidToken(paths.persistentTokenPath) !== token) {
-          atomicWriteText(paths.persistentTokenPath, `${token}\n`);
-        }
-        if (
-          paths.persistentHttpTokenPath &&
-          readValidToken(paths.persistentHttpTokenPath) !== httpToken
-        ) {
-          atomicWriteText(paths.persistentHttpTokenPath, `${httpToken}\n`);
-        }
-        if (
-          paths.persistentMatrixViewTokenPath &&
-          readValidToken(paths.persistentMatrixViewTokenPath) !== matrixViewToken
-        ) {
-          atomicWriteText(paths.persistentMatrixViewTokenPath, `${matrixViewToken}\n`);
+      if (paths.persistentStateDir && paths.persistentMetaPath) {
+        syncDir0700([paths.persistentStateDir]);
+        for (const [p, val] of [
+          [paths.persistentTokenPath, token],
+          [paths.persistentHttpTokenPath, httpToken],
+          [paths.persistentMatrixViewTokenPath, matrixViewToken],
+        ] as Array<[string | null, string]>) {
+          if (p && readValidToken(p) !== val) atomicWriteText(p, `${val}\n`);
         }
         atomicWriteJson(paths.persistentMetaPath, meta);
       }
@@ -1161,26 +978,12 @@ export async function startAgentDaemon({
       // ignore transient filesystem errors during background keepalive
     }
     for (const target of [
-      paths.stateRoot,
-      paths.ipcDir,
-      paths.ipcReqDir,
-      paths.ipcResDir,
-      paths.tokenPath,
-      paths.httpTokenPath,
-      paths.matrixViewTokenPath,
-      paths.metaPath,
-      paths.persistentStateDir,
-      paths.persistentTokenPath,
-      paths.persistentHttpTokenPath,
-      paths.persistentMatrixViewTokenPath,
-      paths.persistentMetaPath,
+      paths.stateRoot, paths.ipcDir, paths.ipcReqDir, paths.ipcResDir,
+      paths.tokenPath, paths.httpTokenPath, paths.matrixViewTokenPath, paths.metaPath,
+      paths.persistentStateDir, paths.persistentTokenPath, paths.persistentHttpTokenPath,
+      paths.persistentMatrixViewTokenPath, paths.persistentMetaPath,
     ]) {
-      if (!target) continue;
-      try {
-        fs.utimesSync(target, now, now);
-      } catch {
-        // ignore
-      }
+      if (target) try { fs.utimesSync(target, now, now); } catch { /* ignore */ }
     }
   }
 

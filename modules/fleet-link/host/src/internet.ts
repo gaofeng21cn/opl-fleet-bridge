@@ -120,6 +120,34 @@ function readEnrollment(raw: unknown, origin: string, identity: RemoteIdentity) 
       ...tokens } };
 }
 
+async function fetchJsonStrict(
+  transport: typeof fetch,
+  url: string,
+  failure: () => LinkError,
+  options: { body?: Fields; token?: string } = {},
+) {
+  try {
+    const response = await transport(url, {
+      method: options.body ? "POST" : "GET",
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+      headers: {
+        accept: "application/json",
+        ...(options.body ? { "content-type": "application/json" } : {}),
+        ...(options.token ? { authorization: "Bearer " + options.token } : {}),
+      },
+      ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+    });
+    if (response.redirected || (response.status >= 300 && response.status < 400) || (response.url && response.url !== url)) {
+      await response.body?.cancel().catch(() => {});
+      throw failure();
+    }
+    return { response, data: fields(await response.json().catch(() => undefined)) };
+  } catch {
+    throw failure();
+  }
+}
+
 export async function requestDeskServiceGrant({
   accessToken,
   cloudOrigin = "https://cloud.medopl.com",
@@ -132,30 +160,17 @@ export async function requestDeskServiceGrant({
   if (!bearer(accessToken)) return undefined;
   const url = new URL("/api/v2/client/service-grant", cloudOrigin).href;
   try {
-    const response = await fetchImplementation(url, {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(8_000),
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-        authorization: "Bearer " + accessToken,
-      },
-      body: JSON.stringify({ service: "opl_desk", scope: "device:sync" }),
-    });
-    if (response.redirected || (response.status >= 300 && response.status < 400) || (response.url && response.url !== url)) {
-      await response.body?.cancel().catch(() => {});
-      return undefined;
-    }
-    const data = fields(await response.json().catch(() => undefined));
+    const { response, data } = await fetchJsonStrict(
+      fetchImplementation,
+      url,
+      () => new LinkError("link_service_unavailable", "Desk service grant failed", 503),
+      { body: { service: "opl_desk", scope: "device:sync" }, token: accessToken },
+    );
     if (!response.ok || data.service !== "opl_desk" || data.enabled !== true || !bearer(data.grant_token)) {
       return undefined;
     }
     const grantedOrigin = string(data.origin).trim();
-    return {
-      grantToken: data.grant_token,
-      ...(grantedOrigin ? { origin: grantedOrigin } : {}),
-    };
+    return { grantToken: data.grant_token, ...(grantedOrigin ? { origin: grantedOrigin } : {}) };
   } catch {
     return undefined;
   }
@@ -183,19 +198,8 @@ export async function enrollLinkHostWithGatewayToken(options: {
   const invalidAuth = () => new LinkError("link_auth_invalid", "OPL Gateway could not verify the sign-in or enrollment", 401);
   const notEntitled = () => new LinkError("link_service_not_entitled", "This OPL account is not authorized for the selected Link Relay", 403);
 
-  async function call(url: string, failure: () => LinkError, body?: Fields, token?: string) {
-    try {
-      const response = await transport(url, { method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(8_000),
-        headers: { accept: "application/json", ...(body ? { "content-type": "application/json" } : {}),
-          ...(token ? { authorization: "Bearer " + token } : {}) },
-        ...(body ? { body: JSON.stringify(body) } : {}) });
-      if (response.redirected || (response.status >= 300 && response.status < 400) || (response.url && response.url !== url)) {
-        await response.body?.cancel().catch(() => {});
-        throw failure();
-      }
-      return { response, data: fields(await response.json().catch(() => undefined)) };
-    } catch { throw failure(); }
-  }
+  const call = (url: string, failure: () => LinkError, body?: Fields, token?: string) =>
+    fetchJsonStrict(transport, url, failure, { body, token });
 
   const accessToken = options.accessToken;
   if (!bearer(accessToken)) throw invalidAuth();
@@ -282,18 +286,8 @@ export async function loginGatewayForHost(options: {
   const requiredAccount = () => new LinkError("link_account_required", "Sign in to an active OPL Gateway account", 401);
   const invalidAuth = () => new LinkError("link_auth_invalid", "OPL Gateway could not verify the sign-in or enrollment", 401);
 
-  async function call(url: string, failure: () => LinkError, body?: Fields) {
-    try {
-      const response = await transport(url, { method: body ? "POST" : "GET", redirect: "error", signal: AbortSignal.timeout(8_000),
-        headers: { accept: "application/json", ...(body ? { "content-type": "application/json" } : {}) },
-        ...(body ? { body: JSON.stringify(body) } : {}) });
-      if (response.redirected || (response.status >= 300 && response.status < 400) || (response.url && response.url !== url)) {
-        await response.body?.cancel().catch(() => {});
-        throw failure();
-      }
-      return { response, data: fields(await response.json().catch(() => undefined)) };
-    } catch { throw failure(); }
-  }
+  const call = (url: string, failure: () => LinkError, body?: Fields) =>
+    fetchJsonStrict(transport, url, failure, { body });
   const tempToken = options.tempToken;
   const email = options.email?.trim();
   if (tempToken !== undefined ? !bearer(tempToken) || !options.totpCode?.trim() : !email || !options.password) throw requiredAccount();

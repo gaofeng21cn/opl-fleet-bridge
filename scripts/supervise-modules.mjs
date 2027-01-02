@@ -80,7 +80,9 @@ function resolvePluginSpec(id) {
   const useWslOplLinux = win && detectWslOplLinux();
   if (id === "pulse-fuel") {
     if (inProcessPulse) return null;
-    return win ? [node, [join(root, "windows", "pulse-worker.mjs"), pulse], "agent"] : [pulse, [], "agent"];
+    return win
+      ? [node, [join(root, "windows", "pulse-worker.mjs"), pulse], "agent"]
+      : [pulse, ["--slot-daemon"], "agent"];
   }
   if (id === "fleet-link") {
     if (useWslOplLinux && process.env.OPL_FLEET_BRIDGE_WINDOWS_LINK_NATIVE !== "1") {

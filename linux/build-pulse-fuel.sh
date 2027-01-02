@@ -1,8 +1,6 @@
 #!/bin/bash
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-core="$root/modules/pulse-fuel/Sources/OPLFleetAgentCore"
 mkdir -p "$root/.build/linux"
-sources=(CodexLogModels TokenEventParser AntigravityTokenEventParser UsageSource UsageMetrics SessionScanner AntigravitySessionScanner MultiSourceSessionScanner)
-for i in "${!sources[@]}"; do sources[$i]="$core/${sources[$i]}.swift"; done
-swiftc -swift-version 6 -O "$root/linux/PulseFuelMain.swift" "${sources[@]}" -o "$root/.build/linux/opl-pulse-fuel"
+cargo build --release --manifest-path "$root/native/fleet-core/Cargo.toml" --bin opl-fuel-core
+install -m 0755 "$root/native/fleet-core/target/release/opl-fuel-core" "$root/.build/linux/opl-pulse-fuel"

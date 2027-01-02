@@ -1,11 +1,9 @@
-import { execFile as execFileCallback, spawn, type ChildProcess } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
-import { homedir } from "node:os";
+import { readFile, stat } from "node:fs/promises";
 import { dirname, join, posix as posixPath, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import {
   CrossDeskInstaller,
   readVerifiedCrossDeskInstallReceipt,
@@ -13,10 +11,19 @@ import {
   type CrossDeskInstallerOptions,
   type CrossDeskInstallState,
 } from "./crossdesk-installer.js";
-import { errorCode, findBinary, privateDirectory } from "./runtime.js";
+import {
+  cleanString,
+  findDesktopBinary,
+  isPidAlive,
+  isWsl,
+  resolvePlatformConfigPath,
+  upsertIniSectionFile,
+  windowsPathToWsl,
+} from "./crossdesk-shared.js";
+import { findBinary, privateDirectory } from "./runtime.js";
 import { LinkError, required } from "./types.js";
 
-const execFile = promisify(execFileCallback);
+export { isWsl, windowsPathToWsl };
 
 export const DEFAULT_CROSSDESK_HOST = "desk.medopl.com";
 export const DEFAULT_CROSSDESK_PORT = 443;
@@ -98,31 +105,6 @@ export interface CrossDeskSidecarOptions {
   }) => void | Promise<void>;
 }
 
-function cleanString(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-export function windowsPathToWsl(rawPath: string): string | undefined {
-  const normalized = rawPath.trim().replace(/\\/g, "/");
-  const match = /^([a-zA-Z]):\/(.*)$/.exec(normalized);
-  if (match) return posixPath.join("/mnt", match[1].toLowerCase(), match[2]);
-  if (normalized.startsWith("/")) return normalized;
-  return undefined;
-}
-
-export function isWsl(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (platform !== "linux") return false;
-  if (cleanString(env.WSL_DISTRO_NAME) || cleanString(env.WSL_INTEROP)) return true;
-  if (env.OPL_DISABLE_WSL_PROBE === "1") return false;
-  try {
-    return existsSync("/proc/sys/fs/binfmt_misc/WSLInterop");
-  } catch {
-    return false;
-  }
-}
-
 export function normalizeCrossDeskDeviceId(raw: unknown): string | undefined {
   const cleaned = cleanString(raw);
   if (!cleaned) return undefined;
@@ -150,35 +132,16 @@ export async function resolveCrossDeskConfigPath(options: {
   env?: NodeJS.ProcessEnv;
   home?: string;
 } = {}): Promise<string> {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const resolvedHome = options.home ?? (cleanString(env.HOME) || homedir());
-
-  if (platform === "win32") {
-    const localAppData = cleanString(env.LOCALAPPDATA) ?? join(resolvedHome, "AppData", "Local");
-    return join(localAppData, "CrossDesk", "config.ini");
-  }
-  if (isWsl(platform, env)) {
-    const overrideLocal = cleanString(env.OPL_WINDOWS_LOCALAPPDATA);
-    const convertedOverride = overrideLocal ? windowsPathToWsl(overrideLocal) : undefined;
-    if (convertedOverride) {
-      return posixPath.join(convertedOverride, "CrossDesk", "config.ini");
-    }
-    try {
-      const { stdout } = await execFile("cmd.exe", ["/c", "echo", "%LOCALAPPDATA%"], { timeout: 3000, windowsHide: true, env });
-      const rawLocal = cleanString(stdout.split(/\r?\n/)[0]);
-      if (rawLocal && !rawLocal.includes("%LOCALAPPDATA%")) {
-        const wslLocal = windowsPathToWsl(rawLocal);
-        if (wslLocal && existsSync(posixPath.dirname(wslLocal))) {
-          return posixPath.join(wslLocal, "CrossDesk", "config.ini");
-        }
-      }
-    } catch {
-      // Fall back to Linux XDG cache path if cmd.exe is unavailable in WSL.
-    }
-  }
-  const cacheHome = cleanString(env.XDG_CACHE_HOME) ?? join(resolvedHome, ".cache");
-  return join(cacheHome, "CrossDesk", "config.ini");
+  return resolvePlatformConfigPath({
+    ...options,
+    winEnvKey: "LOCALAPPDATA",
+    winFallbackParts: ["AppData", "Local"],
+    winSubParts: ["CrossDesk", "config.ini"],
+    wslOverrideEnv: "OPL_WINDOWS_LOCALAPPDATA",
+    xdgEnvKey: "XDG_CACHE_HOME",
+    xdgFallbackRel: ".cache",
+    linuxSubParts: ["CrossDesk", "config.ini"],
+  });
 }
 
 /** Locate official CrossDesk desktop binary across macOS, Windows, WSL, and Linux PATH. */
@@ -186,23 +149,14 @@ export async function findCrossDeskBinary(options: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
 } = {}): Promise<string | undefined> {
-  const env = options.env ?? process.env;
-  const platform = options.platform ?? process.platform;
-  const explicit = cleanString(env.OPL_CROSSDESK_BIN);
-  if (explicit) return findBinary(explicit, env);
-  if (platform === "darwin") {
-    const macBinary = await findBinary("/Applications/CrossDesk.app/Contents/MacOS/CrossDesk", env);
-    if (macBinary) return macBinary;
-  } else if (platform === "win32") {
-    const winBinary = await findBinary("C:\\Program Files\\CrossDesk\\CrossDesk.exe", env);
-    if (winBinary) return winBinary;
-  } else if (isWsl(platform, env)) {
-    const wslWinBin = "/mnt/c/Program Files/CrossDesk/CrossDesk.exe";
-    try {
-      if ((await stat(wslWinBin)).isFile()) return wslWinBin;
-    } catch { /* Fall through to native PATH lookup. */ }
-  }
-  return findBinary("crossdesk", env);
+  return findDesktopBinary({
+    ...options,
+    explicitEnvKey: "OPL_CROSSDESK_BIN",
+    macPath: "/Applications/CrossDesk.app/Contents/MacOS/CrossDesk",
+    winPath: "C:\\Program Files\\CrossDesk\\CrossDesk.exe",
+    wslPath: "/mnt/c/Program Files/CrossDesk/CrossDesk.exe",
+    binName: "crossdesk",
+  });
 }
 
 export async function readCrossDeskIni(filePath: string): Promise<ParsedCrossDeskIni | undefined> {
@@ -246,66 +200,20 @@ export async function writeCrossDeskIni(
   filePath: string,
   { serverHost, serverPort, selfHosted = true }: { serverHost: string; serverPort: number; selfHosted?: boolean },
 ): Promise<void> {
-  const existing = await readFile(filePath, "utf8").catch(() => "");
   const cleanHost = serverHost.replace(/[\r\n\0]/g, "").trim();
-  const hasBom = existing.startsWith("\uFEFF");
-  const rawBody = hasBom ? existing.slice(1) : existing;
-  const lines = rawBody ? rawBody.replace(/\r\n/g, "\n").split("\n") : [];
-  while (lines.length > 0 && lines.at(-1) === "") lines.pop();
-
-  const managed = new Map<string, string>([
-    ["enable_self_hosted", selfHosted ? "true" : "false"],
-    ["signal_server_host", cleanHost],
-    ["signal_server_port", String(serverPort)],
-  ]);
-
-  const settingsStart = lines.findIndex(line => line.trim().toLowerCase() === "[settings]");
-  let nextLines: string[];
-  if (settingsStart === -1) {
-    nextLines = [
-      ...lines,
-      ...(lines.length > 0 ? [""] : []),
-      "[Settings]",
-      ...Array.from(managed.entries()).map(([k, v]) => `${k} = ${v}`),
-    ];
-  } else {
-    let settingsEnd = lines.findIndex((line, idx) => idx > settingsStart && /^\[[^\]]+\]\s*$/.test(line.trim()));
-    if (settingsEnd === -1) settingsEnd = lines.length;
-    const seen = new Set<string>();
-    const before = lines.slice(0, settingsStart + 1);
-    const body = lines.slice(settingsStart + 1, settingsEnd).map(line => {
+  await upsertIniSectionFile(filePath, {
+    sectionHeader: "[Settings]",
+    managedEntries: [
+      ["enable_self_hosted", selfHosted ? "true" : "false"],
+      ["signal_server_host", cleanHost],
+      ["signal_server_port", String(serverPort)],
+    ],
+    extractKey: line => {
       const eqIdx = line.indexOf("=");
-      if (eqIdx === -1) return line;
-      const key = line.slice(0, eqIdx).trim();
-      if (managed.has(key)) {
-        seen.add(key);
-        return `${key} = ${managed.get(key)}`;
-      }
-      return line;
-    });
-    while (body.length > 0 && body.at(-1) === "") body.pop();
-    for (const [k, v] of managed.entries()) {
-      if (!seen.has(k)) body.push(`${k} = ${v}`);
-    }
-    const after = lines.slice(settingsEnd);
-    nextLines = [...before, ...body, ...(after.length > 0 ? ["", ...after] : [])];
-  }
-
-  const output = (hasBom ? "\uFEFF" : "") + nextLines.join("\n") + "\n";
-  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
-  const tempPath = `${filePath}.${randomUUID()}.tmp`;
-  try {
-    const file = await open(tempPath, "wx", 0o600);
-    try {
-      await file.writeFile(output, "utf8");
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(tempPath, filePath);
-  } finally {
-    await rm(tempPath, { force: true });
-  }
+      return eqIdx === -1 ? undefined : line.slice(0, eqIdx).trim();
+    },
+    preserveBom: true,
+  });
 }
 
 export function resolveCrossDeskSidecarDir(dataDir: string): string {
@@ -468,15 +376,6 @@ export async function detectLegacyCrossDesk(options: {
     ...(ini?.signalServerHost ? { serverHost: ini.signalServerHost } : {}),
     ...(ini?.signalServerPort ? { serverPort: ini.signalServerPort } : {}),
   };
-}
-
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return errorCode(error) === "EPERM";
-  }
 }
 
 export interface ParsedSidecarStatusFile {

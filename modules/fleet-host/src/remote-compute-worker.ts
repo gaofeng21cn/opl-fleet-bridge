@@ -261,27 +261,30 @@ def exec_command(options):
     if proc.stderr is not None:
         sel.register(proc.stderr, selectors.EVENT_READ, 'err')
 
-    def _drain_available(wait_sec=0.0):
+    def _read_sel(events):
         nonlocal last_activity
+        for key, _ in events:
+            try:
+                chunk = os.read(key.fileobj.fileno(), 16384)
+            except OSError:
+                chunk = b''
+            if not chunk:
+                try:
+                    sel.unregister(key.fileobj)
+                except Exception:
+                    pass
+            else:
+                last_activity = time.monotonic()
+                buf = sys.stdout.buffer if key.data == 'out' else sys.stderr.buffer
+                buf.write(chunk)
+                buf.flush()
+
+    def _drain_available(wait_sec=0.0):
         while sel.get_map():
             ready = sel.select(timeout=wait_sec)
             if not ready:
                 break
-            for key, _ in ready:
-                try:
-                    chunk = os.read(key.fileobj.fileno(), 16384)
-                except OSError:
-                    chunk = b''
-                if not chunk:
-                    try:
-                        sel.unregister(key.fileobj)
-                    except Exception:
-                        pass
-                else:
-                    last_activity = time.monotonic()
-                    target_buf = sys.stdout.buffer if key.data == 'out' else sys.stderr.buffer
-                    target_buf.write(chunk)
-                    target_buf.flush()
+            _read_sel(ready)
             wait_sec = 0.0
 
     try:
@@ -291,34 +294,15 @@ def exec_command(options):
                 break
             now = time.monotonic()
             if now >= wall_deadline:
-                worker_timed_out = True
-                timeout_reason = 'exec_timeout'
-                _terminate_process_group(proc, grace_sec)
-                _drain_available(0.02)
-                break
-            if idle_timeout is not None and now >= last_activity + idle_timeout:
-                worker_timed_out = True
-                timeout_reason = 'idle_timeout'
+                worker_timed_out, timeout_reason = True, 'exec_timeout'
+            elif idle_timeout is not None and now >= last_activity + idle_timeout:
+                worker_timed_out, timeout_reason = True, 'idle_timeout'
+            if worker_timed_out:
                 _terminate_process_group(proc, grace_sec)
                 _drain_available(0.02)
                 break
             next_due = wall_deadline if idle_timeout is None else min(wall_deadline, last_activity + idle_timeout)
-            events = sel.select(timeout=max(0.005, min(0.1, next_due - now)))
-            for key, _ in events:
-                try:
-                    chunk = os.read(key.fileobj.fileno(), 16384)
-                except OSError:
-                    chunk = b''
-                if not chunk:
-                    try:
-                        sel.unregister(key.fileobj)
-                    except Exception:
-                        pass
-                else:
-                    last_activity = time.monotonic()
-                    target_buf = sys.stdout.buffer if key.data == 'out' else sys.stderr.buffer
-                    target_buf.write(chunk)
-                    target_buf.flush()
+            _read_sel(sel.select(timeout=max(0.005, min(0.1, next_due - now))))
         if not worker_timed_out and proc.poll() is None:
             remaining = max(0.0, wall_deadline - time.monotonic())
             if idle_timeout is None:
@@ -740,6 +724,15 @@ def _emit_live_stderr(chunk_text):
         sys.stderr.write('__OPL_LIVE__:' + ln if ln.endswith('\n') else ('__OPL_LIVE__:' + ln + '\n'))
     sys.stderr.flush()
 
+def _drain_fd_live(fd, pos):
+    with open(fd, 'rb', closefd=False) as reader:
+        reader.seek(pos)
+        chunk = reader.read(16384)
+    if chunk:
+        _emit_live_stderr(chunk.decode('utf-8', errors='replace'))
+        return pos + len(chunk)
+    return pos
+
 def exec_or_promote(options, source):
     exec_argv, cwd, _env, prep_err = _prepare_exec_target(options)
     if prep_err:
@@ -951,32 +944,14 @@ def repo_run(options, source):
                         break
 
                     if stream_live:
-                        with open(out_f.fileno(), 'rb', closefd=False) as ro:
-                            ro.seek(out_pos)
-                            chunk = ro.read(16384)
-                            if chunk:
-                                out_pos += len(chunk)
-                                _emit_live_stderr(chunk.decode('utf-8', errors='replace'))
-                        with open(err_f.fileno(), 'rb', closefd=False) as re_f:
-                            re_f.seek(err_pos)
-                            echunk = re_f.read(16384)
-                            if echunk:
-                                err_pos += len(echunk)
-                                _emit_live_stderr(echunk.decode('utf-8', errors='replace'))
+                        out_pos = _drain_fd_live(out_f.fileno(), out_pos)
+                        err_pos = _drain_fd_live(err_f.fileno(), err_pos)
                     time.sleep(0.08)
                 if not timed_out:
                     code = exit_status(proc.returncode)
                 if stream_live:
-                    with open(out_f.fileno(), 'rb', closefd=False) as ro:
-                        ro.seek(out_pos)
-                        rem = ro.read(16384)
-                        if rem:
-                            _emit_live_stderr(rem.decode('utf-8', errors='replace'))
-                    with open(err_f.fileno(), 'rb', closefd=False) as re_f:
-                        re_f.seek(err_pos)
-                        erem = re_f.read(16384)
-                        if erem:
-                            _emit_live_stderr(erem.decode('utf-8', errors='replace'))
+                    out_pos = _drain_fd_live(out_f.fileno(), out_pos)
+                    err_pos = _drain_fd_live(err_f.fileno(), err_pos)
                 stdout_text, stdout_trunc = read_capped(out_f, max_bytes)
                 stderr_text, stderr_trunc = read_capped(err_f, max_bytes)
     finally:

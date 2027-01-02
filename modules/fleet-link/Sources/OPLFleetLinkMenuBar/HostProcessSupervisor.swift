@@ -221,6 +221,30 @@ public enum HostProcessSupervisor {
         }
     }
 
+    private static func waitUntilStopped(
+        pid oldPID: pid_t?,
+        client: ControlSocketClient,
+        timeout: ControlSocketError
+    ) async throws {
+        for _ in 0..<25 where !hasStopped(pid: oldPID, client: client) {
+            try await Task.sleep(nanoseconds: 200_000_000)
+        }
+        guard hasStopped(pid: oldPID, client: client) else { throw timeout }
+    }
+
+    private static func waitForStatus(
+        client: ControlSocketClient,
+        matching predicate: (HostStatusSnapshot) -> Bool = { _ in true }
+    ) async -> HostStatusSnapshot? {
+        for _ in 0..<25 {
+            if let current = try? await client.status(timeout: 0.6), predicate(current) {
+                return current
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        return nil
+    }
+
     static func restartAfterUpdateIfNeeded(snapshot: HostStatusSnapshot, client: ControlSocketClient) async throws {
         let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
         let appBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
@@ -235,39 +259,31 @@ public enum HostProcessSupervisor {
             message: "无法重新启动后台服务，请点击「查看日志」排查。"
         )
         let oldPID = snapshot.pid.flatMap { pid_t(exactly: $0) }.flatMap { $0 > 0 ? $0 : nil }
+        let matchesNewBuild: (HostStatusSnapshot) -> Bool = {
+            $0.pid != snapshot.pid && $0.appVersion == appVersion && $0.appBuild == appBuild
+        }
         switch restart {
         case .service:
             let plistData = try? Data(contentsOf: launchAgentPlistURL())
             if launchAgentNeedsReinstall(plistData: plistData, expectedNode: node, expectedCli: cli) {
-                guard try await runServiceCommand(
-                    node: node, cli: cli, action: "uninstall", dataDir: client.dataDirectoryURL.path
-                ) == 0 else {
+                guard try await runServiceCommand(node: node, cli: cli, action: "uninstall", dataDir: client.dataDirectoryURL.path) == 0 else {
                     throw serviceRestartFailed
                 }
                 if !hasStopped(pid: oldPID, client: client) {
                     try? await client.shutdownHost()
-                    for _ in 0..<25 where !hasStopped(pid: oldPID, client: client) {
-                        try await Task.sleep(nanoseconds: 200_000_000)
-                    }
-                    guard hasStopped(pid: oldPID, client: client) else { throw timeout }
+                    try await waitUntilStopped(pid: oldPID, client: client, timeout: timeout)
                 }
-                guard try await runServiceCommand(
-                    node: node, cli: cli, action: "install", dataDir: client.dataDirectoryURL.path
-                ) == 0 else {
+                guard try await runServiceCommand(node: node, cli: cli, action: "install", dataDir: client.dataDirectoryURL.path) == 0 else {
                     throw serviceRestartFailed
                 }
             } else {
-                guard try await runServiceCommand(
-                    node: node, cli: cli, action: "restart", dataDir: client.dataDirectoryURL.path
-                ) == 0 else {
+                guard try await runServiceCommand(node: node, cli: cli, action: "restart", dataDir: client.dataDirectoryURL.path) == 0 else {
                     throw serviceRestartFailed
                 }
                 var holderStillMatchesOldPID = false
                 for _ in 0..<10 {
                     if let current = try? await client.status(timeout: 0.6) {
-                        if current.pid != snapshot.pid, current.appVersion == appVersion, current.appBuild == appBuild {
-                            return
-                        }
+                        if matchesNewBuild(current) { return }
                         holderStillMatchesOldPID = current.pid == snapshot.pid
                     } else {
                         holderStillMatchesOldPID = false
@@ -275,42 +291,23 @@ public enum HostProcessSupervisor {
                     try await Task.sleep(nanoseconds: 200_000_000)
                 }
                 if holderStillMatchesOldPID || (oldPID.map { kill($0, 0) == 0 } ?? false) {
-                    guard try await runServiceCommand(
-                        node: node, cli: cli, action: "stop", dataDir: client.dataDirectoryURL.path
-                    ) == 0 else {
+                    guard try await runServiceCommand(node: node, cli: cli, action: "stop", dataDir: client.dataDirectoryURL.path) == 0 else {
                         throw serviceRestartFailed
                     }
                     try? await client.shutdownHost()
-                    for _ in 0..<25 where !hasStopped(pid: oldPID, client: client) {
-                        try await Task.sleep(nanoseconds: 200_000_000)
-                    }
-                    guard hasStopped(pid: oldPID, client: client) else { throw timeout }
-                    guard try await runServiceCommand(
-                        node: node, cli: cli, action: "start", dataDir: client.dataDirectoryURL.path
-                    ) == 0 else {
+                    try await waitUntilStopped(pid: oldPID, client: client, timeout: timeout)
+                    guard try await runServiceCommand(node: node, cli: cli, action: "start", dataDir: client.dataDirectoryURL.path) == 0 else {
                         throw serviceRestartFailed
                     }
                 }
             }
-            for _ in 0..<25 {
-                if let current = try? await client.status(timeout: 0.6),
-                   current.pid != snapshot.pid, current.appVersion == appVersion, current.appBuild == appBuild {
-                    return
-                }
-                try await Task.sleep(nanoseconds: 200_000_000)
-            }
-            throw timeout
+            guard await waitForStatus(client: client, matching: matchesNewBuild) != nil else { throw timeout }
         case .standalone:
             try await client.shutdownHost()
             // The socket can disappear before the old process finishes closing its stores.
-            for _ in 0..<25 where !hasStopped(pid: oldPID, client: client) {
-                try await Task.sleep(nanoseconds: 200_000_000)
-            }
-            guard hasStopped(pid: oldPID, client: client) else { throw timeout }
+            try await waitUntilStopped(pid: oldPID, client: client, timeout: timeout)
             let current = try await ensureDaemonRunning(client: client)
-            guard current.pid != snapshot.pid, current.appVersion == appVersion, current.appBuild == appBuild else {
-                throw timeout
-            }
+            guard matchesNewBuild(current) else { throw timeout }
         }
     }
 
@@ -368,12 +365,7 @@ public enum HostProcessSupervisor {
                     throw serviceStartFailed
                 }
             }
-            for _ in 0..<25 {
-                if let status = try? await client.status(timeout: 0.6) {
-                    return status
-                }
-                try await Task.sleep(nanoseconds: 200_000_000)
-            }
+            if let status = await waitForStatus(client: client) { return status }
             throw ControlSocketError(code: "link_host_start_timeout", message: "后台服务启动超时，请点击「查看日志」排查。")
         }
 
@@ -392,9 +384,7 @@ public enum HostProcessSupervisor {
         let cliURL = URL(fileURLWithPath: cli)
         process.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
         var env = ProcessInfo.processInfo.environment
-        let nodeDir = URL(fileURLWithPath: node).deletingLastPathComponent().path
         env["PATH"] = buildDaemonPATH(nodeBinary: node, basePath: env["PATH"])
-        _ = nodeDir // keep explicit intent clear in buildDaemonPATH call
         if env["OPL_LINK_HOST_CLI"] == nil {
             env["OPL_LINK_HOST_CLI"] = cliURL.path
         }
@@ -428,12 +418,7 @@ public enum HostProcessSupervisor {
             if EmbeddedLifecycle.enabled { embeddedHost = process }
         }
 
-        for _ in 0..<25 {
-            if let status = try? await client.status(timeout: 0.6) {
-                return status
-            }
-            try await Task.sleep(nanoseconds: 200_000_000)
-        }
+        if let status = await waitForStatus(client: client) { return status }
         throw ControlSocketError(code: "link_host_start_timeout", message: "后台服务启动超时，请点击「查看日志」排查。")
     }
 

@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
-import { isAbsolute, normalize } from "node:path";
+import { dirname, isAbsolute, normalize } from "node:path";
 import { realpath, stat } from "node:fs/promises";
+import { privateDirectory, readPrivateJson, writePrivateJson } from "../runtime.js";
 import { LinkError, fields, string } from "../types.js";
 import type { CanonicalThread, HarnessDescriptor, OwnerEvent, ThreadQuery } from "../types.js";
 
@@ -92,5 +93,61 @@ export async function physicalWorkspace(value: string): Promise<string> {
 
 export abstract class AdapterEvents extends EventEmitter {
   protected publish(method: string, params: OwnerEvent["params"]) { this.emit("event", { method, params }); }
+}
+
+export class ArchiveOverrideStore {
+  readonly map = new Map<string, boolean>();
+  version = 0;
+  private loaded?: Promise<void>;
+  private writeChain = Promise.resolve();
+
+  constructor(
+    private readonly filePath: string | undefined,
+    private readonly options: {
+      schema?: string;
+      maxBytes?: number;
+      validateId?: (id: string) => boolean;
+      legacyArrayKey?: string;
+    } = {},
+  ) {}
+
+  async load(): Promise<void> {
+    if (this.loaded) return this.loaded;
+    this.loaded = (async () => {
+      if (!this.filePath) return;
+      const raw = await readPrivateJson(this.filePath, this.options.maxBytes).catch(() => undefined);
+      const obj = fields(raw);
+      const source = this.options.schema ? fields(obj.overrides) : obj;
+      const ok = this.options.validateId ?? (() => true);
+      for (const [id, flag] of Object.entries(source)) {
+        if (ok(id) && typeof flag === "boolean") this.map.set(id, flag);
+      }
+      if (this.options.legacyArrayKey && Array.isArray(obj[this.options.legacyArrayKey])) {
+        for (const id of obj[this.options.legacyArrayKey] as unknown[]) {
+          if (typeof id === "string" && ok(id) && !this.map.has(id)) this.map.set(id, true);
+        }
+      }
+    })();
+    return this.loaded;
+  }
+
+  async set(id: string, archived: boolean): Promise<void> {
+    await this.load();
+    this.map.set(id, archived);
+    this.version += 1;
+    if (!this.filePath) return;
+    const target = this.filePath;
+    this.writeChain = this.writeChain.catch(() => {}).then(async () => {
+      await privateDirectory(dirname(target));
+      const payload = this.options.schema
+        ? {
+          schema: this.options.schema,
+          overrides: Object.fromEntries([...this.map.entries()].sort(([a], [b]) => a.localeCompare(b))),
+        }
+        : Object.fromEntries(this.map);
+      await writePrivateJson(target, payload);
+    });
+    await this.writeChain;
+  }
 }
 

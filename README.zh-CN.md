@@ -83,7 +83,7 @@ dotnet test windows/pulse-fuel/OPLFleetAgent.Windows.sln
 
 ### Linux
 
-脉搏采集器需要 Swift 6 工具链，监督程序及 Node 模块需要 Node.js 24+，网关工作进程需要 Python 3。状态和版本命令读取配置，不启动辅助进程。systemd 用户服务要求构建后的检出目录位于 `~/.local/opt/opl-fleet-bridge`。[Linux 源码](linux/) · [systemd 用户服务](linux/systemd/opl-fleet-bridge.service)
+脉搏采集器基于原生 Rust `opl-fuel-core`（需要 Rust 工具链，不再依赖 Swift 6），监督程序及 Node 模块需要 Node.js 24+，网关工作进程需要 Python 3。状态和版本命令读取配置，不启动辅助进程。systemd 用户服务要求构建后的检出目录位于 `~/.local/opt/opl-fleet-bridge`。[Linux 源码](linux/) · [systemd 用户服务](linux/systemd/opl-fleet-bridge.service)
 
 ```bash
 npm ci --prefix modules/fleet-link/host
