@@ -71,11 +71,79 @@ public struct ApprovalCardEvaluator: Sendable {
     public static let alwaysAllowButtonLabels: [String] = [
         "allow always",
         "always allow",
-        "allow for this session",
         "always approve",
         "始终允许",
         "总是允许",
+        "一律允许",
+        "始終允許",
+        "總是允許",
+        "一律允許",
+    ]
+
+    public static let conversationAllowButtonLabels: [String] = [
+        // English
+        "allow for this chat",
+        "allow in this chat",
+        "always allow for this chat",
+        "always allow in this chat",
+        "allow for this conversation",
+        "allow in this conversation",
+        "allow all in this conversation",
+        "always allow for this conversation",
+        "always allow in this conversation",
+        "allow for this thread",
+        "allow for thread",
+        "allow in this thread",
+        "allow for this session",
+        "allow in this session",
+        "always allow for this session",
+        "always allow in this session",
+        // Simplified Chinese
+        "在本次对话中都允许",
+        "在本次对话中允许",
+        "在本次对话中均允许",
+        "在本次对话中始终允许",
+        "在此对话中允许",
+        "在此对话中都允许",
+        "在此对话中均允许",
+        "在此对话中始终允许",
+        "在这次对话中都允许",
+        "在这次对话中允许",
+        "在这个对话中都允许",
+        "在这个对话中允许",
+        "在本对话中都允许",
+        "在本对话中允许",
+        "本次对话中都允许",
+        "本次对话中允许",
+        "本次对话都允许",
+        "本次对话允许",
+        "本次对话均允许",
+        "此对话中都允许",
+        "此对话中允许",
+        "此对话都允许",
+        "此对话允许",
+        "允许此对话使用",
         "本次会话允许",
+        "本次会话都允许",
+        "在本次会话中允许",
+        "在本次会话中都允许",
+        "在此会话中允许",
+        "在此会话中都允许",
+        // Traditional Chinese
+        "在本次對話中都允許",
+        "在本次對話中允許",
+        "在這個對話中允許",
+        "在這個對話中都允許",
+        "在此對話中允許",
+        "在此對話中都允許",
+        "在這次對話中允許",
+        "在這次對話中都允許",
+        "在本對話中允許",
+        "在本對話中都允許",
+        "本次對話都允許",
+        "本次對話允許",
+        "允許此對話使用",
+        "本次工作階段允許",
     ]
 
     public static let singleAllowButtonLabels: [String] = [
@@ -90,6 +158,10 @@ public struct ApprovalCardEvaluator: Sendable {
         "批准",
         "确认",
         "运行",
+        "允許",
+        "允許一次",
+        "確認",
+        "執行",
     ]
 
     public static let negativeButtonLabels: [String] = [
@@ -104,6 +176,29 @@ public struct ApprovalCardEvaluator: Sendable {
         "不允许",
         "取消",
         "阻止",
+        "拒絕",
+        "不允許",
+    ]
+
+    private static let conversationScopeTokens: [String] = [
+        "this conversation",
+        "this chat",
+        "this thread",
+        "this session",
+        "本次对话",
+        "此对话",
+        "这次对话",
+        "这个对话",
+        "本对话",
+        "本次会话",
+        "此会话",
+        "这次会话",
+        "本次對話",
+        "此對話",
+        "這次對話",
+        "這個對話",
+        "本對話",
+        "本次工作階段",
     ]
 
     /// Hard safety boundary: outbound messages/emails, destructive Workspace deletions, disk formatting, and payments are NEVER auto-clicked.
@@ -187,19 +282,33 @@ public struct ApprovalCardEvaluator: Sendable {
 
     public init() {}
 
+    private enum ButtonPriority: Int, Comparable {
+        case singleAllow = 0
+        case conversationAllow = 1
+        case alwaysAllow = 2
+
+        static func < (lhs: ButtonPriority, rhs: ButtonPriority) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+    }
+
     private struct ButtonHit {
         let refIndex: Int
         let displayTitle: String
         let normalizedTitle: String
-        let isAlwaysAllow: Bool
+        let priority: ButtonPriority
     }
 
     public static func normalizeButtonLabel(_ raw: String?) -> String {
         guard let raw else { return "" }
         return raw
             .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
     }
 
     private static func buttonPrimaryText(_ node: AXCandidateNode) -> String {
@@ -223,6 +332,67 @@ public struct ApprovalCardEvaluator: Sendable {
         return false
     }
 
+    private static func asciiWords(in norm: String) -> Set<String> {
+        let parts = norm.split { ch in
+            guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else {
+                return true
+            }
+            return !(scalar.isASCII && (
+                (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || scalar.value == 0x27
+            ))
+        }
+        return Set(parts.map(String.init))
+    }
+
+    private static func isNegativeLabel(_ norm: String) -> Bool {
+        if negativeButtonLabels.contains(where: { norm == $0 || norm.hasPrefix("\($0) ") }) {
+            return true
+        }
+        for phrase in ["不允许", "不允許", "don't allow", "do not allow", "never allow", "disallow"] {
+            if norm.contains(phrase) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isNonActionableAllowText(_ norm: String) -> Bool {
+        for forbidden in ["?", "？", "。", "吗", "嗎", "已允许", "已允許", "已批准", "询问", "詢問"] {
+            if norm.contains(forbidden) {
+                return true
+            }
+        }
+        let words = asciiWords(in: norm)
+        return words.contains("allowed") || words.contains("approved") || words.contains("ask")
+    }
+
+    private static func isConversationAllowLabel(_ norm: String) -> Bool {
+        if isNonActionableAllowText(norm) {
+            return false
+        }
+        if conversationAllowButtonLabels.contains(where: { norm == $0 || norm.hasPrefix("\($0) ") }) {
+            return true
+        }
+        guard conversationScopeTokens.contains(where: { norm.contains($0) }) else {
+            return false
+        }
+        if norm.contains("允许") || norm.contains("允許") {
+            return true
+        }
+        let words = asciiWords(in: norm)
+        return words.contains("allow") || words.contains("approve")
+    }
+
+    private static func isAlwaysAllowLabel(_ norm: String) -> Bool {
+        if isNonActionableAllowText(norm) {
+            return false
+        }
+        return alwaysAllowButtonLabels.contains(where: { norm == $0 || norm.hasPrefix("\($0) ") })
+    }
+
     private static func classifyButton(_ node: AXCandidateNode) -> (affirmative: ButtonHit?, isNegative: Bool) {
         guard node.role == "AXButton" else { return (nil, false) }
         if !node.actions.isEmpty && !node.actions.contains(kAXPressAction as String) {
@@ -235,22 +405,30 @@ public struct ApprovalCardEvaluator: Sendable {
         }
         let display = buttonPrimaryText(node)
         let norm = normalizeButtonLabel(display)
-        guard !norm.isEmpty, norm.count <= 36 else { return (nil, false) }
+        guard !norm.isEmpty, norm.count <= 56 else { return (nil, false) }
 
-        if negativeButtonLabels.contains(where: { norm == $0 || norm.hasPrefix("\($0) ") }) {
+        if isNegativeLabel(norm) {
             return (nil, true)
         }
 
         if let idx = node.buttonRefIndex {
-            if alwaysAllowButtonLabels.contains(where: { norm == $0 || norm.hasPrefix("\($0) ") }) {
+            // Check conversation-scoped labels before always-allow so phrases like
+            // "always allow in this conversation" classify as conversationAllow.
+            if isConversationAllowLabel(norm) {
                 return (
-                    ButtonHit(refIndex: idx, displayTitle: display, normalizedTitle: norm, isAlwaysAllow: true),
+                    ButtonHit(refIndex: idx, displayTitle: display, normalizedTitle: norm, priority: .conversationAllow),
+                    false
+                )
+            }
+            if isAlwaysAllowLabel(norm) {
+                return (
+                    ButtonHit(refIndex: idx, displayTitle: display, normalizedTitle: norm, priority: .alwaysAllow),
                     false
                 )
             }
             if singleAllowButtonLabels.contains(where: { norm == $0 }) {
                 return (
-                    ButtonHit(refIndex: idx, displayTitle: display, normalizedTitle: norm, isAlwaysAllow: false),
+                    ButtonHit(refIndex: idx, displayTitle: display, normalizedTitle: norm, priority: .singleAllow),
                     false
                 )
             }
@@ -374,7 +552,10 @@ public struct ApprovalCardEvaluator: Sendable {
                 return nil
             }
 
-            let chosen = eligibleButtons.first(where: { $0.isAlwaysAllow }) ?? eligibleButtons[0]
+            var chosen = eligibleButtons[0]
+            for candidate in eligibleButtons.dropFirst() where candidate.priority > chosen.priority {
+                chosen = candidate
+            }
             let sigSeed = String(cardText.prefix(240))
             let signature = "\(chosen.normalizedTitle)::\(sigSeed)"
 
