@@ -984,6 +984,161 @@ export function remoteHostCounts() {
   };
 }
 
+function normalizeWorkerMetrics(raw: Fields, timeoutReason?: TimeoutReason): WorkerResourceMetrics {
+  const num = (k: string) => (typeof raw[k] === 'number' ? { [k]: raw[k] as number } : {});
+  return {
+    ...num('setup_ms'), ...num('exec_ms'), ...num('peak_rss_mb'),
+    ...num('cpu_user_ms'), ...num('cpu_sys_ms'), ...num('load_1m'),
+    ...(typeof raw.worker_timed_out === 'boolean' ? { worker_timed_out: raw.worker_timed_out } : {}),
+    ...(timeoutReason ? { timeout_reason: timeoutReason } : {}),
+  };
+}
+
+function validateExplicitHost(hosts: Map<string, Host>, rawId: string | undefined): Host {
+  const host = rawId && HOST_ID.test(rawId) && !isIP(rawId)
+    ? hosts.get(rawId) ?? (rawId === 'local' ? [...hosts.values()].find((e) => e.isLocal) : undefined)
+    : undefined;
+  if (!host) throw new Error('host 必须是已批准且启用的 host_id。');
+  return host;
+}
+
+async function runFleetCliJson(
+  subArgs: string[],
+  timeoutMs: number,
+  maxBytes: number,
+  label: string,
+): Promise<Fields> {
+  const executable = fleetExecutable();
+  if (!executable) throw new Error(`宿主机未安装 opl-fleet，无法执行${label}。`);
+  const result = await run(executable, [...fleetBaseArgs(), ...subArgs], timeoutMs, maxBytes, undefined, {
+    ...commandEnv(),
+    PYTHONDONTWRITEBYTECODE: '1',
+  });
+  if (result.timedOut) throw new Error(`opl-fleet ${subArgs[0]} 执行超时。`);
+  if (result.code !== 0) {
+    const detail = (result.stderr.toString('utf8') || result.stdout.toString('utf8')).trim();
+    throw new Error(detail ? `${label}失败：${detail}` : `${label}失败（退出码 ${result.code}）。`);
+  }
+  return parseObject(result.stdout.toString('utf8'));
+}
+
+function completeFailedInflight(params: {
+  runId: string;
+  host: Host;
+  summary: string;
+  cwd?: string;
+  startedAt: string;
+  errMsg: string;
+  prov: ReturnType<typeof resolveOriginProvenance>;
+  woken: boolean;
+  hostSecrets: string[];
+  stateRoot?: string;
+  isBackgroundOrRepoJob: boolean;
+}): void {
+  unregisterInflightRemoteJob(params.runId, params.stateRoot);
+  const finishedAt = new Date().toISOString();
+  const isOuterTimeout = /远端操作超时/.test(params.errMsg);
+  const status = isOuterTimeout ? 'timed_out' : 'failed';
+  matrixBus.completePane({ paneId: params.runId, status, exitCode: isOuterTimeout ? null : 1, finishedAt });
+  recordBridgeDispatchAndNotify(
+    {
+      run_id: params.runId,
+      origin_node: params.prov.originNode,
+      origin_carrier: params.prov.originCarrier,
+      origin_context: params.prov.originContext || (params.cwd ? cwdBasename(params.cwd) : null),
+      executed_on: params.host.id,
+      route_channel: params.host.isLocal ? 'local' : null,
+      command_summary: params.summary,
+      status,
+      started_at: params.startedAt,
+      finished_at: finishedAt,
+      duration_ms: Math.max(0, Date.parse(finishedAt) - Date.parse(params.startedAt)) || 0,
+      exit_code: isOuterTimeout ? null : 1,
+      woken: params.woken,
+      fallback: false,
+      ...(isOuterTimeout ? { timeout_reason: 'channel_timeout' as TimeoutReason } : {}),
+      failure_excerpt: extractFailureExcerpt(params.errMsg, '', params.hostSecrets),
+    },
+    { stateRoot: params.stateRoot, isBackgroundOrRepoJob: params.isBackgroundOrRepoJob },
+  );
+}
+
+function validateRepoArgs(args: Fields, blacklist: unknown) {
+  const mode = optionalString(args.mode, 'mode') ?? 'sync';
+  if (mode !== 'sync' && mode !== 'job') throw new Error('mode 必须是 sync 或 job。');
+  const repoName = requiredString(args.repo_name, 'repo_name');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,120}$/.test(repoName) || repoName.includes('..') || repoName.includes('//') || repoName.endsWith('/')) {
+    throw new Error('repo_name 格式无效。');
+  }
+  const gitRef = optionalString(args.git_ref, 'git_ref');
+  if (gitRef !== undefined && (!/^(?!-)[A-Za-z0-9._\/@^~-]{1,120}$/.test(gitRef) || gitRef.includes('..') || /\s/.test(gitRef))) {
+    throw new Error('git_ref 格式无效。');
+  }
+  const remoteUrl = optionalString(args.remote_url, 'remote_url');
+  if (remoteUrl !== undefined && !/^(?:https:\/\/|ssh:\/\/|git@[A-Za-z0-9._-]+:)[^\s\0]+$/.test(remoteUrl)) {
+    throw new Error('remote_url 格式无效。');
+  }
+  if (args.keep_worktree !== undefined && typeof args.keep_worktree !== 'boolean') {
+    throw new Error('keep_worktree 必须是布尔值。');
+  }
+  const workspaceRoot = optionalString(args.cwd, 'cwd');
+  const argv = commandArguments(args, blacklist, true);
+  const timeout = mode === 'sync' ? integer(args.timeout_sec, 120, 1, 600, 'timeout_sec') : 120;
+  const jobTimeoutSec = mode === 'job' && args.timeout_sec !== undefined
+    ? integer(args.timeout_sec, 3600, 1, 86_400, 'timeout_sec') : undefined;
+  const idleTimeout = args.idle_timeout_sec === undefined ? undefined
+    : mode === 'job'
+      ? integer(args.idle_timeout_sec, 600, 5, 86_400, 'idle_timeout_sec')
+      : integer(args.idle_timeout_sec, 60, 1, 600, 'idle_timeout_sec');
+  const limit = integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
+  return { mode, repoName, gitRef, remoteUrl, keepWorktree: args.keep_worktree === true, workspaceRoot, argv, timeout, jobTimeoutSec, idleTimeout, limit };
+}
+
+function rewriteProfileNodeIds(profiles: Fields, oldId: string, newId: string): { changed: boolean; next: Fields } {
+  let changed = false;
+  const next: Fields = {};
+  for (const [key, rawProf] of Object.entries(profiles)) {
+    const prof = object(rawProf);
+    if (Array.isArray(prof.node_ids) && prof.node_ids.includes(oldId)) {
+      changed = true;
+      next[key] = { ...prof, node_ids: prof.node_ids.map((id) => (id === oldId ? newId : id)) };
+    } else {
+      next[key] = rawProf;
+    }
+  }
+  return { changed, next };
+}
+
+async function tryWakeCandidate(
+  host: Host,
+  hosts: Map<string, Host>,
+  effectiveWait: number,
+  opts: { scaleOutBusyHosts?: string[]; force?: unknown; explicit?: boolean },
+): Promise<{ ok: boolean; wakeMs: number; stopError?: string }> {
+  const wakeStartMs = Date.now();
+  const woken = await hostPower(host, {
+    action: 'wake',
+    wait_sec: effectiveWait,
+    ...(opts.scaleOutBusyHosts?.length ? { scale_out_busy_hosts: opts.scaleOutBusyHosts } : {}),
+    ...(opts.force !== undefined ? { force: opts.force } : {}),
+  }, hosts);
+  const wokenOnline = ('online' in woken && woken.online === true)
+    || (effectiveWait === 0 && (await probeSsh(host, 4000)).online);
+  if (wokenOnline) return { ok: true, wakeMs: Math.max(0, Date.now() - wakeStartMs) };
+  if (woken.skipped_reason) {
+    return { ok: false, wakeMs: 0, stopError: string(woken.message) || `已阻止自动唤醒备用机 ${host.id}（${String(woken.skipped_reason)}）。` };
+  }
+  if (woken.still_booting_possible === true || opts.explicit) {
+    return {
+      ok: false,
+      wakeMs: 0,
+      stopError: string(woken.hint) || `主机 ${host.id} 已发送 WoL 魔术包，可能仍在冷启动窗口内，请用 remote_host_power(action="status") 复查后再决定是否切换备用机。`,
+    };
+  }
+  if ((await probeSsh(host, 3000)).online) return { ok: true, wakeMs: Math.max(0, Date.now() - wakeStartMs) };
+  return { ok: false, wakeMs: 0 };
+}
+
 export async function executeRemoteComputeTool(name: string, rawArgs: unknown = {}): Promise<unknown> {
   const args = object(rawArgs);
   const { hosts, blacklist } = loadRegistry();
@@ -1354,15 +1509,7 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
         const stdoutTrunc = promoRes.stdout_truncated === true;
         const stderrTrunc = promoRes.stderr_truncated === true;
         const rawMetrics = object(promoRes.metrics);
-        const promoMetrics: WorkerResourceMetrics = {
-          ...(typeof rawMetrics.exec_ms === 'number' ? { exec_ms: rawMetrics.exec_ms } : {}),
-          ...(typeof rawMetrics.peak_rss_mb === 'number' ? { peak_rss_mb: rawMetrics.peak_rss_mb } : {}),
-          ...(typeof rawMetrics.cpu_user_ms === 'number' ? { cpu_user_ms: rawMetrics.cpu_user_ms } : {}),
-          ...(typeof rawMetrics.cpu_sys_ms === 'number' ? { cpu_sys_ms: rawMetrics.cpu_sys_ms } : {}),
-          ...(typeof rawMetrics.load_1m === 'number' ? { load_1m: rawMetrics.load_1m } : {}),
-          ...(typeof rawMetrics.worker_timed_out === 'boolean' ? { worker_timed_out: rawMetrics.worker_timed_out } : {}),
-          ...(timeoutReason ? { timeout_reason: timeoutReason } : {}),
-        };
+        const promoMetrics = normalizeWorkerMetrics(rawMetrics, timeoutReason);
         if (!isQuickProbe) {
           if (!streamLive) {
             if (stdoutStr) matrixBus.appendChunk(execRunId, 'stdout', stdoutStr, hostSecrets);
@@ -1537,39 +1684,18 @@ export async function executeRemoteComputeTool(name: string, rawArgs: unknown = 
       throw err;
     } finally {
       if (!isQuickProbe && !recordedTerminal) {
-        unregisterInflightRemoteJob(execRunId);
-        const failAt = new Date().toISOString();
-        const errMsg = caughtExecErr instanceof Error ? caughtExecErr.message : String(caughtExecErr ?? '');
-        const isOuterTimeout = /远端操作超时/.test(errMsg);
-        const failStatus = isOuterTimeout ? 'timed_out' : 'failed';
-        const failReason: TimeoutReason | undefined = isOuterTimeout ? 'channel_timeout' : undefined;
-        matrixBus.completePane({
-          paneId: execRunId,
-          status: failStatus,
-          exitCode: isOuterTimeout ? null : 1,
-          finishedAt: failAt,
+        completeFailedInflight({
+          runId: execRunId,
+          host,
+          summary,
+          cwd,
+          startedAt,
+          errMsg: caughtExecErr instanceof Error ? caughtExecErr.message : String(caughtExecErr ?? ''),
+          prov,
+          woken: selection?.woken === true,
+          hostSecrets,
+          isBackgroundOrRepoJob: false,
         });
-        recordBridgeDispatchAndNotify(
-          {
-            run_id: execRunId,
-            origin_node: prov.originNode,
-            origin_carrier: prov.originCarrier,
-            origin_context: prov.originContext || (cwd ? cwdBasename(cwd) : null),
-            executed_on: host.id,
-            route_channel: host.isLocal ? 'local' : null,
-            command_summary: summary,
-            status: failStatus,
-            started_at: startedAt,
-            finished_at: failAt,
-            duration_ms: Math.max(0, Date.parse(failAt) - Date.parse(startedAt)) || 0,
-            exit_code: isOuterTimeout ? null : 1,
-            woken: selection?.woken === true,
-            fallback: false,
-            ...(failReason ? { timeout_reason: failReason } : {}),
-            failure_excerpt: extractFailureExcerpt(errMsg, '', hostSecrets),
-          },
-          { isBackgroundOrRepoJob: false },
-        );
       }
       releaseLocalHostReservation(localExecReservation);
       if (leaseSetup.lease && !leaseRetainedByJob && leaseReleased === undefined) {
@@ -2639,16 +2765,7 @@ export async function finalizeJobTerminalResponse(
             hostSecrets,
           );
     const lease = parseLeaseHandle(terminalEvent.lease);
-    const rawMetrics = object(terminalEvent.metrics);
-    const jobMetrics: WorkerResourceMetrics = {
-      ...(typeof rawMetrics.exec_ms === 'number' ? { exec_ms: rawMetrics.exec_ms } : {}),
-      ...(typeof rawMetrics.peak_rss_mb === 'number' ? { peak_rss_mb: rawMetrics.peak_rss_mb } : {}),
-      ...(typeof rawMetrics.cpu_user_ms === 'number' ? { cpu_user_ms: rawMetrics.cpu_user_ms } : {}),
-      ...(typeof rawMetrics.cpu_sys_ms === 'number' ? { cpu_sys_ms: rawMetrics.cpu_sys_ms } : {}),
-      ...(typeof rawMetrics.load_1m === 'number' ? { load_1m: rawMetrics.load_1m } : {}),
-      ...(typeof rawMetrics.worker_timed_out === 'boolean' ? { worker_timed_out: rawMetrics.worker_timed_out } : {}),
-      ...(timeoutReason ? { timeout_reason: timeoutReason } : {}),
-    };
+    const jobMetrics = normalizeWorkerMetrics(object(terminalEvent.metrics), timeoutReason);
     untrackMatrixBackgroundJob(id);
     matrixBus.completePane({
       paneId,
@@ -2860,21 +2977,11 @@ async function* resolveCandidateHostsForWorkload(
     const effectiveWait = requestedWakeWait ?? host.wakeTimeoutSec;
     let stopCascadeError: string | null = null;
     try {
-      const wakeStartMs = Date.now();
-      const woken = await hostPower(
-        host,
-        {
-          action: 'wake',
-          wait_sec: effectiveWait,
-          ...(onlineHostIds.size > 0 ? { scale_out_busy_hosts: [...onlineHostIds] } : {}),
-          ...(args.force !== undefined ? { force: args.force } : {}),
-        },
-        hosts,
-      );
-      const wokenOnline =
-        ('online' in woken && woken.online === true) ||
-        (effectiveWait === 0 && (await probeSsh(host, 4000)).online);
-      if (wokenOnline) {
+      const wake = await tryWakeCandidate(host, hosts, requestedWakeWait ?? host.wakeTimeoutSec, {
+        scaleOutBusyHosts: onlineHostIds.size > 0 ? [...onlineHostIds] : undefined,
+        force: args.force,
+      });
+      if (wake.ok) {
         yieldedWoken = true;
         yield {
           host,
@@ -2883,38 +2990,13 @@ async function* resolveCandidateHostsForWorkload(
             score: candidate.score,
             selection_status: string(candidate.selection_status) ?? 'wakeable',
             woken: true,
-            wake_ms: Math.max(0, Date.now() - wakeStartMs),
-            ...(ranked.auto_prefer_applied
-              ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer }
-              : {}),
+            wake_ms: wake.wakeMs,
+            ...(ranked.auto_prefer_applied ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer } : {}),
           },
         };
         continue;
       }
-      if (woken.skipped_reason) {
-        stopCascadeError =
-          string(woken.message) || `已阻止自动唤醒备用机 ${host.id}（${String(woken.skipped_reason)}）。`;
-      } else if (woken.still_booting_possible === true) {
-        stopCascadeError =
-          string(woken.hint) ||
-          `主机 ${host.id} 已发送 WoL 魔术包，可能仍在冷启动窗口内，请用 remote_host_power(action="status") 复查后再决定是否切换备用机。`;
-      } else if ((await probeSsh(host, 3000)).online) {
-        yieldedWoken = true;
-        yield {
-          host,
-          selection: {
-            selected_by: ranked.source,
-            score: candidate.score,
-            selection_status: string(candidate.selection_status) ?? 'wakeable',
-            woken: true,
-            wake_ms: Math.max(0, Date.now() - wakeStartMs),
-            ...(ranked.auto_prefer_applied
-              ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer }
-              : {}),
-          },
-        };
-        continue;
-      }
+      stopCascadeError = wake.stopError ?? null;
     } catch {
       // Try next wakeable candidate.
     }
@@ -3129,14 +3211,7 @@ async function dispatchRemoteJobStartWithQueue(
 
   const requestedHostId = string(args.host);
   if (requestedHostId !== 'auto') {
-    const explicitHost =
-      requestedHostId && HOST_ID.test(requestedHostId) && !isIP(requestedHostId)
-        ? hosts.get(requestedHostId) ??
-          (requestedHostId === 'local'
-            ? [...hosts.values()].find((entry) => entry.isLocal)
-            : undefined)
-        : undefined;
-    if (!explicitHost) throw new Error('host 必须是已批准且启用的 host_id。');
+    const explicitHost = validateExplicitHost(hosts, requestedHostId);
     if (shouldGateHostCapacity(explicitHost, slotReq, args, true)) {
       assertStaticHostSlotCapacity(explicitHost, slotReq);
     }
@@ -3215,62 +3290,15 @@ async function dispatchRemoteRepoRunWithQueue(
   stateRoot?: string,
   skipEnqueue = false,
 ): Promise<Fields> {
-  const mode = optionalString(args.mode, 'mode') ?? 'sync';
-  if (mode !== 'sync' && mode !== 'job') {
-    throw new Error('mode 必须是 sync 或 job。');
-  }
+  const parsed = validateRepoArgs(args, blacklist);
+  const { mode, repoName } = parsed;
   const slotReq = parseSlotAndQueueArgs(args, mode === 'job');
-  const repoName = requiredString(args.repo_name, 'repo_name');
-  if (
-    !/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,120}$/.test(repoName) ||
-    repoName.includes('..') ||
-    repoName.includes('//') ||
-    repoName.endsWith('/')
-  ) {
-    throw new Error('repo_name 格式无效。');
-  }
-  const gitRef = optionalString(args.git_ref, 'git_ref');
-  if (
-    gitRef !== undefined &&
-    (!/^(?!-)[A-Za-z0-9._\/@^~-]{1,120}$/.test(gitRef) || gitRef.includes('..') || /\s/.test(gitRef))
-  ) {
-    throw new Error('git_ref 格式无效。');
-  }
-  const remoteUrl = optionalString(args.remote_url, 'remote_url');
-  if (
-    remoteUrl !== undefined &&
-    !/^(?:https:\/\/|ssh:\/\/|git@[A-Za-z0-9._-]+:)[^\s\0]+$/.test(remoteUrl)
-  ) {
-    throw new Error('remote_url 格式无效。');
-  }
-  if (args.keep_worktree !== undefined && typeof args.keep_worktree !== 'boolean') {
-    throw new Error('keep_worktree 必须是布尔值。');
-  }
-  optionalString(args.cwd, 'cwd');
-  commandArguments(args, blacklist, true);
-  if (mode === 'sync') {
-    integer(args.timeout_sec, 120, 1, 600, 'timeout_sec');
-  } else if (args.timeout_sec !== undefined) {
-    integer(args.timeout_sec, 3600, 1, 86_400, 'timeout_sec');
-  }
-  if (args.idle_timeout_sec !== undefined) {
-    if (mode === 'job') integer(args.idle_timeout_sec, 600, 5, 86_400, 'idle_timeout_sec');
-    else integer(args.idle_timeout_sec, 60, 1, 600, 'idle_timeout_sec');
-  }
-  integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
   const requires = args.requires === undefined ? [] : stringList(args.requires, 'requires');
   const explicitPrefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
 
   const requestedHostId = string(args.host);
   if (requestedHostId !== 'auto') {
-    const explicitHost =
-      requestedHostId && HOST_ID.test(requestedHostId) && !isIP(requestedHostId)
-        ? hosts.get(requestedHostId) ??
-          (requestedHostId === 'local'
-            ? [...hosts.values()].find((entry) => entry.isLocal)
-            : undefined)
-        : undefined;
-    if (!explicitHost) throw new Error('host 必须是已批准且启用的 host_id。');
+    const explicitHost = validateExplicitHost(hosts, requestedHostId);
     if (shouldGateHostCapacity(explicitHost, slotReq, args, mode === 'job')) {
       assertStaticHostSlotCapacity(explicitHost, slotReq);
     }
@@ -3396,20 +3424,11 @@ async function resolveTargetHost(
         const effectiveWait = requestedWakeWait ?? host.wakeTimeoutSec;
         let stopCascadeError: string | null = null;
         try {
-          const wakeStartMs = Date.now();
-          const woken = await hostPower(
-            host,
-            {
-              action: 'wake',
-              wait_sec: effectiveWait,
-              ...(onlineHostIds.size > 0 ? { scale_out_busy_hosts: [...onlineHostIds] } : {}),
-              ...(args.force !== undefined ? { force: args.force } : {}),
-            },
-            hosts,
-          );
-          const wokenOnline = ('online' in woken && woken.online === true)
-            || (effectiveWait === 0 && (await probeSsh(host, 4000)).online);
-          if (wokenOnline) {
+          const wake = await tryWakeCandidate(host, hosts, requestedWakeWait ?? host.wakeTimeoutSec, {
+            scaleOutBusyHosts: onlineHostIds.size > 0 ? [...onlineHostIds] : undefined,
+            force: args.force,
+          });
+          if (wake.ok) {
             return {
               host,
               selection: {
@@ -3417,29 +3436,12 @@ async function resolveTargetHost(
                 score: candidate.score,
                 selection_status: string(candidate.selection_status) ?? 'wakeable',
                 woken: true,
-                wake_ms: Math.max(0, Date.now() - wakeStartMs),
+                wake_ms: wake.wakeMs,
                 ...(ranked.auto_prefer_applied ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer } : {}),
               },
             };
           }
-          if (woken.skipped_reason) {
-            stopCascadeError = string(woken.message) || `已阻止自动唤醒备用机 ${host.id}（${String(woken.skipped_reason)}）。`;
-          } else if (woken.still_booting_possible === true) {
-            stopCascadeError = string(woken.hint)
-              || `主机 ${host.id} 已发送 WoL 魔术包，可能仍在冷启动窗口内，请用 remote_host_power(action="status") 复查后再决定是否切换备用机。`;
-          } else if ((await probeSsh(host, 3000)).online) {
-            return {
-              host,
-              selection: {
-                selected_by: ranked.source,
-                score: candidate.score,
-                selection_status: string(candidate.selection_status) ?? 'wakeable',
-                woken: true,
-                wake_ms: Math.max(0, Date.now() - wakeStartMs),
-                ...(ranked.auto_prefer_applied ? { auto_prefer_applied: true, effective_prefer: ranked.effective_prefer } : {}),
-              },
-            };
-          }
+          stopCascadeError = wake.stopError ?? null;
         } catch {
           // Try next wakeable candidate.
         }
@@ -3457,45 +3459,20 @@ async function resolveTargetHost(
     }
     throw new Error('所有候选远端主机当前离线（如需自动唤醒可传 allow_wake: true）。');
   }
-  const host =
-    id && HOST_ID.test(id) && !isIP(id)
-      ? hosts.get(id) ?? (id === 'local' ? [...hosts.values()].find((entry) => entry.isLocal) : undefined)
-      : undefined;
-  if (!host) throw new Error('host 必须是已批准且启用的 host_id。');
+  const host = validateExplicitHost(hosts, id);
   if (allowAuto && allowWake) {
-    const probe = await probeSsh(host, 4000);
-    if (probe.online) return { host };
+    if ((await probeSsh(host, 4000)).online) return { host };
     if (!['wol', 'gcp_instance'].includes(host.powerKind)) {
       throw new Error(`目标主机 ${host.id} 当前离线且未配置自动唤醒。`);
     }
-    const effectiveWait = requestedWakeWait ?? host.wakeTimeoutSec;
-    const wakeStartMs = Date.now();
-    const woken = await hostPower(
-      host,
-      { action: 'wake', wait_sec: effectiveWait, ...(args.force !== undefined ? { force: args.force } : {}) },
-      hosts,
-    );
-    const wokenOnline = ('online' in woken && woken.online === true)
-      || (effectiveWait === 0 && (await probeSsh(host, 4000)).online);
-    if (wokenOnline) {
-      return {
-        host,
-        selection: {
-          selected_by: 'explicit_host',
-          score: 0,
-          selection_status: 'wakeable',
-          woken: true,
-          wake_ms: Math.max(0, Date.now() - wakeStartMs),
-        },
-      };
+    const wake = await tryWakeCandidate(host, hosts, requestedWakeWait ?? host.wakeTimeoutSec, {
+      force: args.force,
+      explicit: true,
+    });
+    if (wake.ok) {
+      return { host, selection: { selected_by: 'explicit_host', score: 0, selection_status: 'wakeable', woken: true, wake_ms: wake.wakeMs } };
     }
-    if (woken.skipped_reason) {
-      throw new Error(string(woken.message) || `已阻止唤醒 ${host.id}（${String(woken.skipped_reason)}）。`);
-    }
-    throw new Error(
-      string(woken.hint)
-      || `主机 ${host.id} 已发送唤醒指令但暂未就绪；请先用 remote_host_power(action="status") 复查，切勿顺手唤醒备用机。`,
-    );
+    throw new Error(wake.stopError || `主机 ${host.id} 已发送唤醒指令但暂未就绪；请先用 remote_host_power(action="status") 复查，切勿顺手唤醒备用机。`);
   }
   return { host };
 }
@@ -3508,41 +3485,8 @@ async function executeRepoRun(
   providedSlotReq?: SlotSchedulingRequest,
   stateRoot?: string,
 ): Promise<Fields> {
-  const repoName = requiredString(args.repo_name, 'repo_name');
-  if (!/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,120}$/.test(repoName) || repoName.includes('..') || repoName.includes('//') || repoName.endsWith('/')) {
-    throw new Error('repo_name 格式无效。');
-  }
-  const gitRef = optionalString(args.git_ref, 'git_ref');
-  if (gitRef !== undefined && (!/^(?!-)[A-Za-z0-9._\/@^~-]{1,120}$/.test(gitRef) || gitRef.includes('..') || /\s/.test(gitRef))) {
-    throw new Error('git_ref 格式无效。');
-  }
-  const remoteUrl = optionalString(args.remote_url, 'remote_url');
-  if (remoteUrl !== undefined && !/^(?:https:\/\/|ssh:\/\/|git@[A-Za-z0-9._-]+:)[^\s\0]+$/.test(remoteUrl)) {
-    throw new Error('remote_url 格式无效。');
-  }
-  const mode = optionalString(args.mode, 'mode') ?? 'sync';
-  if (mode !== 'sync' && mode !== 'job') {
-    throw new Error('mode 必须是 sync 或 job。');
-  }
+  const { mode, repoName, gitRef, remoteUrl, keepWorktree, workspaceRoot, argv, timeout, jobTimeoutSec, idleTimeout, limit } = validateRepoArgs(args, blacklist);
   const slotReq = providedSlotReq ?? parseSlotAndQueueArgs(args, mode === 'job');
-  if (args.keep_worktree !== undefined && typeof args.keep_worktree !== 'boolean') {
-    throw new Error('keep_worktree 必须是布尔值。');
-  }
-  const keepWorktree = args.keep_worktree === true;
-  const workspaceRoot = optionalString(args.cwd, 'cwd');
-  const argv = commandArguments(args, blacklist, true);
-  const timeout = mode === 'sync' ? integer(args.timeout_sec, 120, 1, 600, 'timeout_sec') : 120;
-  const jobTimeoutSec =
-    mode === 'job' && args.timeout_sec !== undefined
-      ? integer(args.timeout_sec, 3600, 1, 86_400, 'timeout_sec')
-      : undefined;
-  const idleTimeout =
-    args.idle_timeout_sec === undefined
-      ? undefined
-      : mode === 'job'
-        ? integer(args.idle_timeout_sec, 600, 5, 86_400, 'idle_timeout_sec')
-        : integer(args.idle_timeout_sec, 60, 1, 600, 'idle_timeout_sec');
-  const limit = integer(args.max_output_bytes, 32768, 1, MAX_OUTPUT, 'max_output_bytes');
   const summary = redactRouteText(host, `${repoName}: ${summarizeCommand(args)}`);
   const startedAt = new Date().toISOString();
   const jobId = Date.now() + '-' + randomBytes(8).toString('hex');
@@ -3787,16 +3731,7 @@ async function executeRepoRun(
         matrixBus.appendChunk(syncRepoRunId, 'stderr', response.stderr, hostSecrets);
       }
     }
-    const repoMetrics: WorkerResourceMetrics = {
-      ...(typeof response.setup_ms === 'number' ? { setup_ms: response.setup_ms } : {}),
-      ...(typeof response.exec_ms === 'number' ? { exec_ms: response.exec_ms } : {}),
-      ...(typeof response.peak_rss_mb === 'number' ? { peak_rss_mb: response.peak_rss_mb } : {}),
-      ...(typeof response.cpu_user_ms === 'number' ? { cpu_user_ms: response.cpu_user_ms } : {}),
-      ...(typeof response.cpu_sys_ms === 'number' ? { cpu_sys_ms: response.cpu_sys_ms } : {}),
-      ...(typeof response.load_1m === 'number' ? { load_1m: response.load_1m } : {}),
-      ...(typeof response.worker_timed_out === 'boolean' ? { worker_timed_out: response.worker_timed_out } : {}),
-      ...(timeoutReason ? { timeout_reason: timeoutReason } : {}),
-    };
+    const repoMetrics = normalizeWorkerMetrics(response, timeoutReason);
     const failureExcerpt =
       finalStatus === 'completed'
         ? null
@@ -3860,39 +3795,19 @@ async function executeRepoRun(
   } catch (err) {
     releaseLocalHostReservation(localRepoReservation);
     if (mode === 'sync' && !repoSyncRecorded) {
-      unregisterInflightRemoteJob(syncRepoRunId, stateRoot);
-      const failAt = new Date().toISOString();
-      const errMsg = err instanceof Error ? err.message : String(err);
-      const isOuterTimeout = /远端操作超时/.test(errMsg);
-      const failStatus = isOuterTimeout ? 'timed_out' : 'failed';
-      const failReason: TimeoutReason | undefined = isOuterTimeout ? 'channel_timeout' : undefined;
-      matrixBus.completePane({
-        paneId: syncRepoRunId,
-        status: failStatus,
-        exitCode: isOuterTimeout ? null : 1,
-        finishedAt: failAt,
+      completeFailedInflight({
+        runId: syncRepoRunId,
+        host,
+        summary,
+        cwd: repoName,
+        startedAt,
+        errMsg: err instanceof Error ? err.message : String(err),
+        prov: provEarly,
+        woken: selection?.woken === true,
+        hostSecrets,
+        stateRoot,
+        isBackgroundOrRepoJob: true,
       });
-      recordBridgeDispatchAndNotify(
-        {
-          run_id: syncRepoRunId,
-          origin_node: provEarly.originNode,
-          origin_carrier: provEarly.originCarrier,
-          origin_context: provEarly.originContext || path.basename(repoName),
-          executed_on: host.id,
-          route_channel: host.isLocal ? 'local' : null,
-          command_summary: summary,
-          status: failStatus,
-          started_at: startedAt,
-          finished_at: failAt,
-          duration_ms: Math.max(0, Date.parse(failAt) - Date.parse(startedAt)) || 0,
-          exit_code: isOuterTimeout ? null : 1,
-          woken: selection?.woken === true,
-          fallback: false,
-          ...(failReason ? { timeout_reason: failReason } : {}),
-          failure_excerpt: extractFailureExcerpt(errMsg, '', hostSecrets),
-        },
-        { stateRoot, isBackgroundOrRepoJob: true },
-      );
     }
     if (leaseSetup.lease) {
       await releaseFleetLease(leaseSetup.lease);
@@ -4021,71 +3936,41 @@ async function selectRemoteHost(hosts: Map<string, Host>, args: Fields) {
 }
 
 async function executeFleetDiscoverTool(args: Fields): Promise<Fields> {
-  const executable = fleetExecutable();
-  if (!executable) {
-    throw new Error('宿主机未安装 opl-fleet，无法执行节点自动发现。');
-  }
-  const cliArgs: string[] = [...fleetBaseArgs(), 'discover', '--json'];
+  const cliArgs: string[] = ['discover', '--json'];
   if (args.include_mdns === false) cliArgs.push('--no-mdns');
   if (args.sync_routes === true) cliArgs.push('--sync-routes');
   const approve = optionalString(args.approve, 'approve');
   if (approve) {
     if (!HOST_ID.test(approve) || isIP(approve)) throw new Error('approve 候选节点 ID 格式无效。');
     cliArgs.push('--approve', approve);
-    const displayName = optionalString(args.display_name, 'display_name');
-    if (displayName) cliArgs.push('--display-name', displayName);
-    const site = optionalString(args.site, 'site');
-    if (site) cliArgs.push('--site', site);
-    const networkTier = optionalString(args.network_tier, 'network_tier');
-    if (networkTier) cliArgs.push('--network-tier', networkTier);
-    const availability = optionalString(args.availability, 'availability');
-    if (availability) cliArgs.push('--availability', availability);
+    const nodeFlags = [
+      ['display_name', '--display-name'],
+      ['site', '--site'],
+      ['network_tier', '--network-tier'],
+      ['availability', '--availability'],
+      ['ssh_alias', '--ssh-alias'],
+    ] as const;
+    for (const [k, flag] of nodeFlags) {
+      const val = optionalString(args[k], k);
+      if (val) cliArgs.push(flag, val);
+    }
     const prefer = args.prefer === undefined ? [] : stringList(args.prefer, 'prefer');
     if (prefer.length) cliArgs.push('--prefer', prefer.join(','));
     const labels = args.labels === undefined ? [] : stringList(args.labels, 'labels');
     if (labels.length) cliArgs.push('--labels', labels.join(','));
-    if (args.priority !== undefined) {
-      cliArgs.push('--priority', String(integer(args.priority, 500, 1, 1000, 'priority')));
-    }
-    const sshAliasVal = optionalString(args.ssh_alias, 'ssh_alias');
-    if (sshAliasVal) cliArgs.push('--ssh-alias', sshAliasVal);
+    if (args.priority !== undefined) cliArgs.push('--priority', String(integer(args.priority, 500, 1, 1000, 'priority')));
   }
-  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
-  const result = await run(executable, cliArgs, 20_000, 1024 * 1024, undefined, env);
-  if (result.timedOut) throw new Error('opl-fleet discover 执行超时。');
-  if (result.code !== 0) {
-    const detail = (result.stderr.toString('utf8') || result.stdout.toString('utf8')).trim();
-    throw new Error(detail ? `节点发现失败：${detail}` : `节点发现失败（退出码 ${result.code}）。`);
-  }
-  if (approve || args.sync_routes === true) {
-    void probeFleetNodesForBridge().catch(() => {});
-  }
-  return parseObject(result.stdout.toString('utf8'));
+  const result = await runFleetCliJson(cliArgs, 20_000, 1024 * 1024, '节点发现');
+  if (approve || args.sync_routes === true) void probeFleetNodesForBridge().catch(() => {});
+  return result;
 }
 
 async function executeFleetAnalyticsTool(args: Fields): Promise<Fields> {
-  const executable = fleetExecutable();
-  if (!executable) {
-    throw new Error('宿主机未安装 opl-fleet，无法执行算力统计分析。');
-  }
-  const cliArgs: string[] = [...fleetBaseArgs(), 'analytics', '--json'];
-  if (args.days !== undefined) {
-    cliArgs.push('--days', String(integer(args.days, 30, 1, 3650, 'days')));
-  }
-  if (args.limit !== undefined) {
-    cliArgs.push('--limit', String(integer(args.limit, 10000, 1, 100000, 'limit')));
-  }
-  if (args.include_archive === false) {
-    cliArgs.push('--no-include-archive');
-  }
-  const env = { ...commandEnv(), PYTHONDONTWRITEBYTECODE: '1' };
-  const result = await run(executable, cliArgs, 20_000, 2 * 1024 * 1024, undefined, env);
-  if (result.timedOut) throw new Error('opl-fleet analytics 执行超时。');
-  if (result.code !== 0) {
-    const detail = (result.stderr.toString('utf8') || result.stdout.toString('utf8')).trim();
-    throw new Error(detail ? `算力统计分析失败：${detail}` : `算力统计分析失败（退出码 ${result.code}）。`);
-  }
-  return parseObject(result.stdout.toString('utf8'));
+  const cliArgs: string[] = ['analytics', '--json'];
+  if (args.days !== undefined) cliArgs.push('--days', String(integer(args.days, 30, 1, 3650, 'days')));
+  if (args.limit !== undefined) cliArgs.push('--limit', String(integer(args.limit, 10000, 1, 100000, 'limit')));
+  if (args.include_archive === false) cliArgs.push('--no-include-archive');
+  return runFleetCliJson(cliArgs, 20_000, 2 * 1024 * 1024, '算力统计分析');
 }
 
 function argsOffsetWasProvided(rawResponse: Fields): boolean {
@@ -5423,26 +5308,9 @@ export async function updateFleetNodeIdentity(
       const devDoc = readObject(devEnvPath);
       const macos = object(devDoc.macos);
       const hb = object(macos.homebrew_profiles);
-      const profiles = object(hb.profiles);
-      let changed = false;
-      const nextProfiles: Fields = {};
-      for (const [profKey, rawProf] of Object.entries(profiles)) {
-        const prof = object(rawProf);
-        if (Array.isArray(prof.node_ids) && prof.node_ids.includes(oldId)) {
-          changed = true;
-          nextProfiles[profKey] = {
-            ...prof,
-            node_ids: prof.node_ids.map((id) => (id === oldId ? newId : id)),
-          };
-        } else {
-          nextProfiles[profKey] = rawProf;
-        }
-      }
-      if (changed) {
-        devDoc.macos = {
-          ...macos,
-          homebrew_profiles: { ...hb, profiles: nextProfiles },
-        };
+      const rw = rewriteProfileNodeIds(object(hb.profiles), oldId, newId);
+      if (rw.changed) {
+        devDoc.macos = { ...macos, homebrew_profiles: { ...hb, profiles: rw.next } };
         atomicWriteJsonFormatted(devEnvPath, devDoc, 0o644);
         updatedFiles.push(devEnvPath);
       }
@@ -5451,23 +5319,9 @@ export async function updateFleetNodeIdentity(
     const wsProfilesPath = path.join(instanceDir, 'fleet', 'workspace-profiles.json');
     if (fs.existsSync(wsProfilesPath)) {
       const wsDoc = readObject(wsProfilesPath);
-      const profiles = object(wsDoc.profiles);
-      let changed = false;
-      const nextProfiles: Fields = {};
-      for (const [profKey, rawProf] of Object.entries(profiles)) {
-        const prof = object(rawProf);
-        if (Array.isArray(prof.node_ids) && prof.node_ids.includes(oldId)) {
-          changed = true;
-          nextProfiles[profKey] = {
-            ...prof,
-            node_ids: prof.node_ids.map((id) => (id === oldId ? newId : id)),
-          };
-        } else {
-          nextProfiles[profKey] = rawProf;
-        }
-      }
-      if (changed) {
-        wsDoc.profiles = nextProfiles;
+      const rw = rewriteProfileNodeIds(object(wsDoc.profiles), oldId, newId);
+      if (rw.changed) {
+        wsDoc.profiles = rw.next;
         atomicWriteJsonFormatted(wsProfilesPath, wsDoc, 0o644);
         updatedFiles.push(wsProfilesPath);
       }

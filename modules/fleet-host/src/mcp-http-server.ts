@@ -111,6 +111,28 @@ function profileServerInfo(profile: HttpMcpProfile, version: string) {
   }
 }
 
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
+
+function jsonRpcError(
+  id: string | number | null,
+  code: number,
+  message: string,
+): Record<string, unknown> {
+  return { jsonrpc: '2.0', id, error: { code, message } };
+}
+
+function extractBearerToken(authHeader: string | undefined): { ok: true; token: string } | { ok: false; reason: string } {
+  if (typeof authHeader !== 'string') return { ok: false, reason: 'Missing Authorization: Bearer <token>' };
+  const idx = authHeader.indexOf(' ');
+  if (idx === -1 || authHeader.slice(0, idx).toLowerCase() !== 'bearer') {
+    return { ok: false, reason: 'Expected Bearer scheme' };
+  }
+  return { ok: true, token: authHeader.slice(idx + 1).trim() };
+}
+
 function readRequestBody(req: http.IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
@@ -371,19 +393,11 @@ export async function startMcpHttpServer({
     rawMsg: unknown,
   ): Promise<{ reply: Record<string, unknown> | null; issuedSessionId?: string }> {
     if (!rawMsg || typeof rawMsg !== 'object' || Array.isArray(rawMsg)) {
-      return {
-        reply: { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } },
-      };
+      return { reply: jsonRpcError(null, -32600, 'Invalid Request') };
     }
     const msg = rawMsg as JsonRpcRequest;
     if (msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
-      return {
-        reply: {
-          jsonrpc: '2.0',
-          id: msg.id ?? null,
-          error: { code: -32600, message: 'Invalid Request' },
-        },
-      };
+      return { reply: jsonRpcError(msg.id ?? null, -32600, 'Invalid Request') };
     }
 
     // JSON-RPC notifications return HTTP 202 with no JSON-RPC reply
@@ -424,14 +438,9 @@ export async function startMcpHttpServer({
     if (msg.method === 'tools/list') {
       try {
         const tools = await listProfileTools(profile, session);
-        return {
-          reply: { jsonrpc: '2.0', id: msg.id, result: { tools } },
-        };
+        return { reply: { jsonrpc: '2.0', id: msg.id, result: { tools } } };
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return {
-          reply: { jsonrpc: '2.0', id: msg.id, error: { code: -32603, message } },
-        };
+        return { reply: jsonRpcError(msg.id, -32603, err instanceof Error ? err.message : String(err)) };
       }
     }
 
@@ -445,76 +454,39 @@ export async function startMcpHttpServer({
         params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
           ? (params.arguments as Record<string, unknown>)
           : {};
-      if (!toolName) {
-        return {
-          reply: {
-            jsonrpc: '2.0',
-            id: msg.id,
-            error: { code: -32602, message: 'Missing tool name' },
-          },
-        };
-      }
+      if (!toolName) return { reply: jsonRpcError(msg.id, -32602, 'Missing tool name') };
       try {
         const result = await callProfileTool(profile, session, toolName, toolArgs);
         return { reply: { jsonrpc: '2.0', id: msg.id, result } };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        return {
-          reply: {
-            jsonrpc: '2.0',
-            id: msg.id,
-            result: toolTextResult({ error: message }, true),
-          },
-        };
+        return { reply: { jsonrpc: '2.0', id: msg.id, result: toolTextResult({ error: message }, true) } };
       }
     }
 
-    return {
-      reply: {
-        jsonrpc: '2.0',
-        id: msg.id,
-        error: { code: -32601, message: `Method not found: ${msg.method}` },
-      },
-    };
+    return { reply: jsonRpcError(msg.id, -32601, `Method not found: ${msg.method}`) };
   }
 
   function authenticate(req: http.IncomingMessage, res: http.ServerResponse): boolean {
     if (!isAllowedLoopbackHost(req.headers.host, allowRemoteHost)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Forbidden Host header' }));
+      sendJson(res, 403, { ok: false, error: 'Forbidden Host header' });
       return false;
     }
+    const rejectAuth = (error: string, invalid = false): false => {
+      const challenge = invalid
+        ? 'Bearer realm="opl-fleet-mcp", error="invalid_token"'
+        : 'Bearer realm="opl-fleet-mcp"';
+      res.setHeader('WWW-Authenticate', challenge);
+      sendJson(res, 401, { ok: false, error });
+      return false;
+    };
     if (req.headers.cookie) {
-      res.setHeader('WWW-Authenticate', 'Bearer realm="opl-fleet-mcp"');
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          ok: false,
-          error: 'Browser cookies are rejected on /mcp; use Authorization: Bearer <token>',
-        }),
-      );
-      return false;
+      return rejectAuth('Browser cookies are rejected on /mcp; use Authorization: Bearer <token>');
     }
-    const authHeader = req.headers.authorization;
-    if (typeof authHeader !== 'string') {
-      res.setHeader('WWW-Authenticate', 'Bearer realm="opl-fleet-mcp"');
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Missing Authorization: Bearer <token>' }));
-      return false;
-    }
-    const idx = authHeader.indexOf(' ');
-    if (idx === -1 || authHeader.slice(0, idx).toLowerCase() !== 'bearer') {
-      res.setHeader('WWW-Authenticate', 'Bearer realm="opl-fleet-mcp"');
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Expected Bearer scheme' }));
-      return false;
-    }
-    const rawToken = authHeader.slice(idx + 1).trim();
-    if (!rawToken || !safeTokenMatch(rawToken, tokens)) {
-      res.setHeader('WWW-Authenticate', 'Bearer realm="opl-fleet-mcp", error="invalid_token"');
-      res.writeHead(401, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Invalid Bearer token' }));
-      return false;
+    const bearer = extractBearerToken(req.headers.authorization);
+    if (!bearer.ok) return rejectAuth(bearer.reason);
+    if (!bearer.token || !safeTokenMatch(bearer.token, tokens)) {
+      return rejectAuth('Invalid Bearer token', true);
     }
     return true;
   }
@@ -531,8 +503,7 @@ export async function startMcpHttpServer({
 
     if (urlObj.pathname === '/matrix' || urlObj.pathname.startsWith('/matrix/')) {
       if (!isAllowedLoopbackHost(req.headers.host, allowRemoteHost)) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'Forbidden Host header' }));
+        sendJson(res, 403, { ok: false, error: 'Forbidden Host header' });
         return;
       }
 
@@ -541,46 +512,35 @@ export async function startMcpHttpServer({
         if (typeof rawCookie !== 'string' || !rawCookie) return '';
         for (const part of rawCookie.split(';')) {
           const idx = part.indexOf('=');
-          if (idx === -1) continue;
-          if (part.slice(0, idx).trim() === 'opl_matrix_view') {
-            const rawVal = part.slice(idx + 1).trim();
-            try {
-              return decodeURIComponent(rawVal);
-            } catch {
-              return rawVal;
-            }
+          if (idx === -1 || part.slice(0, idx).trim() !== 'opl_matrix_view') continue;
+          const rawVal = part.slice(idx + 1).trim();
+          try {
+            return decodeURIComponent(rawVal);
+          } catch {
+            return rawVal;
           }
         }
         return '';
       };
 
       const extractMatrixToken = (allowQuery: boolean): { token: string; fromQuery: boolean } => {
-        const authHeader = req.headers.authorization;
-        if (typeof authHeader === 'string') {
-          const idx = authHeader.indexOf(' ');
-          if (idx !== -1 && authHeader.slice(0, idx).toLowerCase() === 'bearer') {
-            return { token: authHeader.slice(idx + 1).trim(), fromQuery: false };
-          }
-        }
+        const bearer = extractBearerToken(req.headers.authorization);
+        if (bearer.ok) return { token: bearer.token, fromQuery: false };
         if (allowQuery) {
           const qTok = (urlObj.searchParams.get('token') || '').trim();
           if (qTok) return { token: qTok, fromQuery: true };
         }
-        const cTok = extractMatrixCookieToken();
-        return { token: cTok, fromQuery: false };
+        return { token: extractMatrixCookieToken(), fromQuery: false };
       };
 
       if (req.method === 'POST' && urlObj.pathname === '/matrix/ingest') {
         if (!authenticate(req, res)) return;
         try {
           const buf = await readRequestBody(req);
-          const payload = JSON.parse(buf.toString('utf8')) as Record<string, unknown>;
-          matrixBus.ingestExternalCliEvent(payload);
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true }));
+          matrixBus.ingestExternalCliEvent(JSON.parse(buf.toString('utf8')) as Record<string, unknown>);
+          sendJson(res, 200, { ok: true });
         } catch {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'Invalid ingest JSON' }));
+          sendJson(res, 400, { ok: false, error: 'Invalid ingest JSON' });
         }
         return;
       }
@@ -591,14 +551,10 @@ export async function startMcpHttpServer({
           && urlObj.pathname === '/matrix'
           && String(req.headers.accept || '').includes('text/html');
         if (wantsHtml) {
-          res.writeHead(401, {
-            'Content-Type': 'text/html; charset=utf-8',
-            'Cache-Control': 'no-store',
-          });
+          res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
           res.end(renderMatrixAuthHtml({ version }));
         } else {
-          res.writeHead(401, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'Unauthorized Matrix token' }));
+          sendJson(res, 401, { ok: false, error: 'Unauthorized Matrix token' });
         }
         return;
       }
@@ -609,7 +565,8 @@ export async function startMcpHttpServer({
           'Cache-Control': 'no-store',
         };
         if (matrixTokFromQuery) {
-          headers['Set-Cookie'] = `opl_matrix_view=${encodeURIComponent(suppliedMatrixTok)}; HttpOnly; SameSite=Strict; Path=/matrix`;
+          headers['Set-Cookie'] =
+            `opl_matrix_view=${encodeURIComponent(suppliedMatrixTok)}; HttpOnly; SameSite=Strict; Path=/matrix`;
         }
         res.writeHead(200, headers);
         res.end(renderMatrixHtml({ version }));
@@ -642,78 +599,53 @@ export async function startMcpHttpServer({
           };
           const rawAction = String(body.action || '');
           if (rawAction === 'drain_queue') {
-            const drained = await executeRemoteComputeTool('remote_queue', { action: 'drain' });
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: true, result: drained }));
+            sendJson(res, 200, { ok: true, result: await executeRemoteComputeTool('remote_queue', { action: 'drain' }) });
             return;
           }
           if (rawAction === 'cancel_queued') {
             const queueId = typeof body.queueId === 'string' ? body.queueId.trim() : '';
             if (!/^q_[a-z0-9_-]{4,64}$/i.test(queueId)) {
-              res.writeHead(400, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ ok: false, error: 'Invalid queueId' }));
+              sendJson(res, 400, { ok: false, error: 'Invalid queueId' });
               return;
             }
-            const cancelled = await executeRemoteComputeTool('remote_queue', {
-              action: 'cancel',
-              queue_id: queueId,
-            });
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: true, result: cancelled }));
+            const cancelled = await executeRemoteComputeTool('remote_queue', { action: 'cancel', queue_id: queueId });
+            sendJson(res, 200, { ok: true, result: cancelled });
             return;
           }
           const action = rawAction as MatrixActionType;
           if (!VALID_MATRIX_ACTIONS.has(action)) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: false, error: 'Unsupported Matrix action' }));
+            sendJson(res, 400, { ok: false, error: 'Unsupported Matrix action' });
             return;
           }
-          const applied = matrixBus.applyAction(
-            action,
-            typeof body.paneId === 'string' ? body.paneId : undefined,
-          );
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(applied));
+          sendJson(res, 200, matrixBus.applyAction(action, typeof body.paneId === 'string' ? body.paneId : undefined));
         } catch (err) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          res.end(
-            JSON.stringify({
-              ok: false,
-              error: err instanceof Error ? err.message : 'Invalid action payload',
-            }),
-          );
+          sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid action payload' });
         }
         return;
       }
 
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Not Found' }));
+      sendJson(res, 404, { ok: false, error: 'Not Found' });
       return;
     }
 
     if (req.method === 'GET' && urlObj.pathname === '/health') {
       if (!isAllowedLoopbackHost(req.headers.host, allowRemoteHost)) {
-        res.writeHead(403, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false }));
+        sendJson(res, 403, { ok: false });
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          service: 'opl-fleet-mcp',
-          version,
-          approval_policy: resolveMcpApprovalPolicy(),
-          profiles: ['fleet', 'runner', 'remote', 'desktop'],
-        }),
-      );
+      sendJson(res, 200, {
+        ok: true,
+        service: 'opl-fleet-mcp',
+        version,
+        approval_policy: resolveMcpApprovalPolicy(),
+        profiles: ['fleet', 'runner', 'remote', 'desktop'],
+      });
       return;
     }
 
     const profile = resolveProfileFromPath(urlObj.pathname);
     if (!profile) {
-      res.writeHead(404, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Not Found' }));
+      sendJson(res, 404, { ok: false, error: 'Not Found' });
       return;
     }
 
@@ -747,8 +679,7 @@ export async function startMcpHttpServer({
     }
 
     if (req.method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'Method Not Allowed' }));
+      sendJson(res, 405, { ok: false, error: 'Method Not Allowed' });
       return;
     }
 
@@ -757,21 +688,13 @@ export async function startMcpHttpServer({
       const buf = await readRequestBody(req);
       parsedBody = JSON.parse(buf.toString('utf8'));
     } catch {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          jsonrpc: '2.0',
-          id: null,
-          error: { code: -32700, message: 'Parse error' },
-        }),
-      );
+      sendJson(res, 200, jsonRpcError(null, -32700, 'Parse error'));
       return;
     }
 
     if (Array.isArray(parsedBody)) {
       if (parsedBody.length === 0 || parsedBody.length > 32) {
-        res.writeHead(400, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'Invalid JSON-RPC batch size' }));
+        sendJson(res, 400, { ok: false, error: 'Invalid JSON-RPC batch size' });
         return;
       }
       const replies: Record<string, unknown>[] = [];
@@ -788,8 +711,7 @@ export async function startMcpHttpServer({
         res.end();
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(replies));
+      sendJson(res, 200, replies);
       return;
     }
 
@@ -801,8 +723,7 @@ export async function startMcpHttpServer({
       res.end();
       return;
     }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(out.reply));
+    sendJson(res, 200, out.reply);
   });
 
   await new Promise<void>((resolve, reject) => {

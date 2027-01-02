@@ -85,7 +85,7 @@ dotnet test windows/pulse-fuel/OPLFleetAgent.Windows.sln
 
 ### Linux
 
-Use a Swift 6 toolchain for the pulse collector, Node.js 24+ for the supervisor and Node modules, and Python 3 for the Gateway worker. The status and version commands read configuration without launching helpers. The systemd user unit expects the built checkout at `~/.local/opt/opl-fleet-bridge`. [Linux source](linux/) · [systemd user unit](linux/systemd/opl-fleet-bridge.service)
+Use a Rust toolchain for the native `opl-fuel-core` pulse collector, Node.js 24+ for the supervisor and Node modules, and Python 3 for the Gateway worker. The status and version commands read configuration without launching helpers. The systemd user unit expects the built checkout at `~/.local/opt/opl-fleet-bridge`. [Linux source](linux/) · [systemd user unit](linux/systemd/opl-fleet-bridge.service)
 
 ```bash
 npm ci --prefix modules/fleet-link/host

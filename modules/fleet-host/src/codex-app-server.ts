@@ -153,6 +153,14 @@ export function formatThreadUri(threadId: unknown): string | null {
   return normalized ? `${THREAD_URI_PREFIX}${normalized}` : null;
 }
 
+function requireThreadId(threadId: string): string {
+  const normalized = normalizeThreadId(threadId);
+  if (!normalized) {
+    throw new Error('thread_id must be a non-empty Codex thread ID or codex://threads/<id> URI.');
+  }
+  return normalized;
+}
+
 function mapApprovalPolicy(sandbox: CodexSandboxMode | undefined): string {
   if (sandbox === 'danger-full-access') return 'never';
   return 'on-request';
@@ -265,57 +273,35 @@ function summarizeItem(
   if (!rawItem || typeof rawItem !== 'object') return null;
   const item = rawItem as Record<string, unknown>;
   const type = typeof item.type === 'string' ? item.type : 'unknown';
+  const base = { id: item.id ?? null, type };
   switch (type) {
     case 'userMessage':
-      return {
-        id: item.id ?? null,
-        type,
-        text: truncateText(extractUserInputText(item.content), maxChars),
-      };
+      return { ...base, text: truncateText(extractUserInputText(item.content), maxChars) };
     case 'agentMessage':
-      return {
-        id: item.id ?? null,
-        type,
-        phase: item.phase ?? null,
-        text: truncateText(item.text || '', maxChars),
-      };
+      return { ...base, phase: item.phase ?? null, text: truncateText(item.text || '', maxChars) };
     case 'plan':
-      return {
-        id: item.id ?? null,
-        type,
-        text: truncateText(item.text || '', maxChars),
-      };
+      return { ...base, text: truncateText(item.text || '', maxChars) };
     case 'commandExecution':
       return {
-        id: item.id ?? null,
-        type,
+        ...base,
         command: truncateText(item.command || '', 400),
         cwd: item.cwd ?? null,
         status: item.status ?? null,
         exit_code: item.exitCode ?? null,
-        output: item.aggregatedOutput
-          ? truncateText(item.aggregatedOutput, Math.min(maxChars, 1200))
-          : null,
+        output: item.aggregatedOutput ? truncateText(item.aggregatedOutput, Math.min(maxChars, 1200)) : null,
       };
     case 'fileChange':
       return {
-        id: item.id ?? null,
-        type,
+        ...base,
         status: item.status ?? null,
         paths: Array.isArray(item.changes)
-          ? (item.changes as Record<string, unknown>[])
-              .map((c) => c.path)
-              .filter(Boolean)
+          ? (item.changes as Record<string, unknown>[]).map((c) => c.path).filter(Boolean)
           : [],
       };
     case 'mcpToolCall': {
-      const errObj =
-        item.error && typeof item.error === 'object'
-          ? (item.error as Record<string, unknown>)
-          : null;
+      const errObj = item.error && typeof item.error === 'object' ? (item.error as Record<string, unknown>) : null;
       return {
-        id: item.id ?? null,
-        type,
+        ...base,
         server: item.server ?? null,
         tool: item.tool ?? null,
         status: item.status ?? null,
@@ -324,17 +310,13 @@ function summarizeItem(
     }
     case 'reasoning':
       return {
-        id: item.id ?? null,
-        type,
+        ...base,
         summary: Array.isArray(item.summary)
           ? truncateText((item.summary as string[]).join(' '), Math.min(maxChars, 800))
           : null,
       };
     default:
-      return {
-        id: item.id ?? null,
-        type,
-      };
+      return base;
   }
 }
 
@@ -919,10 +901,7 @@ export class CodexAppServerClient {
     turns: CodexTurnSummary[];
     server_pid: number | null;
   }> {
-    const normalized = normalizeThreadId(threadId);
-    if (!normalized) {
-      throw new Error('thread_id must be a non-empty Codex thread ID or codex://threads/<id> URI.');
-    }
+    const normalized = requireThreadId(threadId);
     return this._withServer(async () => {
       const resp = await this.request('thread/read', {
         threadId: normalized,
@@ -975,10 +954,7 @@ export class CodexAppServerClient {
     steered: boolean;
     server_pid: number | null;
   }> {
-    const normalized = normalizeThreadId(threadId);
-    if (!normalized) {
-      throw new Error('thread_id must be a non-empty Codex thread ID or codex://threads/<id> URI.');
-    }
+    const normalized = requireThreadId(threadId);
     if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
       throw new Error('prompt must be a non-empty string.');
     }
@@ -1017,10 +993,7 @@ export class CodexAppServerClient {
     interrupted: boolean;
     server_pid: number | null;
   }> {
-    const normalized = normalizeThreadId(threadId);
-    if (!normalized) {
-      throw new Error('thread_id must be a non-empty Codex thread ID or codex://threads/<id> URI.');
-    }
+    const normalized = requireThreadId(threadId);
     return this._withServer(async () => {
       let targetTurnId = turnId || null;
       if (!targetTurnId) {
@@ -1050,47 +1023,29 @@ export class CodexAppServerClient {
     threadId: string,
     options: ManageThreadOptions = {},
   ): Promise<Record<string, unknown>> {
-    const normalized = normalizeThreadId(threadId);
-    if (!normalized) {
-      throw new Error('thread_id must be a non-empty Codex thread ID or codex://threads/<id> URI.');
-    }
+    const normalized = requireThreadId(threadId);
+    const reply = (extra: Record<string, unknown>) => ({
+      action,
+      thread_id: normalized,
+      thread_uri: formatThreadUri(normalized),
+      ...extra,
+      ok: true,
+      server_pid: this.process?.pid ?? null,
+    });
     return this._withServer(async () => {
       switch (action) {
         case 'rename': {
           const name = typeof options.name === 'string' ? options.name.trim() : '';
           if (!name) throw new Error('name must be a non-empty string for action="rename".');
           await this.request('thread/name/set', { threadId: normalized, name });
-          return {
-            action,
-            thread_id: normalized,
-            thread_uri: formatThreadUri(normalized),
-            name,
-            ok: true,
-            server_pid: this.process?.pid ?? null,
-          };
+          return reply({ name });
         }
-        case 'archive': {
+        case 'archive':
           await this.request('thread/archive', { threadId: normalized });
-          return {
-            action,
-            thread_id: normalized,
-            thread_uri: formatThreadUri(normalized),
-            archived: true,
-            ok: true,
-            server_pid: this.process?.pid ?? null,
-          };
-        }
-        case 'unarchive': {
+          return reply({ archived: true });
+        case 'unarchive':
           await this.request('thread/unarchive', { threadId: normalized });
-          return {
-            action,
-            thread_id: normalized,
-            thread_uri: formatThreadUri(normalized),
-            archived: false,
-            ok: true,
-            server_pid: this.process?.pid ?? null,
-          };
-        }
+          return reply({ archived: false });
         case 'fork': {
           const forkParams: Record<string, unknown> = {
             threadId: normalized,
@@ -1112,17 +1067,9 @@ export class CodexAppServerClient {
             server_pid: this.process?.pid ?? null,
           };
         }
-        case 'unsubscribe': {
+        case 'unsubscribe':
           await this.request('thread/unsubscribe', { threadId: normalized });
-          return {
-            action,
-            thread_id: normalized,
-            thread_uri: formatThreadUri(normalized),
-            unsubscribed: true,
-            ok: true,
-            server_pid: this.process?.pid ?? null,
-          };
-        }
+          return reply({ unsubscribed: true });
         default:
           throw new Error(
             `Unsupported thread action: "${action}". Expected one of: rename, archive, unarchive, fork, unsubscribe.`,

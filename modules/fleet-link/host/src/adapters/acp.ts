@@ -3,10 +3,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { findBinary, privateDirectory, readPrivateJson, writePrivateJson } from "../runtime.js";
+import { findBinary } from "../runtime.js";
 import { LinkError, array, fields, string, threadNotFound, type CanonicalThread, type ConversationTurn, type Fields, type HarnessDescriptor, type PendingRequest, type ThreadQuery, type TimelineItem, type TurnInput } from "../types.js";
 import { resolveMacProxyEnv } from "../shellenv.js";
-import { AdapterEvents, WORKSPACE_CAPABILITIES, physicalWorkspace, queryThreads, threadFields } from "./common.js";
+import { AdapterEvents, ArchiveOverrideStore, WORKSPACE_CAPABILITIES, physicalWorkspace, queryThreads, threadFields } from "./common.js";
 import { classifyAcpError, type StructuredFailure } from "./failure.js";
 import { ActivityWatchdog, OwnerRpc } from "./process.js";
 
@@ -86,14 +86,6 @@ function chooseOption(params: Fields, allow: boolean): string | undefined {
   return selected ? optionId(selected) : undefined;
 }
 
-function chooseAllow(params: Fields): string | undefined {
-  const options = availableOptions(params);
-  const exact = options.find(option => optionId(option) === "allow_once");
-  if (exact) return optionId(exact);
-  const selected = options.find(option => /allow|approve|accept|permit/i.test(optionText(option)) && !/reject|deny|cancel|decline/i.test(optionText(option)));
-  return selected ? optionId(selected) : undefined;
-}
-
 function permissionDetails(params: Fields): Fields {
   const toolCall = fields(params.toolCall);
   const rawInput = fields(params.rawInput ?? toolCall.rawInput ?? toolCall.input);
@@ -109,8 +101,7 @@ export class AcpAdapter extends AdapterEvents {
   private readonly options: AcpOptions;
   private readonly sessions = new Map<string, AcpSession>();
   private readonly pending = new Map<PendingRequest["id"], PendingRequest>();
-  private readonly archived = new Map<string, boolean>();
-  private archiveLoaded?: Promise<void>;
+  private readonly archiveStore: ArchiveOverrideStore;
   private binary?: string;
   private rpc?: OwnerRpc;
   private opening?: Promise<void>;
@@ -129,28 +120,14 @@ export class AcpAdapter extends AdapterEvents {
     const profile = this.options.profile ?? ACP_AGENT_PROFILES[this.id];
     if (!profile) throw new Error("Unknown ACP agent profile: " + this.id);
     this.profile = profile;
+    this.archiveStore = new ArchiveOverrideStore(
+      this.options.dataDir ? join(this.options.dataDir, this.id + "-archive.json") : undefined,
+    );
   }
 
   private get env() { return this.options.env ?? process.env; }
   private get approvalMode() { return this.options.approvalMode === "manual" ? "manual" : "auto"; }
   setApprovalMode(mode: "auto" | "manual") { this.options.approvalMode = mode; }
-  private archivePath() { return this.options.dataDir ? join(this.options.dataDir, this.id + "-archive.json") : undefined; }
-  private async loadArchive() {
-    if (this.archiveLoaded) return this.archiveLoaded;
-    this.archiveLoaded = (async () => {
-      const path = this.archivePath();
-      if (!path) return;
-      const value = fields(await readPrivateJson(path).catch(() => ({})));
-      for (const [id, archived] of Object.entries(value)) if (typeof archived === "boolean") this.archived.set(id, archived);
-    })();
-    return this.archiveLoaded;
-  }
-  private async saveArchive() {
-    const path = this.archivePath();
-    if (!path) return;
-    await privateDirectory(this.options.dataDir!);
-    await writePrivateJson(path, Object.fromEntries(this.archived));
-  }
 
   descriptor = (): HarnessDescriptor => ({ id: this.id, kind: this.profile.kind, name: this.profile.name,
     mode: this.binary ? "readwrite" : "readonly", online: Boolean(this.binary) || this.sessions.size > 0,
@@ -163,7 +140,7 @@ export class AcpAdapter extends AdapterEvents {
     if (!this.binary) this.statusDetail = this.profile.command + " CLI not found";
     return { binary: this.binary ?? null, found: Boolean(this.binary) };
   }
-  async start() { this.stopped = false; await this.loadArchive(); await this.detect(); }
+  async start() { this.stopped = false; await this.archiveStore.load(); await this.detect(); }
   async stop() {
     this.stopped = true;
     await this.opening;
@@ -222,7 +199,7 @@ export class AcpAdapter extends AdapterEvents {
   }
 
   private async permission(rpc: OwnerRpc, id: string | number, params: Fields) {
-    const allow = chooseAllow(params);
+    const allow = chooseOption(params, true);
     if (this.probing || this.approvalMode === "auto") {
       if (allow) { rpc.respond(id, { outcome: { outcome: "selected", optionId: allow } }); return; }
       rpc.respond(id, { outcome: { outcome: "cancelled" } });
@@ -297,18 +274,18 @@ export class AcpAdapter extends AdapterEvents {
   }
 
   async listThreads(query: ThreadQuery = {}) {
-    await this.loadArchive();
+    await this.archiveStore.load();
     const merged = new Map<string, CanonicalThread>();
     const rpc = this.rpc;
     if (rpc && !rpc.closed && query.archived !== true) {
       const result = fields(await rpc.request("session/list", query.workspace ? { cwd: query.workspace } : {}, 3000).catch(() => null));
       for (const row of array(result.sessions ?? result.data)) {
         const value = fields(row); const id = string(value.sessionId ?? value.id); if (!id) continue;
-        const archived = this.archived.get(id) ?? value.archived === true;
+        const archived = this.archiveStore.map.get(id) ?? value.archived === true;
         merged.set(id, threadFields({ ...value, id, archived, cwd: string(value.cwd), name: string(value.title) || string(value.name) || this.profile.name }, this.descriptor()));
       }
     }
-    for (const [id, session] of this.sessions) merged.set(id, { ...session.thread, archived: this.archived.get(id) ?? session.thread.archived });
+    for (const [id, session] of this.sessions) merged.set(id, { ...session.thread, archived: this.archiveStore.map.get(id) ?? session.thread.archived });
     return { data: queryThreads([...merged.values()], query) };
   }
 
@@ -363,7 +340,7 @@ export class AcpAdapter extends AdapterEvents {
     const params = request.params; const decision = string(result.decision).toLowerCase();
     if (decision === "cancel") this.rpc.respond(id, { outcome: { outcome: "cancelled" } });
     else if (decision === "decline") this.rpc.respond(id, { outcome: { outcome: "selected", optionId: chooseOption(params, false) ?? "reject_once" } });
-    else if (decision === "accept" || decision === "allow") this.rpc.respond(id, { outcome: { outcome: "selected", optionId: chooseAllow(params) ?? "allow_once" } });
+    else if (decision === "accept" || decision === "allow") this.rpc.respond(id, { outcome: { outcome: "selected", optionId: chooseOption(params, true) ?? "allow_once" } });
     else if (isFieldsOutcome(result)) this.rpc.respond(id, result);
     else throw new LinkError("invalid_link_response", "Choose accept, decline, or cancel");
     this.clearPending("responded", [id]); return { id, accepted: true };
@@ -393,7 +370,11 @@ export class AcpAdapter extends AdapterEvents {
     } finally { this.probing = false; await rm(directory, { recursive: true, force: true }); }
   }
 
-  async setArchived(threadId: string, archived: boolean) { await this.loadArchive(); this.archived.set(threadId, archived); await this.saveArchive(); this.publish(archived ? "thread/archived" : "thread/unarchived", { threadId }); return { threadId, archived }; }
+  async setArchived(threadId: string, archived: boolean) {
+    await this.archiveStore.set(threadId, archived);
+    this.publish(archived ? "thread/archived" : "thread/unarchived", { threadId });
+    return { threadId, archived };
+  }
 
   async probeHealth() {
     const binary = await findBinary(this.binaryName(), this.env);

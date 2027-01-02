@@ -6,11 +6,11 @@ import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { promisify } from "node:util";
 import { zstdDecompressSync } from "node:zlib";
-import { errorCode, findBinary, privateDirectory, readPrivateJson, writePrivateJson } from "../runtime.js";
+import { errorCode, findBinary } from "../runtime.js";
 import { LinkError, array, fields, string, threadNotFound } from "../types.js";
 import type { CanonicalThread, ConversationTurn, Fields, HarnessDescriptor, TimelineItem, ThreadQuery, TurnInput, TurnReceipt } from "../types.js";
 import { isInside } from "../workspace.js";
-import { AdapterEvents, WORKSPACE_CAPABILITIES, physicalWorkspace, queryThreads, threadFields, timestamp } from "./common.js";
+import { AdapterEvents, ArchiveOverrideStore, WORKSPACE_CAPABILITIES, physicalWorkspace, queryThreads, threadFields, timestamp } from "./common.js";
 import { contentText, isAutomatedProbeThread, isTemporaryWorkspacePath, safeSessionId } from "./antigravity-desktop.js";
 import { lines, parseLine, stopProcess } from "./process.js";
 
@@ -74,53 +74,22 @@ export class DshAdapter extends AdapterEvents {
   private readonly active = new Map<string, ActiveRun>();
   private readonly runs = new Set<ActiveRun>();
   private readonly starting = new Set<string>();
-  private readonly metadataPath?: string;
   private readonly summaryCache = new Map<string, CachedDshSummary>();
-  private readonly archivedOverrides = new Map<string, boolean>();
+  private readonly archiveStore: ArchiveOverrideStore;
   private workspaceArchiveCache?: { stamp: string; archived: Set<string> };
   private harnessIndexCache?: { stamp: string; records: Map<string, ExternalHarnessRecord[]> };
-  private archiveMetadataLoaded = false;
-  private archiveWrite = Promise.resolve();
   private stopped = false;
 
   constructor(private readonly options: { home?: string; cwd?: string; env?: NodeJS.ProcessEnv; dataDir?: string } = {}) {
     super();
     this.home = options.home ?? this.env.DSH_HOME ?? join(homedir(), ".dsh");
-    this.metadataPath = options.dataDir ? join(options.dataDir, "dsh-archive.json") : undefined;
+    this.archiveStore = new ArchiveOverrideStore(
+      options.dataDir ? join(options.dataDir, "dsh-archive.json") : undefined,
+      { schema: "opl_link_dsh_archive.v2", maxBytes: 256 * 1024, validateId: safeSessionId, legacyArrayKey: "archivedThreadIds" },
+    );
   }
   private get env() { return this.options.env ?? process.env; }
   private get root() { return join(this.home, "sessions"); }
-  private async loadArchiveMetadata() {
-    if (this.archiveMetadataLoaded) return;
-    this.archiveMetadataLoaded = true;
-    if (!this.metadataPath) return;
-    const value = await readPrivateJson(this.metadataPath, 256 * 1024).catch(error => {
-      if (errorCode(error) === "ENOENT") return undefined;
-      return undefined;
-    });
-    const obj = fields(value);
-    const overrides = fields(obj.overrides);
-    for (const [id, flag] of Object.entries(overrides)) {
-      if (safeSessionId(id) && typeof flag === "boolean") this.archivedOverrides.set(id, flag);
-    }
-    const legacyIds = obj.archivedThreadIds;
-    if (Array.isArray(legacyIds)) {
-      for (const id of legacyIds) {
-        if (typeof id === "string" && safeSessionId(id) && !this.archivedOverrides.has(id)) {
-          this.archivedOverrides.set(id, true);
-        }
-      }
-    }
-  }
-  private async persistArchiveMetadata() {
-    if (!this.metadataPath) return;
-    await privateDirectory(dirname(this.metadataPath));
-    const sorted = Object.fromEntries([...this.archivedOverrides.entries()].sort(([a], [b]) => a.localeCompare(b)));
-    await writePrivateJson(this.metadataPath, {
-      schema: "opl_link_dsh_archive.v2",
-      overrides: sorted,
-    });
-  }
   private async readExternalJson(path: string, maxBytes = 8 * 1024 * 1024): Promise<unknown> {
     const root = await realpath(this.home).catch(() => "");
     const resolved = await realpath(path).catch(() => "");
@@ -210,7 +179,7 @@ export class DshAdapter extends AdapterEvents {
     return "dsh";
   }
   private effectiveArchived(id: string, workspaceArchived: Set<string>, isProbe = false): boolean {
-    const override = this.archivedOverrides.get(id);
+    const override = this.archiveStore.map.get(id);
     if (override !== undefined) return override;
     return workspaceArchived.has(id) || isProbe;
   }
@@ -406,7 +375,7 @@ export class DshAdapter extends AdapterEvents {
   }
 
   async listThreads(query: ThreadQuery = {}) {
-    await this.loadArchiveMetadata();
+    await this.archiveStore.load();
     const [workspaceArchived, harnessIndex] = await Promise.all([
       this.loadWorkspaceArchivedIds(),
       this.loadExternalHarnessIndex(),
@@ -432,7 +401,7 @@ export class DshAdapter extends AdapterEvents {
   }
   async readThread(id: string) {
     if (!safeSessionId(id)) throw threadNotFound();
-    await this.loadArchiveMetadata();
+    await this.archiveStore.load();
     const workspaceArchived = await this.loadWorkspaceArchivedIds();
     const live = this.active.get(id)?.thread;
     const known = this.files.get(id);
@@ -462,10 +431,7 @@ export class DshAdapter extends AdapterEvents {
   async setArchived(threadId: string, archived: boolean) {
     if (!safeSessionId(threadId)) throw threadNotFound();
     await this.readThread(threadId);
-    await this.loadArchiveMetadata();
-    this.archivedOverrides.set(threadId, archived);
-    this.archiveWrite = this.archiveWrite.catch(() => {}).then(() => this.persistArchiveMetadata());
-    await this.archiveWrite;
+    await this.archiveStore.set(threadId, archived);
     this.publish(archived ? "thread/archived" : "thread/unarchived", { threadId });
     return { threadId, archived };
   }

@@ -165,6 +165,58 @@ function atomicWriteJson(filePath: string, value: unknown): void {
   atomicWriteFile(filePath, `${JSON.stringify(value, null, 2)}\n`, 0o600);
 }
 
+function readJsonSafe<T>(filePath: string): T | null {
+  try {
+    return fs.existsSync(filePath) ? (JSON.parse(fs.readFileSync(filePath, 'utf8')) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildWindowFilter(windowTitleContains?: string | null, windowIndex?: number | null): Record<string, unknown> {
+  return {
+    ...(windowTitleContains ? { window_title_contains: windowTitleContains } : {}),
+    ...(typeof windowIndex === 'number' ? { window_index: windowIndex } : {}),
+  };
+}
+
+function prepareTurnArtifacts(params: {
+  tasksSandboxDir: string;
+  taskId: string;
+  name: string;
+  workdir: string;
+  turnSeq: number;
+  prompt: string;
+  hostExecPath: string;
+  requestedModel?: string;
+}): { briefPath: string; resultPath: string; finalSummaryPath: string; shortTrigger: string } {
+  const taskDir = path.join(params.tasksSandboxDir, params.taskId);
+  fs.mkdirSync(taskDir, { recursive: true, mode: 0o700 });
+  const briefPath = path.join(taskDir, `brief-turn-${params.turnSeq}.md`);
+  const resultPath = path.join(taskDir, `result-turn-${params.turnSeq}.json`);
+  const finalSummaryPath = path.join(taskDir, `final-turn-${params.turnSeq}.md`);
+  atomicWriteFile(
+    briefPath,
+    buildGeminiTaskBrief({
+      taskId: params.taskId,
+      name: params.name,
+      workdir: params.workdir,
+      turnSeq: params.turnSeq,
+      prompt: params.prompt,
+      hostExecPath: params.hostExecPath,
+      finalSummaryPath,
+      requestedModel: params.requestedModel,
+    }),
+    0o600,
+  );
+  return {
+    briefPath,
+    resultPath,
+    finalSummaryPath,
+    shortTrigger: buildShortTriggerPrompt(params.taskId, params.turnSeq, briefPath),
+  };
+}
+
 function clipText(raw: string, maxChars: number): { text: string; truncated: boolean } {
   const value = String(raw || '');
   if (value.length <= maxChars) return { text: value, truncated: false };
@@ -220,16 +272,10 @@ function readDiskPermissionsSnapshot(stateRoot: string): Record<string, unknown>
   ];
   let readiness: Record<string, unknown> | null = null;
   for (const p of provisionPaths) {
-    try {
-      if (fs.existsSync(p)) {
-        const parsed = JSON.parse(fs.readFileSync(p, 'utf8')) as { gemini_readiness?: Record<string, unknown> };
-        if (parsed?.gemini_readiness) {
-          readiness = parsed.gemini_readiness;
-          break;
-        }
-      }
-    } catch {
-      // fail-open
+    const parsed = readJsonSafe<{ gemini_readiness?: Record<string, unknown> }>(p);
+    if (parsed?.gemini_readiness) {
+      readiness = parsed.gemini_readiness;
+      break;
     }
   }
   let directMcpEnabled = Boolean(readiness?.connectors_enabled);
@@ -392,24 +438,23 @@ export class GeminiSupervisorManager {
   }
 
   private loadPersistedTasks(): void {
-    try {
-      if (!fs.existsSync(this.tasksFile)) return;
-      const parsed = JSON.parse(fs.readFileSync(this.tasksFile, 'utf8')) as { tasks?: GeminiSupervisorTask[] };
-      if (!Array.isArray(parsed?.tasks)) return;
-      for (const t of parsed.tasks) {
-        if (!t || typeof t.id !== 'string') continue;
-        this.tasks.set(t.id, t);
-        if (!isTerminalState(t.state) && t.window_key) {
-          this.activeTaskByWindowKey.set(t.window_key, t.id);
-        }
+    const parsed = readJsonSafe<{ tasks?: GeminiSupervisorTask[] }>(this.tasksFile);
+    if (!Array.isArray(parsed?.tasks)) return;
+    for (const t of parsed.tasks) {
+      if (!t || typeof t.id !== 'string') continue;
+      this.tasks.set(t.id, t);
+      if (!isTerminalState(t.state) && t.window_key) {
+        this.activeTaskByWindowKey.set(t.window_key, t.id);
       }
-      this.syncAllHookFlags();
-      if (this.hasActiveTasks()) {
-        this.ensureWatchdog();
-      }
-    } catch {
-      // ignore corrupt persisted snapshot
     }
+    this.syncAllHookFlags();
+    if (this.hasActiveTasks()) this.ensureWatchdog();
+  }
+
+  private requireTask(taskId: string): GeminiSupervisorTask {
+    const task = this.tasks.get(taskId);
+    if (!task) throw new Error(`Task not found: ${taskId}`);
+    return task;
   }
 
   private persistTasks(): void {
@@ -514,7 +559,8 @@ export class GeminiSupervisorManager {
       const key = convHash(convId);
       const unreadPath = path.join(this.hooksDir, `unread-${key}.flag`);
       const activePath = path.join(this.hooksDir, `active-${key}.flag`);
-      const hasUnread = (this.unreadByConv.get(convId)?.items.length ?? 0) > 0 || this.hasPendingQuestionsForConv(convId);
+      const hasUnread = (this.unreadByConv.get(convId)?.items.length ?? 0) > 0
+        || this.countPendingQuestionsForConv(convId) > 0;
       const hasActive = this.getActiveTaskCountForConv(convId) > 0;
       if (hasUnread) {
         atomicWriteFile(unreadPath, '1\n', 0o600);
@@ -531,12 +577,12 @@ export class GeminiSupervisorManager {
     }
   }
 
-  private hasPendingQuestionsForConv(convId: string): boolean {
+  private countPendingQuestionsForConv(convId: string): number {
+    let count = 0;
     for (const entry of this.pendingQuestions.values()) {
-      const task = this.tasks.get(entry.meta.task_id);
-      if (task?.owner_conversation_id === convId) return true;
+      if (this.tasks.get(entry.meta.task_id)?.owner_conversation_id === convId) count += 1;
     }
-    return false;
+    return count;
   }
 
   private getActiveTaskCountForConv(convId: string): number {
@@ -686,21 +732,14 @@ export class GeminiSupervisorManager {
   }
 
   public getConfig(): GeminiSupervisorConfig {
-    try {
-      if (fs.existsSync(this.configFile)) {
-        const parsed = JSON.parse(fs.readFileSync(this.configFile, 'utf8')) as Partial<GeminiSupervisorConfig>;
-        return {
-          default_model: normalizeModelName(parsed.default_model, DEFAULT_GEMINI_SUPERVISOR_CONFIG.default_model),
-          require_task_mode:
-            typeof parsed.require_task_mode === 'boolean'
-              ? parsed.require_task_mode
-              : DEFAULT_GEMINI_SUPERVISOR_CONFIG.require_task_mode,
-        };
-      }
-    } catch {
-      // fall through to default
-    }
-    return { ...DEFAULT_GEMINI_SUPERVISOR_CONFIG };
+    const parsed = readJsonSafe<Partial<GeminiSupervisorConfig>>(this.configFile);
+    return {
+      default_model: normalizeModelName(parsed?.default_model, DEFAULT_GEMINI_SUPERVISOR_CONFIG.default_model),
+      require_task_mode:
+        typeof parsed?.require_task_mode === 'boolean'
+          ? parsed.require_task_mode
+          : DEFAULT_GEMINI_SUPERVISOR_CONFIG.require_task_mode,
+    };
   }
 
   public updateConfig(params: {
@@ -791,24 +830,16 @@ export class GeminiSupervisorManager {
     const taskId = `gem_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const name = (params.name || prompt.split('\n')[0] || taskId).trim().slice(0, 80);
     const turnSeq = 1;
-    const taskDir = path.join(this.tasksSandboxDir, taskId);
-    fs.mkdirSync(taskDir, { recursive: true, mode: 0o700 });
-    const briefPath = path.join(taskDir, `brief-turn-${turnSeq}.md`);
-    const resultPath = path.join(taskDir, `result-turn-${turnSeq}.json`);
-    const finalSummaryPath = path.join(taskDir, `final-turn-${turnSeq}.md`);
-    const briefContent = buildGeminiTaskBrief({
+    const { briefPath, resultPath, finalSummaryPath, shortTrigger } = prepareTurnArtifacts({
+      tasksSandboxDir: this.tasksSandboxDir,
       taskId,
       name,
       workdir,
       turnSeq,
       prompt,
       hostExecPath: this.hostExecPath,
-      finalSummaryPath,
       requestedModel,
     });
-    atomicWriteFile(briefPath, briefContent, 0o600);
-
-    const shortTrigger = buildShortTriggerPrompt(taskId, turnSeq, briefPath);
     const nowIso = new Date().toISOString();
     const task: GeminiSupervisorTask = {
       id: taskId,
@@ -940,10 +971,7 @@ export class GeminiSupervisorManager {
     ownerConversationId?: string | null;
     allowCuaFallback?: boolean;
   }): Promise<Record<string, unknown>> {
-    const task = this.tasks.get(params.taskId);
-    if (!task) {
-      throw new Error(`Task not found: ${params.taskId}`);
-    }
+    const task = this.requireTask(params.taskId);
     if (!isTerminalState(task.state)) {
       throw new Error(`Task ${task.id} is still ${task.state}; wait or interrupt before sending a follow-up turn`);
     }
@@ -964,26 +992,15 @@ export class GeminiSupervisorManager {
     }
 
     const nextTurn = task.turn_seq + 1;
-    const taskDir = path.join(this.tasksSandboxDir, task.id);
-    fs.mkdirSync(taskDir, { recursive: true, mode: 0o700 });
-    const briefPath = path.join(taskDir, `brief-turn-${nextTurn}.md`);
-    const resultPath = path.join(taskDir, `result-turn-${nextTurn}.json`);
-    const finalSummaryPath = path.join(taskDir, `final-turn-${nextTurn}.md`);
-    atomicWriteFile(
-      briefPath,
-      buildGeminiTaskBrief({
-        taskId: task.id,
-        name: task.name,
-        workdir: task.workdir,
-        turnSeq: nextTurn,
-        prompt,
-        hostExecPath: this.hostExecPath,
-        finalSummaryPath,
-      }),
-      0o600,
-    );
-
-    const shortTrigger = buildShortTriggerPrompt(task.id, nextTurn, briefPath);
+    const { briefPath, resultPath, finalSummaryPath, shortTrigger } = prepareTurnArtifacts({
+      tasksSandboxDir: this.tasksSandboxDir,
+      taskId: task.id,
+      name: task.name,
+      workdir: task.workdir,
+      turnSeq: nextTurn,
+      prompt,
+      hostExecPath: this.hostExecPath,
+    });
     const dispatchResp = await this.dispatchTriggerWithFallback({
       shortTrigger,
       windowTitleContains: task.window_title_filter ?? task.window_title ?? undefined,
@@ -1047,8 +1064,7 @@ export class GeminiSupervisorManager {
     const primary = await this.sendAxIpc({
       action: 'dispatch_prompt',
       prompt: params.shortTrigger,
-      ...(params.windowTitleContains ? { window_title_contains: params.windowTitleContains } : {}),
-      ...(typeof params.windowIndex === 'number' ? { window_index: params.windowIndex } : {}),
+      ...buildWindowFilter(params.windowTitleContains, params.windowIndex),
       new_chat: params.newChat,
       require_idle: true,
       ...(params.model ? { model: params.model } : {}),
@@ -1083,10 +1099,7 @@ export class GeminiSupervisorManager {
     waitReply?: boolean;
     timeoutSec?: number;
   }): Promise<Record<string, unknown>> {
-    const task = this.tasks.get(params.taskId);
-    if (!task) {
-      throw new Error(`Task not found: ${params.taskId}`);
-    }
+    const task = this.requireTask(params.taskId);
     const turnSeq = typeof params.turnSeq === 'number' && Number.isInteger(params.turnSeq)
       ? params.turnSeq
       : task.turn_seq;
@@ -1292,15 +1305,13 @@ export class GeminiSupervisorManager {
   }
 
   public async interruptTask(taskId: string): Promise<Record<string, unknown>> {
-    const task = this.tasks.get(taskId);
-    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const task = this.requireTask(taskId);
     if (isTerminalState(task.state)) {
       return { ok: true, already_terminal: true, state: task.state };
     }
     const axResp = await this.sendAxIpc({
       action: 'interrupt',
-      ...(task.window_title_filter ? { window_title_contains: task.window_title_filter } : {}),
-      ...(typeof task.window_index === 'number' ? { window_index: task.window_index } : {}),
+      ...buildWindowFilter(task.window_title_filter, task.window_index),
     }, 10_000);
     const gitSummary = collectGitSummary(task.workdir);
     const ev = this.sealTaskTerminal(task, 'interrupted', 'Interrupted by supervisor', {
@@ -1317,8 +1328,7 @@ export class GeminiSupervisorManager {
   }
 
   public getTaskStatus(taskId: string): Record<string, unknown> {
-    const task = this.tasks.get(taskId);
-    if (!task) throw new Error(`Task not found: ${taskId}`);
+    const task = this.requireTask(taskId);
     const latestTurn = task.turns[task.turns.length - 1];
     return {
       task_id: task.id,
@@ -1366,8 +1376,7 @@ export class GeminiSupervisorManager {
     offset?: number;
     limit?: number;
   }): Record<string, unknown> {
-    const task = this.tasks.get(params.taskId);
-    if (!task) throw new Error(`Task not found: ${params.taskId}`);
+    const task = this.requireTask(params.taskId);
     const turnSeq = typeof params.turnSeq === 'number' ? params.turnSeq : task.turn_seq;
     const turn = task.turns.find((t) => t.turn_seq === turnSeq);
     if (!turn) throw new Error(`Turn ${turnSeq} not found for task ${task.id}`);
@@ -1433,9 +1442,7 @@ export class GeminiSupervisorManager {
     const convId = String(params.conversationId || '').trim();
     if (!convId) return { action: 'none' };
     const unreadCount = this.unreadByConv.get(convId)?.items.length ?? 0;
-    const pendingCount = Array.from(this.pendingQuestions.values()).filter(
-      (entry) => this.tasks.get(entry.meta.task_id)?.owner_conversation_id === convId,
-    ).length;
+    const pendingCount = this.countPendingQuestionsForConv(convId);
     const activeCount = this.getActiveTaskCountForConv(convId);
 
     if (params.hookEventName === 'PreInvocation') {
@@ -1476,8 +1483,7 @@ export class GeminiSupervisorManager {
     timeoutSec?: number;
     stallTimeoutSec?: number;
   }): Promise<Record<string, unknown>> {
-    const task = this.tasks.get(params.taskId);
-    if (!task) throw new Error(`Task not found: ${params.taskId}`);
+    const task = this.requireTask(params.taskId);
     const eventFilter = params.events === 'milestone' ? 'milestone' : 'critical';
 
     const matchesFilter = (ev: GeminiSupervisorEvent): boolean => {
@@ -1636,11 +1642,7 @@ export class GeminiSupervisorManager {
           continue;
         }
         const check = await this.sendAxIpc(
-          {
-            action: 'check_idle',
-            ...(task.window_title_filter ? { window_title_contains: task.window_title_filter } : {}),
-            ...(typeof task.window_index === 'number' ? { window_index: task.window_index } : {}),
-          },
+          { action: 'check_idle', ...buildWindowFilter(task.window_title_filter, task.window_index) },
           5000,
         );
         if (!check.ok || !check.result) {

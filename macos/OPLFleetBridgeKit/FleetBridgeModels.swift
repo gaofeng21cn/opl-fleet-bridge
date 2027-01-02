@@ -519,10 +519,7 @@ public struct FleetBridgeDispatchItem: Codable, Equatable, Identifiable, Sendabl
     }
 
     public func liveElapsedSeconds(now: Date = Date()) -> Int? {
-        let f1 = ISO8601DateFormatter()
-        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let date = f1.date(from: startedAt) ?? ISO8601DateFormatter().date(from: startedAt)
-        guard let date else { return nil }
+        guard let date = FleetGPUDateParser.parseISO8601(startedAt) else { return nil }
         return max(0, Int(now.timeIntervalSince(date)))
     }
 

@@ -13,8 +13,15 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static STOP_DAEMON: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_stop_signal(_: libc::c_int) {
+    STOP_DAEMON.store(true, Ordering::SeqCst);
+}
 
 const MAX_COOKIES_BYTES: u64 = 16 * 1024 * 1024;
 const ONE_HOUR_SECS: i64 = 3600;
@@ -746,6 +753,74 @@ fn now_unix_secs() -> i64 {
         .as_secs() as i64
 }
 
+fn format_iso8601_utc(unix_secs: i64) -> String {
+    let secs = unix_secs.max(0);
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let hour = tod / 3_600;
+    let minute = (tod % 3_600) / 60;
+    let second = tod % 60;
+    // Howard Hinnant's civil_from_days (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn run_slot_daemon(home: &Path, state_dir: &Path, once: bool) {
+    let slot_path = state_dir.join("slots/agent.json");
+    let pid = process::id();
+    let mut scanner = SessionScanner::default();
+    if !once {
+        STOP_DAEMON.store(false, Ordering::SeqCst);
+        unsafe {
+            libc::signal(libc::SIGTERM, handle_stop_signal as *const () as usize);
+            libc::signal(libc::SIGINT, handle_stop_signal as *const () as usize);
+        }
+    }
+    loop {
+        let ts = now_unix_secs();
+        let agent = scanner.scan_once(home, ts);
+        let envelope = json!({
+            "schema": "opl.fleet.bridge.slot.v1",
+            "slotId": "agent",
+            "pid": pid,
+            "priority": 80,
+            "canLead": false,
+            "appName": "OPL Fleet Bridge",
+            "updatedAt": format_iso8601_utc(ts),
+            "agent": agent
+        });
+        let _ = atomic_write_json(&slot_path, &envelope);
+        if once {
+            return;
+        }
+        for _ in 0..30 {
+            if STOP_DAEMON.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if STOP_DAEMON.load(Ordering::SeqCst) {
+            if let Ok(raw) = fs::read_to_string(&slot_path) {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    if v.get("pid").and_then(Value::as_u64) == Some(u64::from(pid)) {
+                        let _ = fs::remove_file(&slot_path);
+                    }
+                }
+            }
+            return;
+        }
+    }
+}
+
 fn main() {
     unsafe {
         libc::umask(0o077);
@@ -792,23 +867,8 @@ fn main() {
             let state_dir = env::var("OPL_FLEET_BRIDGE_STATE_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| home.join(".local/state/opl-fleet/bridge"));
-            let slot_path = state_dir.join("slots/agent.json");
-            let mut scanner = SessionScanner::default();
-            loop {
-                let agent = scanner.scan_once(&home, now_unix_secs());
-                let envelope = json!({
-                    "schema": "opl.fleet.bridge.slot.v1",
-                    "slotId": "agent",
-                    "pid": process::id(),
-                    "priority": 80,
-                    "canLead": false,
-                    "appName": "OPL Fleet Bridge",
-                    "updatedAt": now_unix_secs(),
-                    "agent": agent
-                });
-                let _ = atomic_write_json(&slot_path, &envelope);
-                thread::sleep(Duration::from_secs(3));
-            }
+            let once = args.iter().any(|a| a == "--once");
+            run_slot_daemon(&home, &state_dir, once);
         }
         _ => {
             eprintln!("Usage: opl-fuel-core <parse-cookies|parse-gemini-graphql|scan-sessions|--slot-daemon|--version>");
@@ -913,6 +973,29 @@ mod tests {
         assert_eq!(snap1["windows"]["oneMinute"]["totalTokens"], 150);
         let snap2 = scanner.scan_once(&tmp, ts + 11);
         assert_eq!(snap2["windows"]["oneMinute"]["totalTokens"], 150);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_slot_daemon_once_writes_0600_iso8601_envelope() {
+        assert_eq!(format_iso8601_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_iso8601_utc(1_798_862_400), "2027-01-02T04:00:00Z");
+        let tmp = env::temp_dir().join(format!("opl-fuel-slot-{}", process::id()));
+        let home = tmp.join("home");
+        let state = tmp.join("state");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&home).unwrap();
+        run_slot_daemon(&home, &state, true);
+        let slot_path = state.join("slots/agent.json");
+        let mode = fs::metadata(&slot_path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&slot_path).unwrap()).unwrap();
+        assert_eq!(doc["schema"], "opl.fleet.bridge.slot.v1");
+        assert_eq!(doc["slotId"], "agent");
+        assert_eq!(doc["pid"], process::id());
+        let updated = doc["updatedAt"].as_str().unwrap();
+        assert!(updated.contains('T') && updated.ends_with('Z'));
+        assert!(doc["agent"].is_object());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

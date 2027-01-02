@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { findBinary, privateDirectory, readPrivateJson, writePrivateJson } from "../runtime.js";
+import { findBinary } from "../runtime.js";
 import { resolveMacProxyEnv } from "../shellenv.js";
 import { LinkError, array, fields, string, threadNotFound, type CanonicalThread, type ConversationTurn, type Fields, type HarnessDescriptor, type ThreadQuery, type TurnInput } from "../types.js";
-import { AdapterEvents, WORKSPACE_CAPABILITIES, queryThreads, threadFields } from "./common.js";
+import { AdapterEvents, ArchiveOverrideStore, WORKSPACE_CAPABILITIES, queryThreads, threadFields, timestamp } from "./common.js";
 import { classifyClaudeResult, type StructuredFailure } from "./failure.js";
 import { killProcessTree, OwnerRpc } from "./process.js";
 
@@ -37,12 +37,6 @@ function contentText(value: unknown): string {
   return array(value).map(item => string(fields(item).text) || contentText(fields(item).content)).filter(Boolean).join("\n");
 }
 
-function timestamp(value: unknown): number {
-  if (typeof value === "number" && Number.isFinite(value)) return value > 1e11 ? value / 1000 : value;
-  if (typeof value === "string") { const parsed = Date.parse(value); if (Number.isFinite(parsed)) return parsed / 1000; }
-  return 0;
-}
-
 function titleFrom(prompt: string, fallback: string) { return prompt.trim().split("\n", 1)[0]?.slice(0, 120) || fallback; }
 
 export class ClaudeAdapter extends AdapterEvents {
@@ -51,8 +45,7 @@ export class ClaudeAdapter extends AdapterEvents {
   private readonly options: ClaudeOptions;
   private readonly threads = new Map<string, CanonicalThread>();
   private readonly active = new Map<string, ClaudeTurn>();
-  private readonly archived = new Map<string, boolean>();
-  private archiveLoaded?: Promise<void>;
+  private readonly archiveStore: ArchiveOverrideStore;
   private binary?: string;
   private projectsFound = false;
   private stopped = false;
@@ -64,24 +57,11 @@ export class ClaudeAdapter extends AdapterEvents {
     this.options = options;
     this.home = options.home ?? options.env?.HOME ?? homedir();
     this.projects = join(this.home, ".claude", "projects");
+    this.archiveStore = new ArchiveOverrideStore(options.dataDir ? join(options.dataDir, "claude-archive.json") : undefined);
   }
   private get env() { return this.options.env ?? process.env; }
   private get approvalMode() { return this.options.approvalMode === "manual" ? "manual" : "auto"; }
   setApprovalMode(mode: "auto" | "manual") { this.options.approvalMode = mode; }
-  private archivePath() { return this.options.dataDir ? join(this.options.dataDir, "claude-archive.json") : undefined; }
-  private async loadArchive() {
-    if (this.archiveLoaded) return this.archiveLoaded;
-    this.archiveLoaded = (async () => {
-      const path = this.archivePath(); if (!path) return;
-      const value = fields(await readPrivateJson(path).catch(() => ({})));
-      for (const [id, archived] of Object.entries(value)) if (typeof archived === "boolean") this.archived.set(id, archived);
-    })();
-    return this.archiveLoaded;
-  }
-  private async saveArchive() {
-    const path = this.archivePath(); if (!path) return;
-    await privateDirectory(this.options.dataDir!); await writePrivateJson(path, Object.fromEntries(this.archived));
-  }
   descriptor = (): HarnessDescriptor => ({ id: "claude", kind: "claude", name: "Claude Code", mode: this.binary ? "readwrite" : "readonly",
     online: Boolean(this.binary) || this.projectsFound, optional: true, statusDetail: this.statusDetail,
     capabilities: this.binary ? [...CAPABILITIES] : ["listThreads", "readThread", "setArchived", ...WORKSPACE_CAPABILITIES] });
@@ -93,7 +73,7 @@ export class ClaudeAdapter extends AdapterEvents {
     else if (!this.binary) this.statusDetail = "Claude Code CLI not found, local history available";
     return { binary: this.binary ?? null, found: this.projectsFound, home: this.projects };
   }
-  async start() { this.stopped = false; await this.loadArchive(); await this.detect(); }
+  async start() { this.stopped = false; await this.archiveStore.load(); await this.detect(); }
   async stop() {
     this.stopped = true;
     const active = [...this.active.values()]; this.active.clear();
@@ -137,15 +117,15 @@ export class ClaudeAdapter extends AdapterEvents {
       const at = timestamp(row.timestamp); if (at) createdAt = Math.min(createdAt || at, at);
     }
     const updatedAt = rows.reduce((latest, row) => Math.max(latest, timestamp(row.timestamp)), createdAt);
-    return threadFields({ id, name: title, title, preview, cwd, workspace: cwd, createdAt, updatedAt, turns, archived: this.archived.get(id) === true }, this.descriptor());
+    return threadFields({ id, name: title, title, preview, cwd, workspace: cwd, createdAt, updatedAt, turns, archived: this.archiveStore.map.get(id) === true }, this.descriptor());
   }
 
   async listThreads(query: ThreadQuery = {}) {
-    await this.loadArchive();
+    await this.archiveStore.load();
     const files = await this.historyFiles(); const rows = await Promise.all(files.map(path => this.parseHistory(path)));
     const merged = new Map<string, CanonicalThread>();
     for (const row of rows) if (row) merged.set(row.id, row);
-    for (const [id, thread] of this.threads) merged.set(id, { ...thread, archived: this.archived.get(id) ?? thread.archived });
+    for (const [id, thread] of this.threads) merged.set(id, { ...thread, archived: this.archiveStore.map.get(id) ?? thread.archived });
     return { data: queryThreads([...merged.values()], query) };
   }
   async readThread(id: string) {
@@ -226,7 +206,13 @@ export class ClaudeAdapter extends AdapterEvents {
   }
   async interruptTurn(threadId: string, turnId: string) { const current = this.active.get(threadId); if (!current || current.turn.id !== turnId) throw new LinkError("link_turn_not_active", "This turn is no longer running", 409); await killProcessTree(current.rpc.child); this.finish(current, undefined); return { threadId, turnId, accepted: true }; }
   async readModels() { return { data: this.models.length ? this.models : DEFAULT_MODELS.map(model => ({ id: model, model, name: model })) }; }
-  async setArchived(threadId: string, archived: boolean) { await this.loadArchive(); this.archived.set(threadId, archived); await this.saveArchive(); const thread = this.threads.get(threadId); if (thread) thread.archived = archived; this.publish(archived ? "thread/archived" : "thread/unarchived", { threadId }); return { threadId, archived }; }
+  async setArchived(threadId: string, archived: boolean) {
+    await this.archiveStore.set(threadId, archived);
+    const thread = this.threads.get(threadId);
+    if (thread) thread.archived = archived;
+    this.publish(archived ? "thread/archived" : "thread/unarchived", { threadId });
+    return { threadId, archived };
+  }
   async probeHealth() {
     const binary = await findBinary(this.env.OPL_CLAUDE_BIN || "claude", this.env);
     if (!binary) return { installed: false, handshakeOk: false, authState: "unknown" as const, version: null, detail: "claude CLI not found" };

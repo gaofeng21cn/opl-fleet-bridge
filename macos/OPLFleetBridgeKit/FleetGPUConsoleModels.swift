@@ -1522,15 +1522,24 @@ public struct FleetConsoleLogEntry: Equatable, Identifiable, Sendable {
 // MARK: - ISO-8601 Helper
 
 public enum FleetGPUDateParser {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static let fractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    nonisolated(unsafe) private static let basicFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
     public static func parseISO8601(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let f1 = ISO8601DateFormatter()
-        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f1.date(from: trimmed) { return d }
-        let f2 = ISO8601DateFormatter()
-        f2.formatOptions = [.withInternetDateTime]
-        return f2.date(from: trimmed)
+        lock.lock()
+        defer { lock.unlock() }
+        return fractionalFormatter.date(from: trimmed) ?? basicFormatter.date(from: trimmed)
     }
 }
 

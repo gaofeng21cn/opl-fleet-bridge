@@ -101,6 +101,10 @@ function parseCrossDeskMode(value: unknown): CrossDeskSidecarMode {
   if (value === "auto" || value === "embedded" || value === "legacy") return value;
   throw new LinkError("invalid_link_request", "mode must be auto, embedded, or legacy");
 }
+function crossdeskRoleLabel(cd: { managed?: boolean; connected?: boolean; running?: boolean; legacyPreserved?: boolean; installed?: boolean }): string {
+  if (cd.managed) return cd.connected ? "sidecar connected" : cd.running ? "sidecar starting" : "sidecar stopped";
+  return cd.legacyPreserved ? "legacy preserved" : cd.installed ? "installed" : "not-installed";
+}
 function makeHarnesses(ids: string[], cwd: string, dataDir?: string, options: { env?: NodeJS.ProcessEnv; approvalMode?: "auto" | "manual" } = {}) {
   return ids.map(id => {
     if (id === "codex") return new CodexAdapter({ cwd, env: options.env, approvalMode: options.approvalMode });
@@ -447,6 +451,10 @@ async function start(config: Config) {
     mutations = result.then(() => {}, () => {});
     return result;
   }
+  const rememberDeskGrant = (token?: string, origin?: string) => {
+    if (!token) return;
+    pendingDeskGrant = { token, expiresAt: Date.now() + 110_000, ...(origin ? { origin } : {}) };
+  };
   async function authorizeAccount(request: Fields) {
     if (request.mode === "sign_out") {
       await internet?.signOut();
@@ -469,13 +477,7 @@ async function start(config: Config) {
         ...(reused.email ? { accountEmail: reused.email } : {}),
       });
       await internet.enable();
-      if (reused.deskGrantToken) {
-        pendingDeskGrant = {
-          token: reused.deskGrantToken,
-          expiresAt: Date.now() + 110_000,
-          ...(reused.deskGrantOrigin ? { origin: reused.deskGrantOrigin } : {}),
-        };
-      }
+      rememberDeskGrant(reused.deskGrantToken, reused.deskGrantOrigin);
       return {
         status: "signed_in",
         ...(reused.email ? { email: reused.email } : {}),
@@ -494,13 +496,7 @@ async function start(config: Config) {
     await internet.installEnrollment(login.credentials);
     await updateSettings({ remoteEnabled: true, accountEmail: login.email });
     await internet.enable();
-    if (login.deskGrantToken) {
-      pendingDeskGrant = {
-        token: login.deskGrantToken,
-        expiresAt: Date.now() + 110_000,
-        ...(login.deskGrantOrigin ? { origin: login.deskGrantOrigin } : {}),
-      };
-    }
+    rememberDeskGrant(login.deskGrantToken, login.deskGrantOrigin);
     return {
       status: "signed_in",
       email: login.email,
@@ -1075,14 +1071,9 @@ export async function main(args = process.argv.slice(2)) {
           if (info.serverHost) console.log("Server " + info.serverHost + (info.apiServer ? " · API " + info.apiServer : ""));
           console.log("Managed password " + (info.hasManagedPassword ? "configured" : "none"));
           if (info.crossdesk) {
-            const role = info.crossdesk.managed
-              ? (info.crossdesk.connected ? "sidecar connected" : info.crossdesk.running ? "sidecar starting" : "sidecar stopped")
-              : info.crossdesk.legacyPreserved
-                ? "legacy preserved"
-                : info.crossdesk.installed ? "installed" : "not-installed";
             console.log(
               "CrossDesk "
-              + role
+              + crossdeskRoleLabel(info.crossdesk)
               + (info.crossdesk.selfHosted && info.crossdesk.serverHost ? ` · ${info.crossdesk.serverHost}:${info.crossdesk.serverPort ?? 443}` : "")
               + (info.crossdesk.deviceId ? ` · ID ${info.crossdesk.deviceId}` : ""),
             );
@@ -1167,11 +1158,8 @@ export async function main(args = process.argv.slice(2)) {
         const result = (liveStatus ?? await readCrossDeskStatus({ dataDir: directory, includeSecret })) as Awaited<ReturnType<typeof readCrossDeskStatus>>;
         if (values.json) json(result);
         else {
-          const stateLabel = result.managed
-            ? (result.connected ? "sidecar connected" : result.running ? "sidecar running" : "sidecar stopped")
-            : result.legacyPreserved ? "legacy preserved" : result.installed ? "installed" : "not-installed";
           console.log(
-            "CrossDesk " + stateLabel
+            "CrossDesk " + crossdeskRoleLabel(result)
             + (result.serverHost ? ` · ${result.serverHost}:${result.serverPort ?? 443}` : "")
             + (result.deviceId ? ` · ID ${result.deviceId}` : ""),
           );

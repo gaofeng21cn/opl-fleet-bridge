@@ -1,10 +1,11 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, mkdir, open, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname, join, posix as posixPath, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gunzipSync, inflateRawSync, zstdDecompressSync } from "node:zlib";
+import { atomicWriteFile, cleanString as cleanStr, isPidAlive } from "./crossdesk-shared.js";
 import { errorCode, privateDirectory, readPrivateJson, writePrivateJson } from "./runtime.js";
 import { isRecord, LinkError } from "./types.js";
 
@@ -122,21 +123,6 @@ const UPSTREAM_FALLBACK_ENTRIES: Record<CrossDeskPlatformKey, {
     sha256: "d082dd53b5f23eab1dd4d8defe6668729ec32311c795c67f97f6f62ab11fe5da",
   },
 };
-
-function cleanStr(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return errorCode(error) === "EPERM";
-  }
-}
 
 export function resolveCrossDeskPlatformKey(
   platform: NodeJS.Platform = process.platform,
@@ -288,24 +274,7 @@ async function writeExtractedFile(destRoot: string, relPosixPath: string, data: 
   if (!target.startsWith(rootPrefix)) {
     throw new LinkError("crossdesk_archive_unsafe_path", `Rejected unsafe archive path: ${relPosixPath}`, 502);
   }
-  await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-  const mode = executable ? 0o755 : 0o644;
-  const tempPath = `${target}.${randomUUID()}.tmp`;
-  try {
-    const fh = await open(tempPath, "wx", mode);
-    try {
-      await fh.writeFile(data);
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-    await rename(tempPath, target);
-    if (process.platform !== "win32" && executable) {
-      await chmod(target, 0o755);
-    }
-  } finally {
-    await rm(tempPath, { force: true }).catch(() => {});
-  }
+  await atomicWriteFile(target, data, { mode: executable ? 0o755 : 0o644, ensureExecOnPosix: executable });
 }
 
 function parseOctalField(buf: Buffer, start: number, length: number): number {
@@ -867,20 +836,7 @@ export class CrossDeskInstaller {
   }
 
   private async writeLockAtomically(record: InstallLockRecord): Promise<void> {
-    const lockPath = this.lockFilePath();
-    const tempPath = `${lockPath}.${randomUUID()}.tmp`;
-    try {
-      const fh = await open(tempPath, "wx", 0o600);
-      try {
-        await fh.writeFile(`${JSON.stringify(record)}\n`, "utf8");
-        await fh.sync();
-      } finally {
-        await fh.close();
-      }
-      await rename(tempPath, lockPath);
-    } finally {
-      await rm(tempPath, { force: true }).catch(() => {});
-    }
+    await atomicWriteFile(this.lockFilePath(), `${JSON.stringify(record)}\n`);
   }
 
   private async readLockRecord(): Promise<InstallLockRecord | undefined> {

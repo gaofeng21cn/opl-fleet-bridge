@@ -1,13 +1,19 @@
 import { execFile as execFileCallback } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { homedir, hostname, tmpdir } from "node:os";
-import { dirname, join, posix as posixPath } from "node:path";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { findBinary, privateDirectory, readPrivateJson, writePrivateJson } from "./runtime.js";
 import { LinkError, fields, isRecord, required } from "./types.js";
 import type { CrossDeskInstallState } from "./crossdesk-installer.js";
+import {
+  atomicWriteFile,
+  cleanString,
+  findDesktopBinary,
+  resolvePlatformConfigPath,
+  upsertIniSectionFile,
+} from "./crossdesk-shared.js";
 import {
   DEFAULT_CROSSDESK_HOST,
   DEFAULT_CROSSDESK_PORT,
@@ -21,7 +27,6 @@ import {
   readCrossDeskSidecarStatusFile,
   resolveCrossDeskConfigPath,
   resolveCrossDeskSidecarDir,
-  windowsPathToWsl,
   writeCrossDeskIni,
   type CrossDeskPermissions,
   type CrossDeskSidecarMode,
@@ -182,12 +187,6 @@ export interface ParsedRustDesk2Config {
   verificationMethod?: string;
 }
 
-function cleanString(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed ? trimmed : undefined;
-}
-
 function normalizeDeviceId(raw: unknown): string | undefined {
   const value = cleanString(raw);
   if (!value) return undefined;
@@ -227,38 +226,17 @@ export async function resolveRustDeskConfigDir(options: {
   env?: NodeJS.ProcessEnv;
   home?: string;
 } = {}): Promise<string> {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const resolvedHome = options.home ?? (cleanString(env.HOME) || homedir());
-
-  if (platform === "darwin") {
-    return join(resolvedHome, "Library", "Preferences", "com.carriez.RustDesk");
-  }
-  if (platform === "win32") {
-    const appData = cleanString(env.APPDATA) ?? join(resolvedHome, "AppData", "Roaming");
-    return join(appData, "RustDesk", "config");
-  }
-  if (isWsl(platform, env)) {
-    const overrideAppData = cleanString(env.OPL_WINDOWS_APPDATA);
-    const convertedOverride = overrideAppData ? windowsPathToWsl(overrideAppData) : undefined;
-    if (convertedOverride) {
-      return posixPath.join(convertedOverride, "RustDesk", "config");
-    }
-    try {
-      const { stdout } = await execFile("cmd.exe", ["/c", "echo", "%APPDATA%"], { timeout: 3000, windowsHide: true, env });
-      const rawAppData = cleanString(stdout.split(/\r?\n/)[0]);
-      if (rawAppData && !rawAppData.includes("%APPDATA%")) {
-        const wslAppData = windowsPathToWsl(rawAppData);
-        if (wslAppData && existsSync(posixPath.dirname(wslAppData))) {
-          return posixPath.join(wslAppData, "RustDesk", "config");
-        }
-      }
-    } catch {
-      // Fall back to Linux XDG config path if cmd.exe is unavailable in WSL.
-    }
-  }
-  const configHome = cleanString(env.XDG_CONFIG_HOME) ?? join(resolvedHome, ".config");
-  return join(configHome, "rustdesk");
+  return resolvePlatformConfigPath({
+    ...options,
+    macParts: ["Library", "Preferences", "com.carriez.RustDesk"],
+    winEnvKey: "APPDATA",
+    winFallbackParts: ["AppData", "Roaming"],
+    winSubParts: ["RustDesk", "config"],
+    wslOverrideEnv: "OPL_WINDOWS_APPDATA",
+    xdgEnvKey: "XDG_CONFIG_HOME",
+    xdgFallbackRel: ".config",
+    linuxSubParts: ["rustdesk"],
+  });
 }
 
 async function resolveTomlPaths(options: {
@@ -326,93 +304,42 @@ export async function writeRustDesk2Config(
     verificationMethod?: string;
   },
 ): Promise<void> {
-  const existing = await readFile(filePath, "utf8").catch(() => "");
   const cleanHost = sanitizeTomlSingleQuoted(serverHost.trim());
   const cleanRelay = sanitizeTomlSingleQuoted((relayHost || serverHost).trim());
   const cleanApi = sanitizeTomlSingleQuoted(apiServer.trim());
   const cleanKey = sanitizeTomlSingleQuoted(key.trim());
   const cleanVerif = sanitizeTomlSingleQuoted(verificationMethod.trim() || "use-both-passwords");
-
-  const lines = existing ? existing.replace(/\r\n/g, "\n").split("\n") : [];
-  while (lines.length > 0 && lines.at(-1) === "") lines.pop();
-
-  const firstSectionIdx = lines.findIndex(line => /^\[[^\]]+\]\s*$/.test(line.trim()));
-  const topLines = firstSectionIdx === -1 ? [...lines] : lines.slice(0, firstSectionIdx);
-  const restLines = firstSectionIdx === -1 ? [] : lines.slice(firstSectionIdx);
-
-  let foundRendezvous = false;
-  let hasNatType = false;
-  let hasSerial = false;
-  const nextTopLines = topLines.map(line => {
-    const trimmed = line.trim();
-    const kv = /^([A-Za-z0-9_-]+)\s*=/.exec(trimmed);
-    if (!kv) return line;
-    if (kv[1] === "rendezvous_server") {
-      foundRendezvous = true;
-      return `rendezvous_server = '${cleanHost}:21116'`;
-    }
-    if (kv[1] === "nat_type") hasNatType = true;
-    if (kv[1] === "serial") hasSerial = true;
-    return line;
+  await upsertIniSectionFile(filePath, {
+    sectionHeader: "[options]",
+    managedEntries: [
+      ["custom-rendezvous-server", `'${cleanHost}'`],
+      ["relay-server", `'${cleanRelay}'`],
+      ["api-server", `'${cleanApi}'`],
+      ["key", `'${cleanKey}'`],
+      ["verification-method", `'${cleanVerif}'`],
+    ],
+    extractKey: line => /^([A-Za-z0-9_-]+)\s*=/.exec(line.trim())?.[1],
+    transformTopLines: topLines => {
+      let foundRendezvous = false;
+      let hasNatType = false;
+      let hasSerial = false;
+      const next = topLines.map(line => {
+        const kv = /^([A-Za-z0-9_-]+)\s*=/.exec(line.trim());
+        if (!kv) return line;
+        if (kv[1] === "rendezvous_server") {
+          foundRendezvous = true;
+          return `rendezvous_server = '${cleanHost}:21116'`;
+        }
+        if (kv[1] === "nat_type") hasNatType = true;
+        if (kv[1] === "serial") hasSerial = true;
+        return line;
+      });
+      if (!foundRendezvous) next.unshift(`rendezvous_server = '${cleanHost}:21116'`);
+      if (!hasNatType) next.push("nat_type = 1");
+      if (!hasSerial) next.push("serial = 0");
+      return next;
+    },
   });
-  if (!foundRendezvous) nextTopLines.unshift(`rendezvous_server = '${cleanHost}:21116'`);
-  if (!hasNatType) nextTopLines.push("nat_type = 1");
-  if (!hasSerial) nextTopLines.push("serial = 0");
-
-  const managedOptions: Array<[string, string]> = [
-    ["custom-rendezvous-server", `'${cleanHost}'`],
-    ["relay-server", `'${cleanRelay}'`],
-    ["api-server", `'${cleanApi}'`],
-    ["key", `'${cleanKey}'`],
-    ["verification-method", `'${cleanVerif}'`],
-  ];
-  const managedMap = new Map(managedOptions);
-
-  const optionsStart = restLines.findIndex(line => line.trim().toLowerCase() === "[options]");
-  let nextRestLines: string[];
-  if (optionsStart === -1) {
-    nextRestLines = [
-      ...restLines,
-      ...(restLines.length > 0 ? [""] : []),
-      "[options]",
-      ...managedOptions.map(([k, v]) => `${k} = ${v}`),
-    ];
-  } else {
-    let optionsEnd = restLines.findIndex((line, idx) => idx > optionsStart && /^\[[^\]]+\]\s*$/.test(line.trim()));
-    if (optionsEnd === -1) optionsEnd = restLines.length;
-    const seen = new Set<string>();
-    const before = restLines.slice(0, optionsStart + 1);
-    const body = restLines.slice(optionsStart + 1, optionsEnd).map(line => {
-      const kv = /^([A-Za-z0-9_-]+)\s*=/.exec(line.trim());
-      if (kv && managedMap.has(kv[1])) {
-        seen.add(kv[1]);
-        return `${kv[1]} = ${managedMap.get(kv[1])}`;
-      }
-      return line;
-    });
-    while (body.length > 0 && body.at(-1) === "") body.pop();
-    for (const [k, v] of managedOptions) {
-      if (!seen.has(k)) body.push(`${k} = ${v}`);
-    }
-    const after = restLines.slice(optionsEnd);
-    nextRestLines = [...before, ...body, ...(after.length > 0 ? ["", ...after] : [])];
-  }
-
-  const output = [...nextTopLines, "", ...nextRestLines].join("\n") + "\n";
-  await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
-  const tempPath = `${filePath}.${randomUUID()}.tmp`;
-  try {
-    const file = await open(tempPath, "wx", 0o600);
-    try {
-      await file.writeFile(output, "utf8");
-      await file.sync();
-    } finally {
-      await file.close();
-    }
-    await rename(tempPath, filePath);
-  } finally {
-    await rm(tempPath, { force: true });
-  }
 }
 
 /** Encode RustDesk server config JSON into reversed unpadded base64 format. */
@@ -446,23 +373,14 @@ export async function findRustDeskBinary(options: {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
 } = {}): Promise<string | undefined> {
-  const env = options.env ?? process.env;
-  const platform = options.platform ?? process.platform;
-  const explicit = cleanString(env.OPL_RUSTDESK_BIN);
-  if (explicit) return findBinary(explicit, env);
-  if (platform === "darwin") {
-    const macBinary = await findBinary("/Applications/RustDesk.app/Contents/MacOS/RustDesk", env);
-    if (macBinary) return macBinary;
-  } else if (platform === "win32") {
-    const winBinary = await findBinary("C:\\Program Files\\RustDesk\\rustdesk.exe", env);
-    if (winBinary) return winBinary;
-  } else if (isWsl(platform, env)) {
-    const wslWinBin = "/mnt/c/Program Files/RustDesk/rustdesk.exe";
-    try {
-      if ((await stat(wslWinBin)).isFile()) return wslWinBin;
-    } catch { /* Fall through to native PATH lookup. */ }
-  }
-  return findBinary("rustdesk", env);
+  return findDesktopBinary({
+    ...options,
+    explicitEnvKey: "OPL_RUSTDESK_BIN",
+    macPath: "/Applications/RustDesk.app/Contents/MacOS/RustDesk",
+    winPath: "C:\\Program Files\\RustDesk\\rustdesk.exe",
+    wslPath: "/mnt/c/Program Files/RustDesk/rustdesk.exe",
+    binName: "rustdesk",
+  });
 }
 
 async function runRustDeskCli(
@@ -516,13 +434,7 @@ export async function applyRustDeskPasswordElevated({
   ].join("\n");
 
   try {
-    const file = await open(tmpPath, "wx", 0o600);
-    try {
-      await file.writeFile(password, "utf8");
-      await file.sync();
-    } finally {
-      await file.close();
-    }
+    await atomicWriteFile(tmpPath, password, { mode: 0o600 });
 
     const { stdout, stderr } = await execFile("/usr/bin/osascript", ["-e", script, tmpPath, binary], {
       timeout: 60_000,
@@ -589,6 +501,93 @@ async function readStoredDesktopState(dataDir: string): Promise<Partial<DesktopC
     // Fail-open when desktop.json is missing or invalid; fresh configuration will rewrite it.
   }
   return undefined;
+}
+
+function buildNextDesktopState(
+  stored: Partial<DesktopConfigState> | undefined,
+  patch: Partial<DesktopConfigState> = {},
+): DesktopConfigState {
+  const merged: DesktopConfigState = {
+    schema: DESKTOP_STATE_SCHEMA,
+    protocol: "rustdesk",
+    serverHost: cleanString(stored?.serverHost) ?? DEFAULT_CROSSDESK_HOST,
+    relayHost: cleanString(stored?.relayHost) ?? DEFAULT_CROSSDESK_HOST,
+    apiServer: cleanString(stored?.apiServer) ?? DEFAULT_DESK_ORIGIN,
+    key: cleanString(stored?.key) ?? "",
+    configString: cleanString(stored?.configString) ?? "",
+    deskUrl: cleanString(stored?.deskUrl) ?? DEFAULT_DESK_URL,
+    ...(stored?.deviceId ? { deviceId: stored.deviceId } : {}),
+    ...(typeof stored?.password === "string" && stored.password ? { password: stored.password } : {}),
+    ...(stored?.cliApplied !== undefined ? { cliApplied: stored.cliApplied } : {}),
+    ...(stored?.tomlApplied !== undefined ? { tomlApplied: stored.tomlApplied } : {}),
+    ...(stored?.passwordApplied !== undefined ? { passwordApplied: stored.passwordApplied } : {}),
+    ...(stored?.configApplied !== undefined ? { configApplied: stored.configApplied } : {}),
+    ...(stored?.autoConfigured !== undefined ? { autoConfigured: stored.autoConfigured } : {}),
+    ...(stored?.rustdeskConfigPath ? { rustdeskConfigPath: stored.rustdeskConfigPath } : {}),
+    ...(stored?.linkHostId ? { linkHostId: stored.linkHostId } : {}),
+    ...(typeof stored?.crossdeskEnabled === "boolean" ? { crossdeskEnabled: stored.crossdeskEnabled } : {}),
+    ...(stored?.crossdeskDeviceId ? { crossdeskDeviceId: stored.crossdeskDeviceId } : {}),
+    ...(isValidCrossDeskPassword(stored?.crossdeskPassword) ? { crossdeskPassword: stored!.crossdeskPassword } : {}),
+    ...(stored?.crossdeskSidecarMode ? { crossdeskSidecarMode: stored.crossdeskSidecarMode } : {}),
+    ...(cleanString(stored?.deskSyncToken) ? { deskSyncToken: cleanString(stored?.deskSyncToken) } : {}),
+    ...(cleanString(stored?.deskSyncTokenExpiresAt) ? { deskSyncTokenExpiresAt: cleanString(stored?.deskSyncTokenExpiresAt) } : {}),
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  };
+  for (const key of Object.keys(merged) as Array<keyof DesktopConfigState>) {
+    if (merged[key] === undefined) delete merged[key];
+  }
+  return merged;
+}
+
+async function writeDesktopState(
+  dataDir: string,
+  stored: Partial<DesktopConfigState> | undefined,
+  patch: Partial<DesktopConfigState>,
+): Promise<string> {
+  const stateFile = join(dataDir, DESKTOP_STATE_FILE);
+  await privateDirectory(dataDir);
+  await writePrivateJson(stateFile, buildNextDesktopState(stored, patch));
+  return stateFile;
+}
+
+async function postDeskJson(
+  deskOrigin: string,
+  pathname: string,
+  token: string,
+  body: Record<string, unknown>,
+  fetchImplementation: typeof fetch,
+): Promise<{ ok: true; status: number; data: Record<string, unknown> } | { ok: false; status?: number; warning: string }> {
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(deskOrigin);
+  } catch {
+    return { ok: false, warning: "Invalid deskOrigin URL" };
+  }
+  if (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") {
+    return { ok: false, warning: "Invalid deskOrigin protocol" };
+  }
+  try {
+    const response = await fetchImplementation(parsedOrigin.origin + pathname, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+      headers: {
+        accept: "application/json",
+        "content-type": "application/json",
+        authorization: "Bearer " + token,
+      },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => undefined);
+    await response.body?.cancel().catch(() => {});
+    if (!response.ok) {
+      return { ok: false, status: response.status, warning: `Desk request returned HTTP ${response.status}` };
+    }
+    return { ok: true, status: response.status, data: isRecord(data) ? data : {} };
+  } catch (error) {
+    return { ok: false, warning: error instanceof Error ? error.message : "Desk request failed" };
+  }
 }
 
 /** Validate and normalize an HTTPS (or loopback HTTP) OPL Desk origin. */
@@ -729,49 +728,15 @@ export async function saveCrossDeskState(
   },
 ): Promise<void> {
   const stored = await readStoredDesktopState(dataDir);
-  const stateFile = join(dataDir, DESKTOP_STATE_FILE);
-  const linkHostId = cleanString(patch.linkHostId) ?? cleanString(stored?.linkHostId);
-  const crossdeskEnabled = typeof patch.crossdeskEnabled === "boolean"
-    ? patch.crossdeskEnabled
-    : typeof stored?.crossdeskEnabled === "boolean"
-      ? stored.crossdeskEnabled
-      : undefined;
-  const crossdeskDeviceId = normalizeDeviceId(patch.crossdeskDeviceId) ?? normalizeDeviceId(stored?.crossdeskDeviceId);
-  const crossdeskPassword = isValidCrossDeskPassword(patch.crossdeskPassword)
-    ? patch.crossdeskPassword
-    : isValidCrossDeskPassword(stored?.crossdeskPassword)
-      ? stored!.crossdeskPassword
-      : undefined;
-  const crossdeskSidecarMode = patch.crossdeskSidecarMode ?? stored?.crossdeskSidecarMode;
-
-  const nextState: DesktopConfigState = {
-    schema: DESKTOP_STATE_SCHEMA,
-    protocol: "rustdesk",
-    serverHost: cleanString(stored?.serverHost) ?? DEFAULT_CROSSDESK_HOST,
-    relayHost: cleanString(stored?.relayHost) ?? DEFAULT_CROSSDESK_HOST,
-    apiServer: cleanString(stored?.apiServer) ?? DEFAULT_DESK_ORIGIN,
-    key: cleanString(stored?.key) ?? "",
-    configString: cleanString(stored?.configString) ?? "",
-    deskUrl: cleanString(stored?.deskUrl) ?? DEFAULT_DESK_URL,
-    ...(stored?.deviceId ? { deviceId: stored.deviceId } : {}),
-    ...(typeof stored?.password === "string" && stored.password ? { password: stored.password } : {}),
-    ...(stored?.cliApplied !== undefined ? { cliApplied: stored.cliApplied } : {}),
-    ...(stored?.tomlApplied !== undefined ? { tomlApplied: stored.tomlApplied } : {}),
-    ...(stored?.passwordApplied !== undefined ? { passwordApplied: stored.passwordApplied } : {}),
-    ...(stored?.configApplied !== undefined ? { configApplied: stored.configApplied } : {}),
-    ...(stored?.autoConfigured !== undefined ? { autoConfigured: stored.autoConfigured } : {}),
-    ...(stored?.rustdeskConfigPath ? { rustdeskConfigPath: stored.rustdeskConfigPath } : {}),
-    ...(linkHostId ? { linkHostId } : {}),
-    ...(crossdeskEnabled !== undefined ? { crossdeskEnabled } : {}),
-    ...(crossdeskDeviceId ? { crossdeskDeviceId } : {}),
-    ...(crossdeskPassword ? { crossdeskPassword } : {}),
-    ...(crossdeskSidecarMode ? { crossdeskSidecarMode } : {}),
-    ...(cleanString(stored?.deskSyncToken) ? { deskSyncToken: cleanString(stored?.deskSyncToken) } : {}),
-    ...(cleanString(stored?.deskSyncTokenExpiresAt) ? { deskSyncTokenExpiresAt: cleanString(stored?.deskSyncTokenExpiresAt) } : {}),
-    updatedAt: new Date().toISOString(),
-  };
-  await privateDirectory(dataDir);
-  await writePrivateJson(stateFile, nextState);
+  const nextPatch: Partial<DesktopConfigState> = {};
+  const linkHostId = cleanString(patch.linkHostId);
+  const crossdeskDeviceId = normalizeDeviceId(patch.crossdeskDeviceId);
+  if (linkHostId) nextPatch.linkHostId = linkHostId;
+  if (typeof patch.crossdeskEnabled === "boolean") nextPatch.crossdeskEnabled = patch.crossdeskEnabled;
+  if (crossdeskDeviceId) nextPatch.crossdeskDeviceId = crossdeskDeviceId;
+  if (isValidCrossDeskPassword(patch.crossdeskPassword)) nextPatch.crossdeskPassword = patch.crossdeskPassword;
+  if (patch.crossdeskSidecarMode) nextPatch.crossdeskSidecarMode = patch.crossdeskSidecarMode;
+  await writeDesktopState(dataDir, stored, nextPatch);
 }
 
 /** Read local CrossDesk self-hosted and sidecar status fail-open. */
@@ -943,35 +908,7 @@ export async function configureCrossDesk({
   }
 
   if (cleanDeviceId) {
-    const stateFile = join(dataDir, DESKTOP_STATE_FILE);
-    const nextState: DesktopConfigState = {
-      schema: DESKTOP_STATE_SCHEMA,
-      protocol: "rustdesk",
-      serverHost: cleanString(stored?.serverHost) ?? DEFAULT_CROSSDESK_HOST,
-      relayHost: cleanString(stored?.relayHost) ?? DEFAULT_CROSSDESK_HOST,
-      apiServer: cleanString(stored?.apiServer) ?? DEFAULT_DESK_ORIGIN,
-      key: cleanString(stored?.key) ?? "",
-      configString: cleanString(stored?.configString) ?? "",
-      deskUrl: cleanString(stored?.deskUrl) ?? DEFAULT_DESK_URL,
-      ...(stored?.deviceId ? { deviceId: stored.deviceId } : {}),
-      ...(typeof stored?.password === "string" && stored.password ? { password: stored.password } : {}),
-      ...(stored?.cliApplied !== undefined ? { cliApplied: stored.cliApplied } : {}),
-      ...(stored?.tomlApplied !== undefined ? { tomlApplied: stored.tomlApplied } : {}),
-      ...(stored?.passwordApplied !== undefined ? { passwordApplied: stored.passwordApplied } : {}),
-      ...(stored?.configApplied !== undefined ? { configApplied: stored.configApplied } : {}),
-      ...(stored?.autoConfigured !== undefined ? { autoConfigured: stored.autoConfigured } : {}),
-      ...(stored?.rustdeskConfigPath ? { rustdeskConfigPath: stored.rustdeskConfigPath } : {}),
-      ...(stored?.linkHostId ? { linkHostId: stored.linkHostId } : {}),
-      ...(typeof stored?.crossdeskEnabled === "boolean" ? { crossdeskEnabled: stored.crossdeskEnabled } : {}),
-      crossdeskDeviceId: cleanDeviceId,
-      ...(isValidCrossDeskPassword(stored?.crossdeskPassword) ? { crossdeskPassword: stored!.crossdeskPassword } : {}),
-      ...(stored?.crossdeskSidecarMode ? { crossdeskSidecarMode: stored.crossdeskSidecarMode } : {}),
-      ...(cleanString(stored?.deskSyncToken) ? { deskSyncToken: cleanString(stored?.deskSyncToken) } : {}),
-      ...(cleanString(stored?.deskSyncTokenExpiresAt) ? { deskSyncTokenExpiresAt: cleanString(stored?.deskSyncTokenExpiresAt) } : {}),
-      updatedAt: new Date().toISOString(),
-    };
-    await privateDirectory(dataDir);
-    await writePrivateJson(stateFile, nextState);
+    await writeDesktopState(dataDir, stored, { crossdeskDeviceId: cleanDeviceId });
   }
 
   const effectiveDeviceId = cleanDeviceId ?? normalizeDeviceId(stored?.crossdeskDeviceId);
@@ -1201,36 +1138,22 @@ export async function configureRustDesk({
   }
 
   const configApplied = tomlApplied || cliApplied;
-  const stateFile = join(dataDir, DESKTOP_STATE_FILE);
-  const nextState: DesktopConfigState = {
-    schema: DESKTOP_STATE_SCHEMA,
-    protocol: "rustdesk",
+  const stateFile = await writeDesktopState(dataDir, stored, {
     serverHost,
     relayHost,
     apiServer,
     key,
     configString,
     deskUrl: DEFAULT_DESK_URL,
-    ...(deviceId ? { deviceId } : {}),
-    ...(finalPassword ? { password: finalPassword } : {}),
+    deviceId,
+    password: finalPassword,
     cliApplied,
     tomlApplied,
     passwordApplied,
     configApplied,
     autoConfigured,
-    ...(tomlApplied ? { rustdeskConfigPath: paths.networkToml } : {}),
-    ...(stored?.linkHostId ? { linkHostId: stored.linkHostId } : {}),
-    ...(typeof stored?.crossdeskEnabled === "boolean" ? { crossdeskEnabled: stored.crossdeskEnabled } : {}),
-    ...(stored?.crossdeskDeviceId ? { crossdeskDeviceId: stored.crossdeskDeviceId } : {}),
-    ...(isValidCrossDeskPassword(stored?.crossdeskPassword) ? { crossdeskPassword: stored!.crossdeskPassword } : {}),
-    ...(stored?.crossdeskSidecarMode ? { crossdeskSidecarMode: stored.crossdeskSidecarMode } : {}),
-    ...(cleanString(stored?.deskSyncToken) ? { deskSyncToken: cleanString(stored?.deskSyncToken) } : {}),
-    ...(cleanString(stored?.deskSyncTokenExpiresAt) ? { deskSyncTokenExpiresAt: cleanString(stored?.deskSyncTokenExpiresAt) } : {}),
-    updatedAt: new Date().toISOString(),
-  };
-
-  await privateDirectory(dataDir);
-  await writePrivateJson(stateFile, nextState);
+    rustdeskConfigPath: tomlApplied ? paths.networkToml : undefined,
+  });
 
   return {
     configured: true,
@@ -1427,37 +1350,13 @@ export async function saveDeskSyncToken(
   patch: { token: string | null; expiresAt?: string; deskUrl?: string },
 ): Promise<void> {
   const stored = await readStoredDesktopState(dataDir);
-  const stateFile = join(dataDir, DESKTOP_STATE_FILE);
   const nextToken = patch.token === null ? undefined : cleanString(patch.token);
   const nextExp = patch.token === null ? undefined : cleanString(patch.expiresAt);
-  const nextState: DesktopConfigState = {
-    schema: DESKTOP_STATE_SCHEMA,
-    protocol: "rustdesk",
-    serverHost: cleanString(stored?.serverHost) ?? DEFAULT_CROSSDESK_HOST,
-    relayHost: cleanString(stored?.relayHost) ?? DEFAULT_CROSSDESK_HOST,
-    apiServer: cleanString(stored?.apiServer) ?? DEFAULT_DESK_ORIGIN,
-    key: cleanString(stored?.key) ?? "",
-    configString: cleanString(stored?.configString) ?? "",
-    deskUrl: cleanString(patch.deskUrl) ?? cleanString(stored?.deskUrl) ?? DEFAULT_DESK_URL,
-    ...(stored?.deviceId ? { deviceId: stored.deviceId } : {}),
-    ...(typeof stored?.password === "string" && stored.password ? { password: stored.password } : {}),
-    ...(stored?.cliApplied !== undefined ? { cliApplied: stored.cliApplied } : {}),
-    ...(stored?.tomlApplied !== undefined ? { tomlApplied: stored.tomlApplied } : {}),
-    ...(stored?.passwordApplied !== undefined ? { passwordApplied: stored.passwordApplied } : {}),
-    ...(stored?.configApplied !== undefined ? { configApplied: stored.configApplied } : {}),
-    ...(stored?.autoConfigured !== undefined ? { autoConfigured: stored.autoConfigured } : {}),
-    ...(stored?.rustdeskConfigPath ? { rustdeskConfigPath: stored.rustdeskConfigPath } : {}),
-    ...(stored?.linkHostId ? { linkHostId: stored.linkHostId } : {}),
-    ...(typeof stored?.crossdeskEnabled === "boolean" ? { crossdeskEnabled: stored.crossdeskEnabled } : {}),
-    ...(stored?.crossdeskDeviceId ? { crossdeskDeviceId: stored.crossdeskDeviceId } : {}),
-    ...(isValidCrossDeskPassword(stored?.crossdeskPassword) ? { crossdeskPassword: stored!.crossdeskPassword } : {}),
-    ...(stored?.crossdeskSidecarMode ? { crossdeskSidecarMode: stored.crossdeskSidecarMode } : {}),
-    ...(nextToken ? { deskSyncToken: nextToken } : {}),
-    ...(nextToken && nextExp ? { deskSyncTokenExpiresAt: nextExp } : {}),
-    updatedAt: new Date().toISOString(),
-  };
-  await privateDirectory(dataDir);
-  await writePrivateJson(stateFile, nextState);
+  await writeDesktopState(dataDir, stored, {
+    ...(cleanString(patch.deskUrl) ? { deskUrl: cleanString(patch.deskUrl) } : {}),
+    deskSyncToken: nextToken,
+    deskSyncTokenExpiresAt: nextToken && nextExp ? nextExp : undefined,
+  });
 }
 
 export async function readDeskSyncToken(dataDir: string): Promise<{ token: string; expiresAtMs?: number } | undefined> {
@@ -1493,44 +1392,27 @@ export async function issueDeskSyncToken({
 }): Promise<{ token: string; expiresAt?: string } | null> {
   const cleanGrant = cleanString(grantToken);
   if (!cleanGrant) return null;
-  let parsedOrigin: URL;
-  try {
-    parsedOrigin = new URL(deskOrigin);
-  } catch {
-    return null;
-  }
-  if (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") return null;
-  try {
-    const response = await fetchImplementation(parsedOrigin.origin + "/api/devices/issue-sync-token", {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(8_000),
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-        authorization: "Bearer " + cleanGrant,
-      },
-      body: JSON.stringify({
-        link_host_id: cleanString(linkHostId) ?? "",
-        hostname: cleanString(machineHostname) ?? hostname(),
-        platform: cleanString(machinePlatform) ?? process.platform,
-      }),
-    });
-    const data = await response.json().catch(() => undefined);
-    await response.body?.cancel().catch(() => {});
-    if (!response.ok || !isRecord(data)) return null;
-    const token = cleanString(data.sync_token);
-    if (!token) return null;
-    const expiresIn = typeof data.expires_in === "number" && Number.isFinite(data.expires_in) && data.expires_in > 0
-      ? data.expires_in
-      : undefined;
-    return {
-      token,
-      ...(expiresIn ? { expiresAt: new Date(Date.now() + expiresIn * 1000).toISOString() } : {}),
-    };
-  } catch {
-    return null;
-  }
+  const res = await postDeskJson(
+    deskOrigin,
+    "/api/devices/issue-sync-token",
+    cleanGrant,
+    {
+      link_host_id: cleanString(linkHostId) ?? "",
+      hostname: cleanString(machineHostname) ?? hostname(),
+      platform: cleanString(machinePlatform) ?? process.platform,
+    },
+    fetchImplementation,
+  );
+  if (!res.ok) return null;
+  const token = cleanString(res.data.sync_token);
+  if (!token) return null;
+  const expiresIn = typeof res.data.expires_in === "number" && Number.isFinite(res.data.expires_in) && res.data.expires_in > 0
+    ? res.data.expires_in
+    : undefined;
+  return {
+    token,
+    ...(expiresIn ? { expiresAt: new Date(Date.now() + expiresIn * 1000).toISOString() } : {}),
+  };
 }
 
 /** Fail-open silent synchronization of CrossDesk / RustDesk host credentials to OPL Desk using a Cloud service grant or persistent sync token. */
@@ -1574,15 +1456,6 @@ export async function syncDesktopToDesk({
   if (!cleanCdId && !cleanRdId) {
     return { synced: false, warning: "No CrossDesk or RustDesk device ID available to sync" };
   }
-  let parsedOrigin: URL;
-  try {
-    parsedOrigin = new URL(deskOrigin);
-  } catch {
-    return { synced: false, warning: "Invalid deskOrigin URL" };
-  }
-  if (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") {
-    return { synced: false, warning: "Invalid deskOrigin protocol" };
-  }
   const cleanFleetId = cleanString(fleetNodeId);
   const cleanSite = cleanString(site);
   const cleanHardware = cleanString(hardwareSummary);
@@ -1601,35 +1474,15 @@ export async function syncDesktopToDesk({
     rustdesk_password: cleanString(rustdeskPassword) ?? null,
     create_if_missing: true,
   };
-  try {
-    const response = await fetchImplementation(parsedOrigin.origin + "/api/devices/sync-link-host", {
-      method: "POST",
-      redirect: "error",
-      signal: AbortSignal.timeout(8_000),
-      headers: {
-        accept: "application/json",
-        "content-type": "application/json",
-        authorization: "Bearer " + token,
-      },
-      body: JSON.stringify(body),
-    });
-    const data = await response.json().catch(() => undefined);
-    await response.body?.cancel().catch(() => {});
-    if (!response.ok) {
-      return { synced: false, status: response.status, warning: `Desk sync returned HTTP ${response.status}` };
-    }
-    const record = isRecord(data) ? data : {};
-    return {
-      synced: true,
-      matched: record.matched === true,
-      status: response.status,
-    };
-  } catch (error) {
+  const res = await postDeskJson(deskOrigin, "/api/devices/sync-link-host", token, body, fetchImplementation);
+  if (!res.ok) {
     return {
       synced: false,
-      warning: error instanceof Error ? error.message : "Desk sync request failed",
+      ...(res.status !== undefined ? { status: res.status } : {}),
+      warning: res.status !== undefined ? `Desk sync returned HTTP ${res.status}` : res.warning,
     };
   }
+  return { synced: true, matched: res.data.matched === true, status: res.status };
 }
 
 /** Sync host desktop credentials to OPL Desk using persisted sync token fallback & fail-open Fleet metadata. */
