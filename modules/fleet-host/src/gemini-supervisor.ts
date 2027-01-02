@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -105,11 +105,76 @@ interface AxIpcResponse {
   result?: Record<string, unknown> | null;
 }
 
+export interface DisplayAwakeDriver {
+  acquire(reason: string): boolean;
+  release(): void;
+  isHeld(): boolean;
+}
+
+export function createCaffeinateDisplayAwakeDriver(): DisplayAwakeDriver {
+  let child: ChildProcess | null = null;
+  return {
+    acquire(): boolean {
+      if (process.platform !== 'darwin') return false;
+      if (child && child.exitCode === null && !child.killed) return true;
+      try {
+        const proc = spawn('/usr/bin/caffeinate', ['-d', '-w', String(process.pid)], {
+          stdio: 'ignore',
+          detached: false,
+        });
+        proc.unref();
+        proc.once('exit', () => {
+          if (child === proc) child = null;
+        });
+        proc.once('error', () => {
+          if (child === proc) child = null;
+        });
+        child = proc;
+        return true;
+      } catch {
+        child = null;
+        return false;
+      }
+    },
+    release(): void {
+      if (!child) return;
+      const proc = child;
+      child = null;
+      try {
+        if (proc.exitCode === null && !proc.killed) {
+          proc.kill('SIGTERM');
+        }
+      } catch {
+        // fail-open cleanup
+      }
+    },
+    isHeld(): boolean {
+      return Boolean(child && child.exitCode === null && !child.killed);
+    },
+  };
+}
+
+export function detectMacScreenLocked(): boolean {
+  if (process.platform !== 'darwin') return false;
+  try {
+    const out = execFileSync('/usr/sbin/ioreg', ['-n', 'Root', '-d1', '-a'], {
+      encoding: 'utf8',
+      timeout: 2_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return /<key>CGSSessionScreenIsLocked<\/key>\s*<true\s*\/>/i.test(out);
+  } catch {
+    return false;
+  }
+}
+
 export interface GeminiSupervisorOptions {
   stateRoot: string;
   persistentDir?: string;
   tokenProvider: () => string;
   desktopBridge?: DesktopBridgeManager;
+  displayAwakeDriver?: DisplayAwakeDriver;
+  isScreenLockedFn?: () => boolean;
   axTimeoutMs?: number;
   watchdogIntervalMs?: number;
   dispatchGraceMs?: number;
@@ -250,12 +315,22 @@ function collectGitSummary(workdir: string): GeminiGitSummary | null {
 export interface GeminiSupervisorConfig {
   default_model: string;
   require_task_mode: boolean;
+  keep_display_awake_during_tasks: boolean;
+  display_awake_grace_sec: number;
 }
 
 export const DEFAULT_GEMINI_SUPERVISOR_CONFIG: GeminiSupervisorConfig = {
   default_model: 'carbon',
   require_task_mode: true,
+  keep_display_awake_during_tasks: true,
+  display_awake_grace_sec: 120,
 };
+
+function normalizeGraceSec(raw: unknown, fallback = DEFAULT_GEMINI_SUPERVISOR_CONFIG.display_awake_grace_sec): number {
+  const num = typeof raw === 'number' ? raw : Number.parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(3600, Math.floor(num)));
+}
 
 function normalizeModelName(raw: unknown, fallback = 'carbon'): string {
   if (typeof raw !== 'string') return fallback;
@@ -380,6 +455,8 @@ export class GeminiSupervisorManager {
   private readonly hostExecPath: string;
   private readonly tokenProvider: () => string;
   private readonly desktopBridge?: DesktopBridgeManager;
+  private readonly displayAwakeDriver: DisplayAwakeDriver;
+  private readonly isScreenLockedFn: () => boolean;
   private readonly axTimeoutMs: number;
   private readonly watchdogIntervalMs: number;
   private readonly dispatchGraceMs: number;
@@ -395,9 +472,11 @@ export class GeminiSupervisorManager {
   private activeTaskByWindowKey = new Map<string, string>();
   private pendingQuestions = new Map<string, PendingQuestionEntry>();
   private idleTickCounts = new Map<string, number>();
+  private screenLockWarnedTaskIds = new Set<string>();
   private unreadByConv = new Map<string, { items: GeminiSupervisorEvent[]; lastEnqueuedAt: number }>();
   private lastStopReminderByConv = new Map<string, number>();
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  private displayAwakeGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private watchdogInFlight = false;
   private closed = false;
 
@@ -414,6 +493,8 @@ export class GeminiSupervisorManager {
     this.hostExecPath = path.join(this.stateRoot, 'bin', 'opl-host-exec');
     this.tokenProvider = options.tokenProvider;
     this.desktopBridge = options.desktopBridge;
+    this.displayAwakeDriver = options.displayAwakeDriver ?? createCaffeinateDisplayAwakeDriver();
+    this.isScreenLockedFn = options.isScreenLockedFn ?? detectMacScreenLocked;
     this.axTimeoutMs = options.axTimeoutMs ?? DEFAULT_AX_TIMEOUT_MS;
     this.watchdogIntervalMs = options.watchdogIntervalMs ?? DEFAULT_WATCHDOG_INTERVAL_MS;
     this.dispatchGraceMs = options.dispatchGraceMs ?? DEFAULT_DISPATCH_GRACE_MS;
@@ -448,7 +529,10 @@ export class GeminiSupervisorManager {
       }
     }
     this.syncAllHookFlags();
-    if (this.hasActiveTasks()) this.ensureWatchdog();
+    if (this.hasActiveTasks()) {
+      this.ensureWatchdog();
+      this.syncDisplayAwakeAssertion();
+    }
   }
 
   private requireTask(taskId: string): GeminiSupervisorTask {
@@ -739,12 +823,22 @@ export class GeminiSupervisorManager {
         typeof parsed?.require_task_mode === 'boolean'
           ? parsed.require_task_mode
           : DEFAULT_GEMINI_SUPERVISOR_CONFIG.require_task_mode,
+      keep_display_awake_during_tasks:
+        typeof parsed?.keep_display_awake_during_tasks === 'boolean'
+          ? parsed.keep_display_awake_during_tasks
+          : DEFAULT_GEMINI_SUPERVISOR_CONFIG.keep_display_awake_during_tasks,
+      display_awake_grace_sec: normalizeGraceSec(
+        parsed?.display_awake_grace_sec,
+        DEFAULT_GEMINI_SUPERVISOR_CONFIG.display_awake_grace_sec,
+      ),
     };
   }
 
   public updateConfig(params: {
     defaultModel?: string;
     requireTaskMode?: boolean;
+    keepDisplayAwakeDuringTasks?: boolean;
+    displayAwakeGraceSec?: number;
   }): GeminiSupervisorConfig {
     const current = this.getConfig();
     const next: GeminiSupervisorConfig = {
@@ -756,10 +850,59 @@ export class GeminiSupervisorManager {
         typeof params.requireTaskMode === 'boolean'
           ? params.requireTaskMode
           : current.require_task_mode,
+      keep_display_awake_during_tasks:
+        typeof params.keepDisplayAwakeDuringTasks === 'boolean'
+          ? params.keepDisplayAwakeDuringTasks
+          : current.keep_display_awake_during_tasks,
+      display_awake_grace_sec:
+        params.displayAwakeGraceSec !== undefined
+          ? normalizeGraceSec(params.displayAwakeGraceSec, current.display_awake_grace_sec)
+          : current.display_awake_grace_sec,
     };
     this.ensureDirs();
     atomicWriteJson(this.configFile, next);
+    this.syncDisplayAwakeAssertion({ immediateRelease: !next.keep_display_awake_during_tasks });
     return next;
+  }
+
+  private clearDisplayAwakeGraceTimer(): void {
+    if (this.displayAwakeGraceTimer) {
+      clearTimeout(this.displayAwakeGraceTimer);
+      this.displayAwakeGraceTimer = null;
+    }
+  }
+
+  private syncDisplayAwakeAssertion(options: { immediateRelease?: boolean } = {}): void {
+    if (this.closed) {
+      this.clearDisplayAwakeGraceTimer();
+      this.displayAwakeDriver.release();
+      return;
+    }
+    const cfg = this.getConfig();
+    if (!cfg.keep_display_awake_during_tasks) {
+      this.clearDisplayAwakeGraceTimer();
+      this.displayAwakeDriver.release();
+      return;
+    }
+    if (this.hasActiveTasks()) {
+      this.clearDisplayAwakeGraceTimer();
+      this.displayAwakeDriver.acquire('OPL Fleet Bridge: keep display awake during Gemini.app task');
+      return;
+    }
+    if (options.immediateRelease || cfg.display_awake_grace_sec <= 0) {
+      this.clearDisplayAwakeGraceTimer();
+      this.displayAwakeDriver.release();
+      return;
+    }
+    if (!this.displayAwakeGraceTimer && this.displayAwakeDriver.isHeld()) {
+      this.displayAwakeGraceTimer = setTimeout(() => {
+        this.displayAwakeGraceTimer = null;
+        if (this.closed || !this.hasActiveTasks() || !this.getConfig().keep_display_awake_during_tasks) {
+          this.displayAwakeDriver.release();
+        }
+      }, cfg.display_awake_grace_sec * 1000);
+      this.displayAwakeGraceTimer.unref?.();
+    }
   }
 
   public async inspect(options: { includeControls?: boolean } = {}): Promise<Record<string, unknown>> {
@@ -775,6 +918,7 @@ export class GeminiSupervisorManager {
     if (!resp.ok) {
       return {
         ax_dispatcher_online: false,
+        display_awake_held: this.displayAwakeDriver.isHeld(),
         error: resp.error || 'ax_dispatcher_unavailable',
         config,
         disk_permissions: diskPermissions,
@@ -783,6 +927,7 @@ export class GeminiSupervisorManager {
     }
     return {
       ax_dispatcher_online: true,
+      display_awake_held: this.displayAwakeDriver.isHeld(),
       config,
       disk_permissions: diskPermissions,
       ...(resp.result || {}),
@@ -931,10 +1076,12 @@ export class GeminiSupervisorManager {
     this.tasks.set(taskId, task);
     this.activeTaskByWindowKey.set(finalWindowKey, taskId);
     this.idleTickCounts.delete(taskId);
+    this.screenLockWarnedTaskIds.delete(taskId);
 
     const startEvent = this.recordEvent(task, 'turn_started', `Dispatched ${name} to Gemini.app`);
     this.persistTasks();
     this.ensureWatchdog();
+    this.syncDisplayAwakeAssertion();
 
     try {
       matrixBus.startPane({
@@ -1038,9 +1185,11 @@ export class GeminiSupervisorManager {
     });
     this.activeTaskByWindowKey.set(task.window_key, task.id);
     this.idleTickCounts.delete(task.id);
+    this.screenLockWarnedTaskIds.delete(task.id);
     const ev = this.recordEvent(task, 'turn_started', `Dispatched follow-up turn ${nextTurn}`);
     this.persistTasks();
     this.ensureWatchdog();
+    this.syncDisplayAwakeAssertion();
 
     return {
       task_id: task.id,
@@ -1245,6 +1394,7 @@ export class GeminiSupervisorManager {
       this.activeTaskByWindowKey.delete(task.window_key);
     }
     this.idleTickCounts.delete(task.id);
+    this.screenLockWarnedTaskIds.delete(task.id);
 
     const kindMap: Record<typeof terminalState, GeminiSupervisorEventKind> = {
       completed: 'turn_completed',
@@ -1270,6 +1420,7 @@ export class GeminiSupervisorManager {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;
     }
+    this.syncDisplayAwakeAssertion();
     return ev;
   }
 
@@ -1645,10 +1796,19 @@ export class GeminiSupervisorManager {
           { action: 'check_idle', ...buildWindowFilter(task.window_title_filter, task.window_index) },
           5000,
         );
+        const reportedLocked = check.result?.screen_locked === true;
         if (!check.ok || !check.result) {
+          if (reportedLocked || this.isScreenLockedFn()) {
+            this.handleWatchdogScreenLocked(task);
+          }
           continue;
         }
         const stopFound = check.result.stop_button_found === true;
+        if (reportedLocked || (!stopFound && this.isScreenLockedFn())) {
+          this.handleWatchdogScreenLocked(task);
+          continue;
+        }
+        this.screenLockWarnedTaskIds.delete(task.id);
         if (stopFound) {
           this.idleTickCounts.delete(task.id);
           continue;
@@ -1676,8 +1836,22 @@ export class GeminiSupervisorManager {
     }
   }
 
+  private handleWatchdogScreenLocked(task: GeminiSupervisorTask): void {
+    this.idleTickCounts.delete(task.id);
+    if (!this.screenLockWarnedTaskIds.has(task.id)) {
+      this.screenLockWarnedTaskIds.add(task.id);
+      this.recordEvent(
+        task,
+        'watchdog_warning',
+        'macOS screen is locked; pausing AX idle detection while background task continues.',
+      );
+    }
+  }
+
   public shutdown(): void {
     this.closed = true;
+    this.clearDisplayAwakeGraceTimer();
+    this.displayAwakeDriver.release();
     if (this.watchdogTimer) {
       clearInterval(this.watchdogTimer);
       this.watchdogTimer = null;

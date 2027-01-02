@@ -696,6 +696,13 @@ public final class GeminiTaskDispatcher {
         return obj
     }
 
+    nonisolated private static func isConsoleScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
+        if let lockedNum = dict["CGSSessionScreenIsLocked"] as? NSNumber { return lockedNum.boolValue }
+        return false
+    }
+
     nonisolated private static func resolveTargetWindow(
         id: String?,
         titleContains: String?,
@@ -703,8 +710,8 @@ public final class GeminiTaskDispatcher {
         preferIdle: Bool
     ) -> Result<CapturedWindow, DispatcherResponse> {
         let state = snapshotRunningGeminiWindows()
-        guard state.trusted else { return .failure(DispatcherResponse(id: id, ok: false, error: "accessibility_not_trusted", result: nil)) }
-        guard state.running else { return .failure(DispatcherResponse(id: id, ok: false, error: "gemini_not_running", result: nil)) }
+        guard state.trusted else { return .failure(DispatcherResponse(id: id, ok: false, error: "accessibility_not_trusted", result: ["screen_locked": .bool(isConsoleScreenLocked())])) }
+        guard state.running else { return .failure(DispatcherResponse(id: id, ok: false, error: "gemini_not_running", result: ["screen_locked": .bool(isConsoleScreenLocked())])) }
         let matched: CapturedWindow?
         if let substr = titleContains?.trimmingCharacters(in: .whitespacesAndNewlines), !substr.isEmpty {
             let needle = substr.lowercased()
@@ -716,7 +723,7 @@ public final class GeminiTaskDispatcher {
         } else {
             matched = state.windows.first(where: { $0.eval.composer != nil }) ?? state.windows.first
         }
-        guard let matched else { return .failure(DispatcherResponse(id: id, ok: false, error: "target_window_not_found", result: nil)) }
+        guard let matched else { return .failure(DispatcherResponse(id: id, ok: false, error: "target_window_not_found", result: ["screen_locked": .bool(isConsoleScreenLocked())])) }
         return .success(matched)
     }
 
@@ -726,6 +733,7 @@ public final class GeminiTaskDispatcher {
             "accessibility_trusted": .bool(state.trusted),
             "gemini_running": .bool(state.running),
             "gemini_pid": state.pid.map { .int(Int($0)) } ?? .null,
+            "screen_locked": .bool(isConsoleScreenLocked()),
             "windows": .array(state.windows.map { .object(toSnapshot($0, includeControls: includeControls)) }),
         ])
     }
@@ -733,11 +741,12 @@ public final class GeminiTaskDispatcher {
     nonisolated private static func handleCheckIdle(id: String?, req: DispatcherRequest) -> DispatcherResponse {
         guard case .success(let target) = resolveTargetWindow(id: id, titleContains: req.window_title_contains, windowIndex: req.window_index, preferIdle: false) else {
             if case .failure(let err) = resolveTargetWindow(id: id, titleContains: req.window_title_contains, windowIndex: req.window_index, preferIdle: false) { return err }
-            return DispatcherResponse(id: id, ok: false, error: "target_window_not_found", result: nil)
+            return DispatcherResponse(id: id, ok: false, error: "target_window_not_found", result: ["screen_locked": .bool(isConsoleScreenLocked())])
         }
         return DispatcherResponse(id: id, ok: true, error: nil, result: [
             "window_index": .int(target.index),
             "window_title": .string(target.title),
+            "screen_locked": .bool(isConsoleScreenLocked()),
             "stop_button_found": .bool(target.eval.stopButton != nil),
             "composer_empty": .bool(target.eval.composer?.isEmpty ?? false),
             "is_generating": .bool(target.eval.isGenerating),

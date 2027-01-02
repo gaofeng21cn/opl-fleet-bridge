@@ -603,14 +603,25 @@ export async function startAgentDaemon({
         case 'gemini_supervisor_inspect':
           result = await geminiSupervisor.inspect({ includeControls: args.include_controls === true });
           break;
-        case 'gemini_supervisor_config':
-          result = strArg('default_model') !== undefined || typeof args.require_task_mode === 'boolean'
+        case 'gemini_supervisor_config': {
+          const hasUpdate =
+            strArg('default_model') !== undefined ||
+            typeof args.require_task_mode === 'boolean' ||
+            typeof args.keep_display_awake_during_tasks === 'boolean' ||
+            numArg('display_awake_grace_sec') !== undefined;
+          result = hasUpdate
             ? geminiSupervisor.updateConfig({
                 defaultModel: strArg('default_model'),
                 requireTaskMode: typeof args.require_task_mode === 'boolean' ? args.require_task_mode : undefined,
+                keepDisplayAwakeDuringTasks:
+                  typeof args.keep_display_awake_during_tasks === 'boolean'
+                    ? args.keep_display_awake_during_tasks
+                    : undefined,
+                displayAwakeGraceSec: numArg('display_awake_grace_sec'),
               })
             : geminiSupervisor.getConfig();
           break;
+        }
         case 'gemini_supervisor_start':
           result = await geminiSupervisor.startTask({
             workdir: String(args.workdir || process.cwd()),

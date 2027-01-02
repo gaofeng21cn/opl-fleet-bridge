@@ -30,10 +30,13 @@ node "$CTL" inspect
 Check:
 - `ax_dispatcher_online: true` and `accessibility_trusted: true` (owned by `OPL Fleet Bridge.app`).
 - `disk_permissions`: confirm `bridge_fda_verified: true`, `host_exec_ready: true`, `sandbox_host_exec_ready: true`, `direct_mcp_enabled: true`, and `task_mode_default: true`.
-- `config`: defaults to `default_model: "carbon"`, `require_task_mode: true`. Switch anytime via:
+- `config`: defaults to `default_model: "carbon"`, `require_task_mode: true`, `keep_display_awake_during_tasks: true`, `display_awake_grace_sec: 120`. Switch anytime via:
   ```bash
   node "$CTL" config --default-model neon   # or back to carbon
+  node "$CTL" config --keep-display-awake true --display-awake-grace-sec 120
   ```
+- Inspect also reports `display_awake_held` (`caffeinate -d -w <pid>` active only while tasks run plus the grace period) and `screen_locked` (manual macOS screen lock pauses watchdog `idle_without_receipt` safely).
+- **End-to-end batch offloading**: for multi-file or multi-episode runs, instruct each `Gemini.app` Carbon turn to draft, run local gate checks (`first_draft_gate` / lint / unit tests), and fix warnings inside the same turn so Antigravity only performs final diff/runtime verification.
 - Target window has `composer_found: true`, `composer_empty: true`, `is_generating: false`, and `is_antigravity_tab: false`.
 - **Quota reminder**: Ensure the target window is in **native Gemini App Task mode** (`Carbon` default / `Neon` optional), NOT the embedded Antigravity tab inside `Gemini.app` (which shares Antigravity quota).
 
@@ -97,4 +100,4 @@ Check:
 - `ax_dispatcher_timeout`: verify `OPL Fleet Bridge.app` is running and `accessibility_trusted: true` in `~/.local/state/opl-fleet/host/auto-approver-state.json`.
 - `composer_not_empty`: the target Gemini.app window holds an unsent draft; clear it or use another dedicated worker window (`--window`) or `--new-chat`.
 - `window_busy`: wait for the active generation to finish or run `interrupt <task_id>`.
-- `ax_write_unverified`: Swift read back the composer or send button and could not confirm dispatch; inspect the returned `diagnostic` JSON (never blindly retry in a loop).
+- `screen_locked: true`: macOS is locked manually; `Gemini.app` AX returns 0 windows while background `opl-host-exec` work continues. The watchdog emits one `watchdog_warning` and pauses `idle_without_receipt` until unlock. Task-scoped `caffeinate -d -w <pid>` prevents unattended idle display sleep but never bypasses manual locking.

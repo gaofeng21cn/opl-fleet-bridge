@@ -176,7 +176,7 @@ function printUsage() {
       'Usage: gemini-ctl.mjs <command> [options]',
       'Commands:',
       '  inspect [--include-controls]',
-      '  config [--default-model <carbon|neon|any>] [--require-task-mode <true|false>]',
+      '  config [--default-model <carbon|neon|any>] [--require-task-mode <true|false>] [--keep-display-awake <true|false>] [--display-awake-grace-sec <sec>]',
       '  start --cwd <dir> [--name <title>] [--model <carbon|neon|any>] [--no-require-task-mode] [--window <substr>] [--window-index <N>] [--new-chat] [--allow-cua-fallback] (--prompt <t> | --prompt-file <f> | --stdin)',
       '  send <task_id> [--allow-cua-fallback] (--prompt <t> | --prompt-file <f> | --stdin)',
       '  wait <task_id> [--after <cursor>] [--events critical|milestone] [--timeout <sec>] [--stall-timeout <sec>]',
@@ -218,6 +218,13 @@ async function main() {
       }
       if (typeof flags['require-task-mode'] === 'string') {
         cfgArgs.require_task_mode = flags['require-task-mode'] === 'true' || flags['require-task-mode'] === '1';
+      }
+      if (typeof flags['keep-display-awake'] === 'string') {
+        cfgArgs.keep_display_awake_during_tasks =
+          flags['keep-display-awake'] === 'true' || flags['keep-display-awake'] === '1';
+      }
+      if (flags['display-awake-grace-sec'] !== undefined) {
+        cfgArgs.display_awake_grace_sec = Number.parseInt(String(flags['display-awake-grace-sec']), 10);
       }
       resp = await rpc('gemini_supervisor_config', cfgArgs, 15_000);
       break;
