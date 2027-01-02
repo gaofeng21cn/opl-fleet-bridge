@@ -23,6 +23,10 @@ path = "src/bin/opl_remote_worker.rs"
 name = "opl-runtime-bootstrap"
 path = "src/bin/opl_runtime_bootstrap.rs"
 
+[[bin]]
+name = "opl-fuel-core"
+path = "src/bin/opl_fuel_core.rs"
+
 [profile.release]
 strip = true
 lto = "thin"

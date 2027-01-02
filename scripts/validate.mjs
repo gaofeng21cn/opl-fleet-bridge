@@ -39,18 +39,17 @@ if (keyBytes.length !== 32) {
   fail(`SUPublicEDKey must decode to 32 bytes, got ${keyBytes.length}`);
 }
 
-// 3. Ensure retired gaofeng21cn/opl-fleet-agent release URLs do not reappear in Windows updater surfaces
+// 3. Ensure retired gaofeng21cn/opl-fleet-agent release URLs do not reappear in updater/doc surfaces
 const retiredRepoRef = ["github.com", "gaofeng21cn", "opl-fleet-agent"].join("/");
-const windowsCheckFiles = [
-  "windows/pulse-fuel/src/OPLFleetAgent.Windows/WindowsProductIdentity.cs",
-  "windows/pulse-fuel/tests/OPLFleetAgent.Windows.Tests/WindowsUpdateManagerTests.cs",
-  "windows/pulse-fuel/installer/OPLFleetAgent.iss",
-  "windows/pulse-fuel/scripts/generate-windows-appcast.ps1",
+const retiredCheckFiles = [
   "windows/pulse-fuel/README.md",
-  "modules/pulse-fuel/Tests/windows-winsparkle-contract.test.sh",
+  "scripts/sync-version.mjs",
+  "README.md",
 ];
-for (const relPath of windowsCheckFiles) {
-  const text = fs.readFileSync(path.join(root, relPath), "utf8");
+for (const relPath of retiredCheckFiles) {
+  const fullPath = path.join(root, relPath);
+  if (!fs.existsSync(fullPath)) continue;
+  const text = fs.readFileSync(fullPath, "utf8");
   if (text.includes(retiredRepoRef) || text.includes('"gaofeng21cn/opl-fleet-agent"')) {
     fail(`${relPath} still references retired repository gaofeng21cn/opl-fleet-agent`);
   }

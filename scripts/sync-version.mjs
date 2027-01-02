@@ -121,11 +121,6 @@ const regexTargets = [
     replacement: `$1${version}$3`,
   },
   {
-    relPath: "windows/pulse-fuel/src/OPLFleetAgent.Windows/OPLFleetAgent.Windows.csproj",
-    re: /(<Version>)([^<]+)(<\/Version>)/,
-    replacement: `$1${version}$3`,
-  },
-  {
     relPath: "windows/OPLFleetBridge.Tray/BridgeModels.cs",
     re: /(public string Version\s*\{\s*get;\s*init;\s*\}\s*=\s*")([^"]+)(")/,
     replacement: `$1${version}$3`,

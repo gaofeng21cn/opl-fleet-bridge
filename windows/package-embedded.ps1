@@ -64,6 +64,7 @@ try {
     Copy-Item (Join-Path $RootDir "product-version.json") (Join-Path $StageDir "product-version.json")
     New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "scripts") | Out-Null
     Copy-Item (Join-Path $RootDir "scripts\supervise-modules.mjs") (Join-Path $StageDir "scripts\supervise-modules.mjs")
+    Copy-Item (Join-Path $RootDir "scripts\gateway-catalog-sync.mjs") (Join-Path $StageDir "scripts\gateway-catalog-sync.mjs")
     New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "windows") | Out-Null
     Copy-Item (Join-Path $WindowsDir "gateway-worker.mjs") (Join-Path $StageDir "windows\gateway-worker.mjs")
     Copy-Item (Join-Path $WindowsDir "link-bridge-sync.mjs") (Join-Path $StageDir "windows\link-bridge-sync.mjs")

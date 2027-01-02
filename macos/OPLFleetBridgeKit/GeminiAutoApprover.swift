@@ -1061,7 +1061,7 @@ public final class GeminiAutoApprover {
     ) -> (buttonTitle: String, matchedRule: String, signature: String)? {
         let appElement = AXUIElementCreateApplication(pid)
         _ = AXUIElementSetMessagingTimeout(appElement, axMessagingTimeoutSeconds)
-        guard let windows = copyAXElements(appElement, attribute: kAXWindowsAttribute as CFString),
+        guard let windows = AXBridgeEngine.copyElements(appElement, attribute: kAXWindowsAttribute as CFString),
               !windows.isEmpty else {
             return nil
         }
@@ -1099,34 +1099,8 @@ public final class GeminiAutoApprover {
         return nil
     }
 
-    nonisolated private static func copyAXString(_ element: AXUIElement, attribute: CFString) -> String? {
-        var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &raw) == .success,
-              let value = raw else {
-            return nil
-        }
-        if let str = value as? String {
-            return str
-        }
-        return nil
-    }
-
-    nonisolated private static func copyAXElements(_ element: AXUIElement, attribute: CFString) -> [AXUIElement]? {
-        var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &raw) == .success,
-              let arr = raw as? [AXUIElement] else {
-            return nil
-        }
-        return arr
-    }
-
     nonisolated private static func copyAXActions(_ element: AXUIElement) -> [String] {
-        var rawNames: CFArray?
-        guard AXUIElementCopyActionNames(element, &rawNames) == .success,
-              let names = rawNames as? [String] else {
-            return []
-        }
-        return names
+        AXBridgeEngine.copyActions(element)
     }
 
     nonisolated private static func snapshotAXTree(
@@ -1139,18 +1113,19 @@ public final class GeminiAutoApprover {
         guard budget > 0, depth <= maxDepth else { return nil }
         budget -= 1
 
-        let role = copyAXString(element, attribute: kAXRoleAttribute as CFString) ?? ""
+        guard let attrs = AXBridgeEngine.copyAttributes(
+            element,
+            includeValue: true,
+            timeoutSeconds: axMessagingTimeoutSeconds
+        ) else {
+            return nil
+        }
+        let role = attrs.role
         if ApprovalCardEvaluator.excludedContainerRoles.contains(role) {
             return nil
         }
 
-        let subrole = copyAXString(element, attribute: kAXSubroleAttribute as CFString)
-        let title = copyAXString(element, attribute: kAXTitleAttribute as CFString)
-        let label = copyAXString(element, attribute: kAXDescriptionAttribute as CFString)
-        let value = copyAXString(element, attribute: kAXValueAttribute as CFString)
-        let identifier = copyAXString(element, attribute: "AXIdentifier" as CFString)
-
-        if let ident = identifier?.lowercased() {
+        if let ident = attrs.identifier?.lowercased() {
             for prefix in ApprovalCardEvaluator.excludedIdentifierPrefixes where ident.hasPrefix(prefix) {
                 return nil
             }
@@ -1166,7 +1141,8 @@ public final class GeminiAutoApprover {
 
         var childSnapshots: [AXCandidateNode] = []
         var isTruncated = false
-        if let children = copyAXElements(element, attribute: kAXChildrenAttribute as CFString), !children.isEmpty {
+        let children = attrs.children
+        if !children.isEmpty {
             if depth >= maxDepth {
                 isTruncated = true
             } else {
@@ -1193,11 +1169,11 @@ public final class GeminiAutoApprover {
 
         return AXCandidateNode(
             role: role,
-            subrole: subrole,
-            title: title,
-            label: label,
-            value: value,
-            identifier: identifier,
+            subrole: attrs.subrole,
+            title: attrs.title,
+            label: attrs.label,
+            value: attrs.value,
+            identifier: attrs.identifier,
             actions: actions,
             children: childSnapshots,
             buttonRefIndex: refIndex,

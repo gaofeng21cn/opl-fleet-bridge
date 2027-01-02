@@ -15,6 +15,7 @@
     "builder": "esbuild@0.25.12",
     "upstream_sources_modified": false
   },
+  "upstream_optimization": "Tree-shaken to only the 12 symbols imported by src/vendor.ts (host.mjs 8, loopback.mjs 1, rtc.mjs 3), minified with esbuild@0.25.12, zod externalized for dev and split-bundled once in bundle-dist.mjs.",
   "source_distribution": "opl-studio/vendor/dsh-remote",
   "source_provenance_sha256": "d60808c91602641ac65fafa047f651fe0814f67b7eb62a67530e8a7619626884",
   "files": {

@@ -2,7 +2,7 @@ use serde_json::{json, Map, Value};
 use std::env;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -234,7 +234,196 @@ fn open_existing_reg_at(parent_fd: i32, name_c: &CString) -> Result<Option<File>
     Ok(Some(unsafe { File::from_raw_fd(fd) }))
 }
 
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(B64_TABLE[(b0 >> 2) as usize] as char);
+        out.push(B64_TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(B64_TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(B64_TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, ToolError> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    if clean.len() % 4 != 0 {
+        return Err(ToolError("无效 base64 长度。".to_string()));
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    let mut i = 0;
+    while i < clean.len() {
+        let a = b64_val(clean[i]).ok_or_else(|| ToolError("无效 base64 字符。".to_string()))?;
+        let b = b64_val(clean[i + 1]).ok_or_else(|| ToolError("无效 base64 字符。".to_string()))?;
+        out.push((a << 2) | (b >> 4));
+        if clean[i + 2] != b'=' {
+            let c =
+                b64_val(clean[i + 2]).ok_or_else(|| ToolError("无效 base64 字符。".to_string()))?;
+            out.push(((b & 0x0f) << 4) | (c >> 2));
+            if clean[i + 3] != b'=' {
+                let d = b64_val(clean[i + 3])
+                    .ok_or_else(|| ToolError("无效 base64 字符。".to_string()))?;
+                out.push(((c & 0x03) << 6) | d);
+            }
+        }
+        i += 4;
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+struct CaptureBuf {
+    inner: Arc<Mutex<(Vec<u8>, bool)>>,
+    limit: usize,
+    stream_tx: Option<(String, Arc<Mutex<io::Stdout>>, &'static str)>,
+}
+
+impl CaptureBuf {
+    fn new(
+        limit: usize,
+        stream_tx: Option<(String, Arc<Mutex<io::Stdout>>, &'static str)>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new((Vec::new(), false))),
+            limit,
+            stream_tx,
+        }
+    }
+
+    fn push(&self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        if let Some((ref id, ref writer, event)) = self.stream_tx {
+            let frame = json!({
+                "id": id,
+                "event": event,
+                "data_b64": base64_encode(chunk),
+            });
+            write_ndjson_frame(writer, &frame);
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let remaining = self.limit.saturating_sub(guard.0.len());
+        if chunk.len() > remaining {
+            guard.1 = true;
+        }
+        if remaining > 0 {
+            let take = remaining.min(chunk.len());
+            guard.0.extend_from_slice(&chunk[..take]);
+        }
+    }
+
+    fn take(&self) -> (Vec<u8>, bool) {
+        let mut guard = self.inner.lock().unwrap();
+        (std::mem::take(&mut guard.0), guard.1)
+    }
+}
+
+#[derive(Clone)]
+enum OutputSink {
+    Stdio,
+    Captured {
+        stdout: CaptureBuf,
+        stderr: CaptureBuf,
+    },
+}
+
+impl OutputSink {
+    fn write_stdout(&self, bytes: &[u8]) {
+        match self {
+            OutputSink::Stdio => {
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(bytes);
+                let _ = out.flush();
+            }
+            OutputSink::Captured { stdout, .. } => stdout.push(bytes),
+        }
+    }
+
+    fn write_stderr(&self, bytes: &[u8]) {
+        match self {
+            OutputSink::Stdio => {
+                let mut err = io::stderr().lock();
+                let _ = err.write_all(bytes);
+                let _ = err.flush();
+            }
+            OutputSink::Captured { stderr, .. } => stderr.push(bytes),
+        }
+    }
+
+    fn write_stderr_line(&self, line: &str) {
+        let mut buf = Vec::with_capacity(line.len() + 1);
+        buf.extend_from_slice(line.as_bytes());
+        buf.push(b'\n');
+        self.write_stderr(&buf);
+    }
+
+    fn finish(self) -> (Vec<u8>, Vec<u8>, bool, bool) {
+        match self {
+            OutputSink::Stdio => (Vec::new(), Vec::new(), false, false),
+            OutputSink::Captured { stdout, stderr } => {
+                let (o, ot) = stdout.take();
+                let (e, et) = stderr.take();
+                (o, e, ot, et)
+            }
+        }
+    }
+}
+
+fn write_ndjson_frame(writer: &Arc<Mutex<io::Stdout>>, frame: &Value) {
+    if let Ok(mut line) = serde_json::to_vec(frame) {
+        line.push(b'\n');
+        let mut out = writer.lock().unwrap();
+        let _ = out.write_all(&line);
+        let _ = out.flush();
+    }
+}
+
 fn file_tool(action: &str, options: &Value) -> Result<(), ToolError> {
+    file_tool_io(action, options, None, &OutputSink::Stdio)
+}
+
+fn file_tool_io(
+    action: &str,
+    options: &Value,
+    input_bytes: Option<&[u8]>,
+    sink: &OutputSink,
+) -> Result<(), ToolError> {
     let raw_path = options
         .get("path")
         .and_then(Value::as_str)
@@ -272,10 +461,7 @@ fn file_tool(action: &str, options: &Value) -> Result<(), ToolError> {
                 "文件含二进制 NUL 字节，请使用其他方式读取。".to_string(),
             ));
         }
-        io::stdout()
-            .write_all(&buf)
-            .map_err(|e| ToolError(e.to_string()))?;
-        let _ = io::stdout().flush();
+        sink.write_stdout(&buf);
         return Ok(());
     }
 
@@ -313,8 +499,13 @@ fn file_tool(action: &str, options: &Value) -> Result<(), ToolError> {
                 io::copy(old, &mut dest).map_err(|e| ToolError(e.to_string()))?;
             }
         }
-        let mut stdin = io::stdin().lock();
-        io::copy(&mut stdin, &mut dest).map_err(|e| ToolError(e.to_string()))?;
+        if let Some(bytes) = input_bytes {
+            dest.write_all(bytes)
+                .map_err(|e| ToolError(e.to_string()))?;
+        } else {
+            let mut stdin = io::stdin().lock();
+            io::copy(&mut stdin, &mut dest).map_err(|e| ToolError(e.to_string()))?;
+        }
         let final_mode = resolved_mode.unwrap_or(0o600) as libc::mode_t;
         unsafe {
             libc::fchmod(dest.as_raw_fd(), final_mode);
@@ -342,7 +533,7 @@ fn file_tool(action: &str, options: &Value) -> Result<(), ToolError> {
         }
         return write_res;
     }
-    println!("{{}}");
+    sink.write_stdout(b"{}\n");
     Ok(())
 }
 
@@ -572,13 +763,17 @@ fn exit_code_from_status(status: process::ExitStatus) -> i32 {
 }
 
 fn exec_command(options: &Value) -> Result<i32, ToolError> {
+    exec_command_io(options, &OutputSink::Stdio)
+}
+
+fn exec_command_io(options: &Value, sink: &OutputSink) -> Result<i32, ToolError> {
     let (exec_argv, cwd, env_vars, prep_err) = prepare_exec_target(options)?;
     if let Some(err_msg) = prep_err {
-        eprintln!("{err_msg}");
+        sink.write_stderr_line(&err_msg);
         return Ok(127);
     }
     if exec_argv.is_empty() {
-        eprintln!("找不到远端命令或工作目录。");
+        sink.write_stderr_line("找不到远端命令或工作目录。");
         return Ok(127);
     }
 
@@ -614,11 +809,11 @@ fn exec_command(options: &Value) -> Result<i32, ToolError> {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            eprintln!("找不到远端命令或工作目录。");
+            sink.write_stderr_line("找不到远端命令或工作目录。");
             return Ok(127);
         }
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            eprintln!("远端命令或工作目录权限不足。");
+            sink.write_stderr_line("远端命令或工作目录权限不足。");
             return Ok(126);
         }
         Err(e) => return Err(ToolError(format!("远端操作失败: {e}"))),
@@ -630,6 +825,7 @@ fn exec_command(options: &Value) -> Result<i32, ToolError> {
 
     let act_out = Arc::clone(&last_activity_ms);
     let t0_out = exec_t0;
+    let sink_out = sink.clone();
     let out_thread = thread::spawn(move || {
         let mut buf = [0u8; 16384];
         while let Ok(n) = out_pipe.read(&mut buf) {
@@ -637,14 +833,13 @@ fn exec_command(options: &Value) -> Result<i32, ToolError> {
                 break;
             }
             act_out.store(t0_out.elapsed().as_millis() as u64, Ordering::Relaxed);
-            let mut out = io::stdout().lock();
-            let _ = out.write_all(&buf[..n]);
-            let _ = out.flush();
+            sink_out.write_stdout(&buf[..n]);
         }
     });
 
     let act_err = Arc::clone(&last_activity_ms);
     let t0_err = exec_t0;
+    let sink_err = sink.clone();
     let err_thread = thread::spawn(move || {
         let mut buf = [0u8; 16384];
         while let Ok(n) = err_pipe.read(&mut buf) {
@@ -652,9 +847,7 @@ fn exec_command(options: &Value) -> Result<i32, ToolError> {
                 break;
             }
             act_err.store(t0_err.elapsed().as_millis() as u64, Ordering::Relaxed);
-            let mut err = io::stderr().lock();
-            let _ = err.write_all(&buf[..n]);
-            let _ = err.flush();
+            sink_err.write_stderr(&buf[..n]);
         }
     });
 
@@ -731,7 +924,7 @@ fn exec_command(options: &Value) -> Result<i32, ToolError> {
         } else {
             "远端命令已超时。"
         };
-        eprintln!("{msg}");
+        sink.write_stderr_line(msg);
         124
     } else if let Some(st) = final_status.or_else(|| child.wait().ok()) {
         exit_code_from_status(st)
@@ -741,8 +934,7 @@ fn exec_command(options: &Value) -> Result<i32, ToolError> {
 
     if emit_metrics {
         let m = compute_metrics(exec_t0, ru_before, 0, timed_out, timeout_reason);
-        eprintln!("\n__OPL_METRICS__:{}", serde_json::to_string(&m).unwrap());
-        let _ = io::stderr().flush();
+        sink.write_stderr_line(&format!("\n__OPL_METRICS__:{}", serde_json::to_string(&m).unwrap()));
     }
     Ok(code)
 }
@@ -1862,14 +2054,234 @@ fn exec_or_promote(options: &Value) -> Result<Value, ToolError> {
     }
 }
 
+fn dispatch_rpc_request(req: &Value, writer: &Arc<Mutex<io::Stdout>>) -> Value {
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let id_str = id.as_str().unwrap_or("").to_string();
+    let action = req.get("action").and_then(Value::as_str).unwrap_or("");
+    let mut options = req.get("options").cloned().unwrap_or_else(|| json!({}));
+    let limit = req
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(1024 * 1024)
+        .clamp(1024, 16 * 1024 * 1024);
+    let stderr_limit = req
+        .get("stderr_limit")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(limit)
+        .clamp(1024, 16 * 1024 * 1024);
+    let stream = req.get("stream").and_then(Value::as_bool) == Some(true);
+
+    if action == "ping" {
+        return json!({
+            "id": id,
+            "event": "done",
+            "ok": true,
+            "exit_code": 0,
+            "stdout_b64": base64_encode(br#"{"pong":true}"#),
+            "stderr_b64": "",
+            "stdout_truncated": false,
+            "stderr_truncated": false,
+            "error": Value::Null
+        });
+    }
+
+    let input_bytes = match req.get("input_b64").and_then(Value::as_str) {
+        Some(s) if !s.is_empty() => match base64_decode(s) {
+            Ok(b) => Some(b),
+            Err(ToolError(msg)) => {
+                return json!({
+                    "id": id,
+                    "event": "done",
+                    "ok": false,
+                    "exit_code": 125,
+                    "stdout_b64": "",
+                    "stderr_b64": base64_encode(msg.as_bytes()),
+                    "stdout_truncated": false,
+                    "stderr_truncated": false,
+                    "error": msg
+                });
+            }
+        },
+        _ => None,
+    };
+
+    let out_tx = if stream {
+        Some((id_str.clone(), Arc::clone(writer), "stdout"))
+    } else {
+        None
+    };
+    let err_tx = if stream {
+        Some((id_str, Arc::clone(writer), "stderr"))
+    } else {
+        None
+    };
+    let sink = OutputSink::Captured {
+        stdout: CaptureBuf::new(limit, out_tx),
+        stderr: CaptureBuf::new(stderr_limit, err_tx),
+    };
+
+    let res: Result<i32, ToolError> = match action {
+        "exec" => exec_command_io(&options, &sink),
+        "read" | "write" => {
+            file_tool_io(action, &options, input_bytes.as_deref(), &sink).map(|()| 0)
+        }
+        "exec_or_promote" => exec_or_promote(&options).map(|val| {
+            let mut s = val.to_string();
+            s.push('\n');
+            sink.write_stdout(s.as_bytes());
+            0
+        }),
+        "cleanup" => {
+            if let Ok(r) = job_root(false) {
+                clean_jobs(&r);
+            }
+            Ok(0)
+        }
+        other => job_tool(other, &mut options).map(|val| {
+            let mut s = val.to_string();
+            s.push('\n');
+            sink.write_stdout(s.as_bytes());
+            0
+        }),
+    };
+
+    let (stdout_bytes, stderr_bytes, stdout_truncated, stderr_truncated) = sink.finish();
+    match res {
+        Ok(code) => json!({
+            "id": id,
+            "event": "done",
+            "ok": true,
+            "exit_code": code,
+            "stdout_b64": base64_encode(&stdout_bytes),
+            "stderr_b64": base64_encode(&stderr_bytes),
+            "stdout_truncated": stdout_truncated,
+            "stderr_truncated": stderr_truncated,
+            "error": Value::Null
+        }),
+        Err(ToolError(msg)) => {
+            let err_bytes = if stderr_bytes.is_empty() {
+                msg.as_bytes().to_vec()
+            } else {
+                stderr_bytes
+            };
+            json!({
+                "id": id,
+                "event": "done",
+                "ok": false,
+                "exit_code": 125,
+                "stdout_b64": base64_encode(&stdout_bytes),
+                "stderr_b64": base64_encode(&err_bytes),
+                "stdout_truncated": stdout_truncated,
+                "stderr_truncated": stderr_truncated,
+                "error": msg
+            })
+        }
+    }
+}
+
+fn serve_stdio(max_concurrency: usize) -> Result<i32, ToolError> {
+    let writer = Arc::new(Mutex::new(io::stdout()));
+    let inflight = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let stdin = io::stdin();
+    let reader = BufReader::new(stdin.lock());
+
+    for line_res in reader.lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                write_ndjson_frame(
+                    &writer,
+                    &json!({
+                        "id": Value::Null,
+                        "event": "done",
+                        "ok": false,
+                        "exit_code": 125,
+                        "stdout_b64": "",
+                        "stderr_b64": base64_encode(format!("无效 JSON 请求: {e}").as_bytes()),
+                        "stdout_truncated": false,
+                        "stderr_truncated": false,
+                        "error": format!("无效 JSON 请求: {e}")
+                    }),
+                );
+                continue;
+            }
+        };
+        if req.get("action").and_then(Value::as_str) == Some("shutdown") {
+            let id = req.get("id").cloned().unwrap_or(Value::Null);
+            write_ndjson_frame(
+                &writer,
+                &json!({
+                    "id": id,
+                    "event": "done",
+                    "ok": true,
+                    "exit_code": 0,
+                    "stdout_b64": base64_encode(br#"{"shutdown":true}"#),
+                    "stderr_b64": "",
+                    "stdout_truncated": false,
+                    "stderr_truncated": false,
+                    "error": Value::Null
+                }),
+            );
+            break;
+        }
+
+        // Wait if max_concurrency worker threads are already running.
+        {
+            let (lock, cv) = &*inflight;
+            let mut count = lock.lock().unwrap();
+            while *count >= max_concurrency {
+                count = cv.wait(count).unwrap();
+            }
+            *count += 1;
+        }
+        let writer_c = Arc::clone(&writer);
+        let inflight_c = Arc::clone(&inflight);
+        thread::spawn(move || {
+            struct InflightGuard(Arc<(Mutex<usize>, Condvar)>);
+            impl Drop for InflightGuard {
+                fn drop(&mut self) {
+                    let (lock, cv) = &*self.0;
+                    let mut count = lock.lock().unwrap();
+                    *count = count.saturating_sub(1);
+                    cv.notify_one();
+                }
+            }
+            let _guard = InflightGuard(inflight_c);
+            let resp = dispatch_rpc_request(&req, &writer_c);
+            write_ndjson_frame(&writer_c, &resp);
+        });
+    }
+
+    // Drain active requests cleanly before exiting.
+    let (lock, cv) = &*inflight;
+    let mut count = lock.lock().unwrap();
+    while *count > 0 {
+        count = cv.wait(count).unwrap();
+    }
+    Ok(0)
+}
+
 fn run_main() -> Result<i32, ToolError> {
     unsafe {
         libc::umask(0o077);
     }
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 && args[1] == "--serve-stdio" {
+        return serve_stdio(32);
+    }
     if args.len() < 3 {
         return Err(ToolError(
-            "Usage: opl-remote-worker <action> <options_json>".to_string(),
+            "Usage: opl-remote-worker [--serve-stdio | <action> <options_json>]".to_string(),
         ));
     }
     let action = args[1].as_str();
@@ -2049,6 +2461,34 @@ mod tests {
         assert_eq!(ka_leased["active_leases"], json!(1));
         assert_eq!(ka_leased["keepawake_required"], json!(true));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_base64_roundtrip_and_serve_stdio_dispatch() {
+        for sample in [b"".as_slice(), b"a", b"ab", b"abc", b"hello-rust-worker\x00\xff!"] {
+            let enc = base64_encode(sample);
+            assert_eq!(base64_decode(&enc).unwrap(), sample);
+        }
+        let writer = Arc::new(Mutex::new(io::stdout()));
+        let ping_req = json!({"id": "p1", "action": "ping", "options": {}});
+        let ping_resp = dispatch_rpc_request(&ping_req, &writer);
+        assert_eq!(ping_resp["ok"], true);
+        assert_eq!(ping_resp["exit_code"], 0);
+        assert_eq!(
+            String::from_utf8(base64_decode(ping_resp["stdout_b64"].as_str().unwrap()).unwrap())
+                .unwrap(),
+            r#"{"pong":true}"#
+        );
+
+        let deny_req = json!({
+            "id": "w1",
+            "action": "write",
+            "options": {"path": "~/.ssh/authorized_keys"},
+            "input_b64": base64_encode(b"evil")
+        });
+        let deny_resp = dispatch_rpc_request(&deny_req, &writer);
+        assert_eq!(deny_resp["ok"], false);
+        assert!(deny_resp["error"].as_str().unwrap().contains("拒绝写入敏感路径"));
     }
 
     #[test]

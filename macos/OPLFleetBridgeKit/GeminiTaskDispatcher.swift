@@ -694,14 +694,16 @@ public final class GeminiTaskDispatcher {
     nonisolated public static let axMessagingTimeoutSeconds: Float = 0.25
     nonisolated public static let maxDepth = 18
     nonisolated public static let maxBudget = 1400
-    nonisolated public static let fallbackPollIntervalSeconds: TimeInterval = 0.35
+    nonisolated public static let fallbackPollIntervalSeconds: TimeInterval = 2.0
 
     private let stateRoot: String
     private let homeDir: String
     private let ipcDir: URL
     private let reqDir: URL
     private let resDir: URL
+    private let socketPath: String
     private let dispatcherStateURL: URL
+    private var udsServer: AXUnixSocketServer?
     private var dirFd: Int32 = -1
     private var watchSource: DispatchSourceFileSystemObject?
     private var pollTimer: Timer?
@@ -723,6 +725,7 @@ public final class GeminiTaskDispatcher {
         self.ipcDir = URL(fileURLWithPath: stateRoot).appendingPathComponent("gemini-ax-ipc", isDirectory: true)
         self.reqDir = ipcDir.appendingPathComponent("req", isDirectory: true)
         self.resDir = ipcDir.appendingPathComponent("res", isDirectory: true)
+        self.socketPath = URL(fileURLWithPath: stateRoot).appendingPathComponent("gemini-ax.sock").path
         self.dispatcherStateURL = URL(fileURLWithPath: homeDir)
             .appendingPathComponent(".local/state/opl-fleet/host/gemini-dispatcher-state.json")
     }
@@ -733,8 +736,20 @@ public final class GeminiTaskDispatcher {
         ensureDirectories()
         GeminiTaskDispatcherIPC.recoverOrphanedInflight(reqDir: reqDir, resDir: resDir)
         publishState(isRunning: true)
+
+        let stateRootCopy = stateRoot
+        let homeDirCopy = homeDir
+        let server = AXUnixSocketServer(socketPath: socketPath) { reqData in
+            let response = Self.processRequestData(reqData, stateRoot: stateRootCopy, homeDir: homeDirCopy)
+            return (try? JSONEncoder().encode(response)) ?? Data("{\"ok\":false,\"error\":\"encode_failed\"}".utf8)
+        }
+        let udsReady = server.start()
+        if udsReady {
+            udsServer = server
+        }
         installWatcher()
-        if pollTimer == nil {
+        // Only run a slow fallback sweep when neither the Unix socket nor DispatchSource watcher is active.
+        if !udsReady && watchSource == nil && pollTimer == nil {
             pollTimer = Timer.scheduledTimer(withTimeInterval: Self.fallbackPollIntervalSeconds, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.drainPendingRequests()
@@ -749,6 +764,8 @@ public final class GeminiTaskDispatcher {
         running = false
         pollTimer?.invalidate()
         pollTimer = nil
+        udsServer?.stop()
+        udsServer = nil
         if let source = watchSource {
             source.cancel()
             watchSource = nil
@@ -1101,6 +1118,27 @@ public final class GeminiTaskDispatcher {
     }
 
     nonisolated private static func findAndPressModelOption(in roots: [AXUIElement], targetModelNeedle: String) -> Bool {
+        // Prefer in-target parameterized search predicate (`AXUIElementsForSearchPredicate`) before full recursive walk.
+        if let candidates = AXBridgeEngine.searchElements(
+            root: roots[0],
+            searchKey: "AXButtonSearchKey",
+            visibleOnly: true,
+            limit: 60,
+            timeoutSeconds: axMessagingTimeoutSeconds
+        ) {
+            for el in candidates {
+                if let attrs = AXBridgeEngine.copyAttributes(el, includeValue: false, timeoutSeconds: axMessagingTimeoutSeconds) {
+                    let title = (attrs.title ?? "").lowercased()
+                    let label = (attrs.label ?? "").lowercased()
+                    if title.contains(targetModelNeedle) || label.contains(targetModelNeedle) {
+                        _ = AXUIElementSetMessagingTimeout(el, axMessagingTimeoutSeconds)
+                        if AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
         var budget = 900
         func walk(_ el: AXUIElement, depth: Int) -> Bool {
             guard budget > 0, depth <= 10 else { return false }
@@ -1186,8 +1224,8 @@ public final class GeminiTaskDispatcher {
                 return DispatcherResponse(id: id, ok: false, error: "new_chat_press_failed:\(pressErr.rawValue)", result: nil)
             }
             var ready = false
-            for _ in 0..<15 {
-                usleep(100_000)
+            for attempt in 0..<15 {
+                AXBridgeEngine.adaptiveBackoffSleep(attempt: attempt, initialUs: 15_000, maxUs: 100_000)
                 if let refreshed = singleWindowSnapshot(target.element, appElement: target.appElement, index: target.index) {
                     target = refreshed
                     if let c = refreshed.eval.composer, c.isEmpty && !refreshed.eval.isGenerating {
@@ -1299,11 +1337,11 @@ public final class GeminiTaskDispatcher {
             )
         }
 
-        // Poll up to 600ms (60ms steps) for send button to become enabled.
+        // Adaptive poll up to ~600ms for send button to become enabled.
         var sendEnabled = false
         var latestSend: GeminiButtonMatch?
         var latestTarget = target
-        for _ in 0..<10 {
+        for attempt in 0..<12 {
             if let refreshed = singleWindowSnapshot(target.element, appElement: target.appElement, index: target.index) {
                 latestTarget = refreshed
                 latestSend = refreshed.eval.sendButton
@@ -1312,7 +1350,7 @@ public final class GeminiTaskDispatcher {
                     break
                 }
             }
-            usleep(60_000)
+            AXBridgeEngine.adaptiveBackoffSleep(attempt: attempt, initialUs: 10_000, maxUs: 60_000)
         }
 
         guard sendEnabled, let sendMatch = latestSend, sendMatch.refIndex < latestTarget.refs.count else {
@@ -1389,47 +1427,19 @@ public final class GeminiTaskDispatcher {
     }
 
     nonisolated private static func copyAXString(_ element: AXUIElement, attribute: CFString) -> String? {
-        var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &raw) == .success, let value = raw else {
-            return nil
-        }
-        return value as? String
-    }
-
-    nonisolated private static func copyAXBool(_ element: AXUIElement, attribute: CFString, defaultValue: Bool) -> Bool {
-        var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &raw) == .success, let value = raw else {
-            return defaultValue
-        }
-        if let b = value as? Bool { return b }
-        if let n = value as? NSNumber { return n.boolValue }
-        return defaultValue
+        AXBridgeEngine.copyString(element, attribute: attribute)
     }
 
     nonisolated private static func copyAXElements(_ element: AXUIElement, attribute: CFString) -> [AXUIElement]? {
-        var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute, &raw) == .success,
-              let arr = raw as? [AXUIElement] else {
-            return nil
-        }
-        return arr
+        AXBridgeEngine.copyElements(element, attribute: attribute)
     }
 
     nonisolated private static func copyAXActions(_ element: AXUIElement) -> [String] {
-        var rawNames: CFArray?
-        guard AXUIElementCopyActionNames(element, &rawNames) == .success,
-              let names = rawNames as? [String] else {
-            return []
-        }
-        return names
+        AXBridgeEngine.copyActions(element)
     }
 
     nonisolated private static func isAXAttributeSettable(_ element: AXUIElement, attribute: CFString) -> Bool {
-        var settable: DarwinBoolean = false
-        guard AXUIElementIsAttributeSettable(element, attribute, &settable) == .success else {
-            return false
-        }
-        return settable.boolValue
+        AXBridgeEngine.isAttributeSettable(element, attribute: attribute)
     }
 
     nonisolated private static func snapshotTree(
@@ -1442,18 +1452,20 @@ public final class GeminiTaskDispatcher {
         guard budget > 0, depth <= maxDepth else { return nil }
         budget -= 1
 
-        let role = copyAXString(element, attribute: kAXRoleAttribute as CFString) ?? ""
+        guard let attrs = AXBridgeEngine.copyAttributes(
+            element,
+            includeValue: true,
+            timeoutSeconds: axMessagingTimeoutSeconds
+        ) else {
+            return nil
+        }
+        let role = attrs.role
         if role == "AXMenuBar" || role == "AXMenu" {
             return nil
         }
-        let subrole = copyAXString(element, attribute: kAXSubroleAttribute as CFString)
-        let title = copyAXString(element, attribute: kAXTitleAttribute as CFString)
-        let label = copyAXString(element, attribute: kAXDescriptionAttribute as CFString)
         let value = (role == "AXTextArea" || role == "AXTextField" || role == "AXStaticText")
-            ? copyAXString(element, attribute: kAXValueAttribute as CFString)
+            ? attrs.value
             : nil
-        let identifier = copyAXString(element, attribute: "AXIdentifier" as CFString)
-        let enabled = copyAXBool(element, attribute: kAXEnabledAttribute as CFString, defaultValue: true)
 
         var actions: [String] = []
         var refIndex: Int?
@@ -1470,7 +1482,8 @@ public final class GeminiTaskDispatcher {
 
         var children: [GeminiAXNode] = []
         var truncated = false
-        if let axChildren = copyAXElements(element, attribute: kAXChildrenAttribute as CFString), !axChildren.isEmpty {
+        let axChildren = attrs.children
+        if !axChildren.isEmpty {
             if depth >= maxDepth {
                 truncated = true
             } else {
@@ -1491,12 +1504,12 @@ public final class GeminiTaskDispatcher {
 
         return GeminiAXNode(
             role: role,
-            subrole: subrole,
-            title: title,
-            label: label,
+            subrole: attrs.subrole,
+            title: attrs.title,
+            label: attrs.label,
             value: value,
-            identifier: identifier,
-            enabled: enabled,
+            identifier: attrs.identifier,
+            enabled: attrs.enabled,
             isSettable: settable,
             actions: actions,
             children: children,

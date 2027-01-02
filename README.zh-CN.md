@@ -74,7 +74,7 @@ bash scripts/build-macos-app.sh
 
 ### Windows
 
-使用 Windows、PowerShell 7、.NET 8 SDK 和 Node.js 24+。构建脚本准备托盘程序与受管辅助程序。Gateway 需要 Python，Fleet Host 需要安装 Node.js 的 WSL 环境。[Windows 构建脚本](windows/build.ps1) · [Gateway 配置与测试](windows/gateway/README.md)
+使用 Windows、PowerShell 7、.NET 8 SDK 和 Node.js 24+。构建脚本准备托盘程序与受管辅助程序。Gateway 目录同步已在 Node.js 进程内完成，Fleet Host 需要安装 Node.js 的 WSL 环境。[Windows 构建脚本](windows/build.ps1)
 
 ```powershell
 pwsh -File windows/build.ps1

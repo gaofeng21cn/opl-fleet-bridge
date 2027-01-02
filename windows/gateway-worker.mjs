@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { syncGatewayCatalog } from "../scripts/gateway-catalog-sync.mjs";
 
 const execFileAsync = promisify(execFile);
 const home = homedir();
@@ -15,7 +16,6 @@ const cmmConfigPath = process.env.OPL_BRIDGE_GATEWAY_CONFIG || join(codexManager
 const cmmGatewayStatePath = join(codexManagerDir, "gateway-state.json");
 const wslDistro = "OPL-Linux";
 const wslOplBin = "/home/opl/.opl/one-person-lab/bin/opl";
-const pythonCmd = process.env.OPL_BRIDGE_PYTHON || "python";
 let refreshing = false;
 
 function readJsonSafe(file) {
@@ -83,25 +83,17 @@ async function readWslGatewayStatus() {
   }
 }
 
-async function maybeSyncPythonCodexModelManager() {
+function syncModelCatalogInProcess() {
   if (!existsSync(cmmConfigPath)) return null;
-  try {
-    await execFileAsync(pythonCmd, ["-m", "codex_model_manager", "--config", cmmConfigPath, "sync"], {
-      windowsHide: true,
-      timeout: 30_000,
-    });
-    return null;
-  } catch (error) {
-    if (error?.code === "ENOENT") return null;
-    return error?.code ? `目录同步失败 (${error.code})` : "目录同步失败";
-  }
+  const result = syncGatewayCatalog(cmmConfigPath);
+  return result.error ? `目录同步失败 (${result.error})` : null;
 }
 
 async function refreshGatewaySlot() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const syncError = await maybeSyncPythonCodexModelManager();
+    const syncError = syncModelCatalogInProcess();
     const wslStatus = await readWslGatewayStatus();
     if (wslStatus && !wslStatus.error) {
       writeSlot({ ...wslStatus, lastError: syncError, lastSyncedAt: new Date().toISOString() });
