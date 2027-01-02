@@ -1,5 +1,6 @@
 #if os(macOS)
 import AppKit
+import BridgePanels
 import SwiftUI
 import XCTest
 @testable import OPLFleetLinkMenuBar

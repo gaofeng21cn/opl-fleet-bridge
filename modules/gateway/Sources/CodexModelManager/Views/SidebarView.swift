@@ -1,4 +1,5 @@
 import OPLMacMenuBarKit
+import BridgePanels
 import SwiftUI
 
 struct SidebarView: View {

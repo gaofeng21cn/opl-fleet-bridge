@@ -1,3 +1,4 @@
+import BridgePanels
 import Foundation
 import Testing
 
@@ -41,10 +42,10 @@ struct AppUpdaterTests {
         let plist = try #require(rawPlist as? [String: Any])
 
         #expect(plist["CFBundleIdentifier"] as? String == "io.github.gaofeng21cn.opl-fleet-host")
-        #expect(plist[AppUpdateConfiguration.feedURLKey] as? String == AppUpdateConfiguration.canonicalFeedURL)
+        #expect(plist[AppUpdateConfiguration.feedURLKey] as? String == "https://github.com/gaofeng21cn/opl-fleet-host/releases/latest/download/appcast.xml")
 
         let publicKeyString = try #require(plist[AppUpdateConfiguration.publicEDKey] as? String)
-        #expect(publicKeyString == AppUpdateConfiguration.canonicalPublicEDKey)
+        #expect(publicKeyString == "ld+WYSRTi+JAP18oQRPbtCXZRB4EwzWF1Qy80W0blFo=")
         let decodedKey = try #require(Data(base64Encoded: publicKeyString))
         #expect(decodedKey.count == 32)
 

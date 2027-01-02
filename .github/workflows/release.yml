@@ -310,14 +310,11 @@ jobs:
           zip_path, tar_zst_path = sys.argv[1:]
           required_common = {
               "OPL Fleet Bridge.app/Contents/MacOS/OPLFleetBridge",
-              "OPL Fleet Bridge.app/Contents/Helpers/OPLPulseFuelPlugin",
-              "OPL Fleet Bridge.app/Contents/Helpers/OPLFleetLinkPlugin",
-              "OPL Fleet Bridge.app/Contents/Helpers/OPLFleetHostPlugin",
+              "OPL Fleet Bridge.app/Contents/Helpers/CodexModelSync",
               "OPL Fleet Bridge.app/Contents/Helpers/opl-host-exec",
               "OPL Fleet Bridge.app/Contents/Helpers/opl-remote-worker",
               "OPL Fleet Bridge.app/Contents/Helpers/opl-runtime-bootstrap",
-              "OPL Fleet Bridge.app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager",
-              "OPL Fleet Bridge.app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync",
+              "OPL Fleet Bridge.app/Contents/Helpers/opl-fuel-core",
               "OPL Fleet Bridge.app/Contents/Resources/link-host/dist/cli.js",
               "OPL Fleet Bridge.app/Contents/Resources/link-host/crossdesk-runtime-manifest.json",
               "OPL Fleet Bridge.app/Contents/Resources/node-runtime-manifest.json",
@@ -836,14 +833,11 @@ jobs:
             test ! -e "$app/Contents/Helpers/node"
             for swift_bin in \
               "$app/Contents/MacOS/OPLFleetBridge" \
-              "$app/Contents/Helpers/OPLPulseFuelPlugin" \
-              "$app/Contents/Helpers/OPLFleetLinkPlugin" \
-              "$app/Contents/Helpers/OPLFleetHostPlugin" \
+              "$app/Contents/Helpers/CodexModelSync" \
               "$app/Contents/Helpers/opl-host-exec" \
               "$app/Contents/Helpers/opl-remote-worker" \
               "$app/Contents/Helpers/opl-runtime-bootstrap" \
-              "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager" \
-              "$app/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync"; do
+              "$app/Contents/Helpers/opl-fuel-core"; do
               /usr/bin/lipo "$swift_bin" -verify_arch arm64
               if [[ "$variant" == "standalone" ]]; then
                 /usr/bin/lipo "$swift_bin" -verify_arch x86_64

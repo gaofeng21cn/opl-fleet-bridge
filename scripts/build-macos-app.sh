@@ -126,7 +126,7 @@ stage_swift_binary() {
     /usr/bin/strip -x "$output"
     verify_arches "$output" "${build_archs[@]}"
 }
-for product_name in OPLFleetBridge OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin CodexModelManager CodexModelSync; do
+for product_name in OPLFleetBridge CodexModelSync; do
     stage_swift_binary "$product_name"
 done
 
@@ -143,7 +143,7 @@ for build_arch in "${build_archs[@]}"; do
     cargo build --release --manifest-path "$root/native/fleet-core/Cargo.toml" --target "$rust_target"
     rust_target_dirs+=("$root/native/fleet-core/target/$rust_target/release")
 done
-rust_helper_names=(opl-host-exec opl-remote-worker opl-runtime-bootstrap)
+rust_helper_names=(opl-host-exec opl-remote-worker opl-runtime-bootstrap opl-fuel-core)
 stage_rust_binary() {
     local binary_name="$1"
     local inputs=()
@@ -197,10 +197,8 @@ app="$staging/OPL Fleet Bridge.app"
 contents="$app/Contents"
 resources="$contents/Resources"
 helpers="$contents/Helpers"
-gateway="$helpers/OPL Gateway Companion.app"
 sign() { /usr/bin/codesign --force "$codesign_timestamp_arg" --options runtime ${codesign_keychain_args[@]+"${codesign_keychain_args[@]}"} --sign "$identity" "$@"; }
-mkdir -p "$contents/MacOS" "$contents/Frameworks" "$helpers" "$resources/link-host" "$resources/companion" \
-    "$gateway/Contents/MacOS" "$gateway/Contents/Resources"
+mkdir -p "$contents/MacOS" "$contents/Frameworks" "$helpers" "$resources/link-host" "$resources/companion"
 install_icon() {
     local source="$1" destination="$2" slug="$3" size
     if [[ "$source" == *.icns ]]; then
@@ -218,7 +216,7 @@ install_icon() {
 }
 
 install -m 755 "$products/OPLFleetBridge" "$contents/MacOS/OPLFleetBridge"
-for helper_binary in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin "${rust_helper_names[@]}"; do
+for helper_binary in CodexModelSync "${rust_helper_names[@]}"; do
     install -m 755 "$products/$helper_binary" "$helpers/$helper_binary"
 done
 /usr/bin/ditto "$sparkle" "$contents/Frameworks/Sparkle.framework"
@@ -462,25 +460,13 @@ JS
     fi
 fi
 
-install -m 755 "$products/CodexModelManager" "$gateway/Contents/MacOS/CodexModelManager"
-install -m 755 "$products/CodexModelSync" "$gateway/Contents/MacOS/CodexModelSync"
-cp -R modules/gateway/Resources/. "$gateway/Contents/Resources/"
-install_icon "$root/modules/gateway/Resources/AppIcon.png" "$gateway/Contents/Resources/AppIcon.icns" "OPLGatewayCompanion"
-/bin/rm -f "$gateway/Contents/Resources/AppIcon.png"
-/usr/bin/install_name_tool -add_rpath '@executable_path/../../../../Frameworks' "$gateway/Contents/MacOS/CodexModelManager"
-cp macos/Resources/GatewayInfo.plist "$gateway/Contents/Info.plist"
-/usr/bin/plutil -replace CFBundleIconFile -string AppIcon "$gateway/Contents/Info.plist"
-/usr/bin/plutil -replace LSUIElement -bool YES "$gateway/Contents/Info.plist"
-/usr/bin/plutil -replace NSHighResolutionCapable -bool YES "$gateway/Contents/Info.plist"
-/usr/bin/plutil -replace CFBundleShortVersionString -string "$version" "$gateway/Contents/Info.plist"
-/usr/bin/plutil -replace CFBundleVersion -string "$build" "$gateway/Contents/Info.plist"
+# Standalone nested helper .app bundles were consolidated into the single OPLFleetBridge process.
 
 # Sign nested code from the inside out so each app has its own resource seal.
 sign_app() {
     local bundle="$1" bundle_contents="$1/Contents"
     local framework="$bundle_contents/Frameworks/Sparkle.framework"
     local bundle_helpers="$bundle_contents/Helpers"
-    local bundle_gateway="$bundle_helpers/OPL Gateway Companion.app"
     local item product
     sign "$framework/Versions/B/Autoupdate"
     sign "$framework/Versions/B/Updater.app"
@@ -490,11 +476,9 @@ sign_app() {
     if [[ -f "$bundle_helpers/node" ]]; then
         sign --entitlements macos/Resources/node-entitlements.plist "$bundle_helpers/node"
     fi
-    for product in OPLPulseFuelPlugin OPLFleetLinkPlugin OPLFleetHostPlugin "${rust_helper_names[@]}"; do
+    for product in CodexModelSync "${rust_helper_names[@]}"; do
         sign "$bundle_helpers/$product"
     done
-    sign "$bundle_gateway/Contents/MacOS/CodexModelSync"
-    sign "$bundle_gateway"
     sign "$bundle"
     /usr/bin/codesign --verify --deep --strict --verbose=2 "$bundle"
 }
@@ -524,14 +508,11 @@ PY
     /usr/bin/codesign --verify --deep --strict "$bundle"
     for check_bin in \
         "$bundle/Contents/MacOS/OPLFleetBridge" \
-        "$bundle/Contents/Helpers/OPLPulseFuelPlugin" \
-        "$bundle/Contents/Helpers/OPLFleetLinkPlugin" \
-        "$bundle/Contents/Helpers/OPLFleetHostPlugin" \
+        "$bundle/Contents/Helpers/CodexModelSync" \
         "$bundle/Contents/Helpers/opl-host-exec" \
         "$bundle/Contents/Helpers/opl-remote-worker" \
         "$bundle/Contents/Helpers/opl-runtime-bootstrap" \
-        "$bundle/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelManager" \
-        "$bundle/Contents/Helpers/OPL Gateway Companion.app/Contents/MacOS/CodexModelSync"; do
+        "$bundle/Contents/Helpers/opl-fuel-core"; do
         verify_arches "$check_bin" "${expected_archs[@]}"
     done
     test ! -e "$bundle/Contents/Helpers/opl-crossdesk-host"

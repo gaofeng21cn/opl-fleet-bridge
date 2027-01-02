@@ -40,10 +40,6 @@ function replacePlistKey(xml, key, expectedValue, relPath) {
 
 const plistTargets = [
   "macos/Resources/Info.plist",
-  "macos/Resources/GatewayInfo.plist",
-  "macos/Resources/PulseFuelHelperInfo.plist",
-  "macos/Resources/HostHelperInfo.plist",
-  "macos/Resources/FleetLinkHelperInfo.plist",
   "modules/fleet-host/Resources/Info.plist",
   "modules/fleet-link/Resources/OPLFleetLinkMenuBar/Info.plist",
   "modules/pulse-fuel/Resources/Info.plist",

@@ -1,8 +1,14 @@
 import fs from 'node:fs';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { requestDaemon } from './daemon-client.ts';
+import {
+  negotiateProtocolVersion,
+  normalizeCarrierName,
+  sendJsonRpc as send,
+  startMcpStdioLoop,
+} from './mcp-stdio-bridge.ts';
 import { executeRemoteComputeTool, remoteToolTimeout, remoteTools } from './remote-compute.ts';
+export { normalizeCarrierName };
 
 type Fields = Record<string, unknown>;
 const PACKAGE_VERSION = (() => {
@@ -15,17 +21,6 @@ const PACKAGE_VERSION = (() => {
 })();
 export const serverInfo = { name: 'opl-remote-compute', version: PACKAGE_VERSION };
 let initializedClientCarrier: string | undefined;
-
-export function normalizeCarrierName(raw: unknown): string | undefined {
-  if (typeof raw !== 'string' || !raw.trim()) return undefined;
-  const lower = raw.trim().toLowerCase();
-  if (lower.includes('codex')) return 'codex';
-  if (lower.includes('antigravity') || lower === 'agy') return 'antigravity';
-  if (lower.includes('gemini')) return 'gemini';
-  if (lower.includes('claude')) return 'claude';
-  if (lower.includes('opl') || lower.includes('studio')) return 'opl-app';
-  return lower.replace(/[^a-z0-9._-]/g, '-').slice(0, 32) || undefined;
-}
 
 async function call(name: string, args: Fields, forSchema = false) {
   const enrichedArgs: Fields = (
@@ -57,10 +52,6 @@ async function call(name: string, args: Fields, forSchema = false) {
   return executeRemoteComputeTool(name, enrichedArgs);
 }
 
-function send(id: unknown, result: unknown, error?: { code: number; message: string }) {
-  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...(error ? { error } : { result }) }) + '\n');
-}
-
 async function handle(line: string) {
   let request: { id?: unknown; jsonrpc?: unknown; method?: unknown; params?: Fields };
   try {
@@ -83,8 +74,7 @@ async function handle(line: string) {
         : undefined;
       initializedClientCarrier = normalizeCarrierName(clientInfo?.name) || normalizeCarrierName(process.env.OPL_ORIGIN_CARRIER);
       return send(id, {
-        protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(String(params?.protocolVersion))
-          ? params?.protocolVersion : '2024-11-05',
+        protocolVersion: negotiateProtocolVersion(params?.protocolVersion),
         capabilities: { tools: {} },
         serverInfo,
       });
@@ -143,8 +133,5 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
-  const reader = readline.createInterface({ input: process.stdin, terminal: false, crlfDelay: Infinity });
-  reader.on('line', (line) => {
-    if (line.trim()) void handle(line);
-  });
+  startMcpStdioLoop(handle);
 }

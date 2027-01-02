@@ -1,6 +1,7 @@
 import AppKit
 import CodexModelCore
 import OPLMacMenuBarKit
+import BridgePanels
 import SwiftUI
 
 struct SettingsView: View {

@@ -737,40 +737,12 @@ public struct FleetBridgeSelfGuardian: Sendable {
     }
 
     private static func atomicWriteBytes(_ data: Data, to targetURL: URL, permissions: mode_t) throws {
-        let dirURL = targetURL.deletingLastPathComponent()
-        let tempURL = dirURL.appendingPathComponent(".\(targetURL.lastPathComponent).tmp.\(UUID().uuidString)")
-        let fd = Darwin.open(tempURL.path, O_CREAT | O_WRONLY | O_TRUNC | O_EXCL, permissions)
-        guard fd >= 0 else {
+        do {
+            try AXBridgeEngine.writeAtomicFile(data, to: targetURL, mode: permissions)
+        } catch let error as POSIXError {
+            throw FleetBridgeLifecycleMutationError.atomicWriteFailed(error.code.rawValue)
+        } catch {
             throw FleetBridgeLifecycleMutationError.atomicWriteFailed(errno)
-        }
-        var writeSucceeded = false
-        defer {
-            if fd >= 0 { _ = Darwin.close(fd) }
-            if !writeSucceeded { _ = Darwin.unlink(tempURL.path) }
-        }
-        try data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            var offset = 0
-            while offset < rawBuf.count {
-                let written = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    throw FleetBridgeLifecycleMutationError.atomicWriteFailed(errno)
-                }
-                offset += written
-            }
-        }
-        if Darwin.fsync(fd) != 0 {
-            throw FleetBridgeLifecycleMutationError.atomicWriteFailed(errno)
-        }
-        if Darwin.rename(tempURL.path, targetURL.path) != 0 {
-            throw FleetBridgeLifecycleMutationError.atomicWriteFailed(errno)
-        }
-        writeSucceeded = true
-        let dirFd = Darwin.open(dirURL.path, O_RDONLY)
-        if dirFd >= 0 {
-            _ = Darwin.fsync(dirFd)
-            _ = Darwin.close(dirFd)
         }
     }
 

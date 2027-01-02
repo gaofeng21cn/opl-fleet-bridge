@@ -1,3 +1,4 @@
+import BridgePanels
 import Foundation
 import Testing
 
@@ -37,7 +38,7 @@ struct AppUpdaterTests {
     let raw = try PropertyListSerialization.propertyList(from: data, format: nil)
     let plist = try #require(raw as? [String: Any])
 
-    #expect(plist[AppUpdateConfiguration.feedURLKey] as? String == AppUpdateConfiguration.canonicalFeedURL)
+    #expect(plist[AppUpdateConfiguration.feedURLKey] as? String == "https://github.com/gaofeng21cn/opl-fleet-agent/releases/latest/download/appcast.xml")
 
     let publicKeyString = try #require(plist[AppUpdateConfiguration.publicEDKey] as? String)
     let decodedKey = try #require(Data(base64Encoded: publicKeyString))

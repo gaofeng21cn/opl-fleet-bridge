@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import {
+  negotiateProtocolVersion,
+  normalizeCarrierName,
+  sendJsonRpc as send,
+  startMcpStdioLoop,
+} from './mcp-stdio-bridge.ts';
 import {
   buildRunnerTools,
   handleRunnerToolCall,
@@ -12,7 +17,6 @@ import {
 import { peekDaemonPid, pingDaemon, requestDaemon } from './daemon-client.ts';
 import { annotateToolsList, type JsonRpcResponse } from './desktop-mcp-proxy.ts';
 import { resolveMcpApprovalPolicy, type McpToolDefinition } from './mcp-policy.ts';
-import { normalizeCarrierName } from './remote-compute-mcp.ts';
 import { executeRemoteComputeTool, remoteToolTimeout, remoteTools } from './remote-compute.ts';
 import type { RunnerToolArgs } from './runner-core.ts';
 
@@ -183,12 +187,6 @@ async function listFleetTools(): Promise<McpToolDefinition[]> {
   return out;
 }
 
-function send(id: unknown, result: unknown, error?: { code: number; message: string }): void {
-  process.stdout.write(
-    `${JSON.stringify({ jsonrpc: '2.0', id, ...(error ? { error } : { result }) })}\n`,
-  );
-}
-
 async function handleLine(line: string): Promise<void> {
   let req: { id?: unknown; jsonrpc?: unknown; method?: unknown; params?: Fields };
   try {
@@ -211,11 +209,8 @@ async function handleLine(line: string): Promise<void> {
           : undefined;
       initializedCarrier =
         normalizeCarrierName(clientInfo?.name) || normalizeCarrierName(process.env.OPL_ORIGIN_CARRIER);
-      const proto = String(req.params?.protocolVersion || '');
       return send(req.id, {
-        protocolVersion: ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'].includes(proto)
-          ? proto
-          : '2024-11-05',
+        protocolVersion: negotiateProtocolVersion(req.params?.protocolVersion),
         capabilities: { tools: {} },
         serverInfo: FLEET_SERVER_INFO,
       });
@@ -305,10 +300,7 @@ function isExecutedDirectly(): boolean {
 }
 
 if (isExecutedDirectly()) {
-  const rl = readline.createInterface({ input: process.stdin, terminal: false, crlfDelay: Infinity });
-  rl.on('line', (line) => {
-    if (line.trim()) void handleLine(line);
-  });
+  const rl = startMcpStdioLoop((line) => handleLine(line));
   const closeDesktop = () => {
     if (desktopInitializedDaemonPid === null) return;
     desktopInitializedDaemonPid = null;
